@@ -459,8 +459,9 @@ export function Alerts({ onRetry }: { onRetry?: () => void }) {
     if (ov.executor_error) {
       a.push(<div key="x" className="alert crit"><b>{v.label}.</b> {ov.executor_error}<a href="#" onClick={keys}>Open keys</a></div>);
     }
-    if (ov.persistence?.last_error) {
-      a.push(<div key="pers" className="alert crit"><b>Persistence error.</b> {ov.persistence.last_error}<a href="#" onClick={logs}>Diagnostics</a></div>);
+    const persErr = ov.persistence?.last_save_error || ov.persistence?.last_load_error || ov.persistence?.last_error;
+    if (persErr) {
+      a.push(<div key="pers" className="alert crit"><b>Persistence error.</b> {persErr}<a href="#" onClick={logs}>Diagnostics</a></div>);
     }
     const staleSyms = Object.entries<any>(ov.data?.freshness || {})
       .filter(([, f]) => f?.ticker_age_s != null && f.ticker_age_s > 45)

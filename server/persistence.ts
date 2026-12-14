@@ -33,6 +33,7 @@ export interface PersistenceDiagnostics {
   last_save_at: number | null;
   last_save_ok: boolean;
   last_save_error: string | null;
+  saves_ok: number;
   save_failures: number;
   recovered_from_backup: boolean;
   corrupt_backup_path: string | null;
@@ -72,6 +73,7 @@ export class StatePersistence {
     last_save_at: null,
     last_save_ok: true,
     last_save_error: null,
+    saves_ok: 0,
     save_failures: 0,
     recovered_from_backup: false,
     corrupt_backup_path: null,
@@ -189,6 +191,7 @@ export class StatePersistence {
       this.diagnostics.last_save_at = Date.now() / 1000;
       this.diagnostics.last_save_ok = true;
       this.diagnostics.last_save_error = null;
+      this.diagnostics.saves_ok += 1;
       return true;
     } catch (err: any) {
       const msg = String(err?.message || err);

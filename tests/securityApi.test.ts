@@ -234,3 +234,78 @@ test("CSRF protection, rate limiting, secret redaction, and live Futures typed c
     await srv.close();
   }
 });
+
+test("4-digit operator PIN claim, login, lockout after 5 failures, and /api/auth/change", async () => {
+  const srv = await startTestServer();
+  try {
+    const fwdHeaders = { "x-forwarded-for": "198.51.100.42", "x-forwarded-host": "pin.example.test", host: "pin.example.test" };
+
+    // Invalid short/non-4-digit passcodes rejected
+    for (const bad of ["123", "123456", "abcd"]) {
+      const r = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+        method: "POST",
+        headers: { ...fwdHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ passcode: bad }),
+      });
+      assert.equal(r.status, 400);
+    }
+
+    // Valid 4-digit PIN claim succeeds & marks passcode_kind === "pin4"
+    const claimRes = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "4829" }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson: any = await claimRes.json();
+    assert.equal(claimJson.passcode_kind, "pin4");
+
+    const stRes = await fetch(`${srv.baseUrl}/api/auth/status`, { headers: fwdHeaders });
+    const stJson: any = await stRes.json();
+    assert.equal(stJson.passcode_kind, "pin4");
+
+    // Login with 4-digit PIN succeeds
+    const okLogin = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "4829" }),
+    });
+    assert.equal(okLogin.status, 200);
+    const okJson: any = await okLogin.json();
+    assert.ok(okJson.token?.startsWith("cb1."));
+
+    // Authenticated change to a new 4-digit PIN revokes old token and accepts new PIN
+    const chgRes = await fetch(`${srv.baseUrl}/api/auth/change`, {
+      method: "POST",
+      headers: { ...fwdHeaders, Authorization: `Bearer ${okJson.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ current_passcode: "4829", new_passcode: "7391" }),
+    });
+    assert.equal(chgRes.status, 200);
+    const chgJson: any = await chgRes.json();
+    assert.equal(chgJson.passcode_kind, "pin4");
+
+    const oldTokCheck = await fetch(`${srv.baseUrl}/api/overview`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${okJson.token}` },
+    });
+    assert.equal(oldTokCheck.status, 401);
+
+    // 5 consecutive wrong PIN attempts trigger 429 lockout even across different IPs
+    for (let i = 1; i <= 4; i++) {
+      const fail = await fetch(`${srv.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "x-forwarded-for": `198.51.100.${50 + i}`, host: "pin.example.test", "content-type": "application/json" },
+        body: JSON.stringify({ passcode: "0000" }),
+      });
+      assert.equal(fail.status, 401);
+    }
+    const locked = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "x-forwarded-for": "198.51.100.99", host: "pin.example.test", "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "0000" }),
+    });
+    assert.equal(locked.status, 429);
+    assert.ok(Number(locked.headers.get("retry-after")) >= 1);
+  } finally {
+    await srv.close();
+  }
+});

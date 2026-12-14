@@ -3,6 +3,7 @@ import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  AuthLockoutError,
   AuthManager,
   RateLimiter,
   clientIpOf,
@@ -55,6 +56,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       error: "Authentication required for remote access",
       auth_required: true,
       mode: auth.getMode(),
+      passcode_kind: auth.getPasscodeKind(),
     });
   };
 
@@ -77,7 +79,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       const passcode = String(req.body?.passcode || "");
       const session = auth.claim(passcode);
       auditSecurity(req, "warn", "Operator passcode claimed via bootstrap route");
-      return res.json({ ok: true, ...session, mode: auth.getMode() });
+      return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
     } catch (err: any) {
       return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
     }
@@ -88,8 +90,13 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       const passcode = String(req.body?.passcode || "");
       const session = auth.login(passcode);
       auditSecurity(req, "info", "Operator authenticated via login");
-      return res.json({ ok: true, ...session, mode: auth.getMode() });
+      return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
     } catch (err: any) {
+      if (err instanceof AuthLockoutError) {
+        res.setHeader("Retry-After", String(err.retryAfterSec));
+        auditSecurity(req, "warn", `Operator login locked out for ${err.retryAfterSec}s`);
+        return res.status(429).json({ error: err.message, retry_after_sec: err.retryAfterSec });
+      }
       auditSecurity(req, "warn", "Failed operator login attempt");
       return res.status(401).json({ error: redactSecrets(String(err?.message || err)) });
     }
@@ -104,6 +111,24 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   // Protect all remaining /api/* endpoints and /stream for remote access
   app.use("/api", requireAuth);
+
+  app.post("/api/auth/change", requireRateLimit(authLimiter, "auth_change"), (req, res) => {
+    try {
+      const currentPasscode = req.body?.current_passcode != null ? String(req.body.current_passcode) : null;
+      const newPasscode = String(req.body?.new_passcode || "");
+      const session = auth.changePasscode(currentPasscode, newPasscode, isLocalDirectRequest(req));
+      const oldTok = auth.extractBearer(req);
+      if (oldTok) auth.revokeToken(oldTok);
+      auditSecurity(req, "warn", `Operator passcode updated (${auth.getPasscodeKind()})`);
+      return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
+    } catch (err: any) {
+      if (err instanceof AuthLockoutError) {
+        res.setHeader("Retry-After", String(err.retryAfterSec));
+        return res.status(429).json({ error: err.message, retry_after_sec: err.retryAfterSec });
+      }
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
 
   // ------------------------------------------------------------------ diagnostics & overview
   app.get("/api/diagnostics", (_req, res) => {
@@ -453,10 +478,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/report", (req, res) => {
-    const md = engine.renderReport(
-      req.query.model ? String(req.query.model) : null,
-      req.query.run ? Number(req.query.run) : null
-    );
+    const hours = req.query.hours ? Number(req.query.hours) : null;
+    const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
+    const md = engine.renderReport({
+      symbol: req.query.symbol ? String(req.query.symbol).toUpperCase() : null,
+      sinceTs,
+      tf: req.query.tf ? String(req.query.tf) : null,
+      qset: req.query.qset ? String(req.query.qset) : null,
+      runId: req.query.run ? Number(req.query.run) : null,
+      model: req.query.model ? String(req.query.model) : null,
+    });
     res.type("text/markdown").send(md);
   });
 
@@ -596,17 +627,39 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/strategy", (_req, res) => {
-    const entryFee = engine.s.entry_mode === "maker" ? engine.s.maker_fee_bp : engine.s.taker_fee_bp;
-    const entrySlip = engine.s.entry_mode === "maker" ? 0 : engine.s.slippage_bp;
+    const s = engine.s;
+    const entryFee = s.entry_mode === "maker" ? s.maker_fee_bp : s.taker_fee_bp;
+    const entrySlip = s.entry_mode === "maker" ? 0 : s.slippage_bp;
     const entryCost = entryFee + entrySlip;
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
+    const measuredStopN = engine.trades.filter((t) => t.status === "closed" && (t.close_reason === "stop" || t.close_reason === "stop_loss")).length;
     res.json({
-      strategy: engine.s.strategyView(),
+      strategy: s.strategyView(),
       choices: {},
+      open_trades: openTrades,
+      bounds: {
+        decision_tf: s.decision_tf,
+        horizon_bars: s.horizon_bars,
+        min_sl_bp: s.min_sl_bp,
+        min_sl_bp_vol: s.min_sl_bp_vol,
+        max_sl_bp: s.max_sl_bp,
+        sl_atr: s.sl_atr,
+        tp_atr: s.tp_atr,
+      },
       costs: {
-        entry_mode: engine.s.entry_mode,
-        target_bp: Math.round((entryCost + engine.s.maker_fee_bp) * 100) / 100,
-        stop_bp: Math.round((entryCost + engine.s.taker_fee_bp + engine.s.stop_slip_bp) * 100) / 100,
-        time_bp: Math.round((entryCost + engine.s.taker_fee_bp + engine.s.time_exit_slip_bp) * 100) / 100,
+        entry_mode: s.entry_mode,
+        target_bp: Math.round((entryCost + s.maker_fee_bp) * 100) / 100,
+        stop_bp: Math.round((entryCost + s.taker_fee_bp + s.stop_slip_bp) * 100) / 100,
+        time_bp: Math.round((entryCost + s.taker_fee_bp + s.time_exit_slip_bp) * 100) / 100,
+        maker_fee_bp: s.maker_fee_bp,
+        taker_fee_bp: s.taker_fee_bp,
+        slippage_bp: s.slippage_bp,
+        stop_slip_bp: s.stop_slip_bp,
+        time_exit_slip_bp: s.time_exit_slip_bp,
+        source: {
+          stop_slip: measuredStopN >= 3 ? "measured" : "default",
+          measured_stops: measuredStopN,
+        },
       },
     });
   });
@@ -624,7 +677,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/config", (_req, res) => {
-    res.json(engine.s.configView());
+    const s = engine.s;
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
+    res.json({
+      ...s.configView(),
+      context: {
+        bracket_mode: s.bracket_mode,
+        entry_mode: s.entry_mode,
+        open_trades: openTrades,
+      },
+    });
   });
 
   app.post("/api/config", requireRateLimit(controlLimiter, "config"), async (req, res) => {
@@ -701,18 +763,24 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         api_secret: keyHint(pair[1]),
       };
     }
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
     const activeInfo = {
       api_key: keyHint(s.binance_api_key),
       api_secret: keyHint(s.binance_api_secret),
       connected: Boolean(engine.privateClient && !engine.syncError),
       error: engine.syncError,
       venue: s.venue,
+      equity: engine.accountState?.wallet?.equity ?? null,
+      available: engine.accountState?.wallet?.available ?? null,
     };
     res.json({
       storage: "vault",
+      open_trades: openTrades,
       gemini: {
         ...keyHint(s.getModelApiKey("gemini")),
         model_id: s.getModelId("gemini"),
+        requests_last_hour: engine.budget.used(),
+        budget_per_hour: engine.budget.perHour,
         managed_by_env: true,
       },
       active_model: s.model_provider,

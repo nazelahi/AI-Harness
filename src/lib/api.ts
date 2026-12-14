@@ -3,26 +3,21 @@ import { setState } from "./store";
 
 export const API_BASE = "";
 
-const AUTH_STORAGE_KEY = "calibrain.authToken";
-let authToken: string | null = (() => {
-  if (typeof window === "undefined") return null;
+type AuthKind = "pin4" | "passphrase" | "token" | null;
+type AuthMode = "env_token" | "claimed" | "unclaimed";
+
+let authToken: string | null = null;
+if (typeof window !== "undefined") {
   try {
-    return localStorage.getItem(AUTH_STORAGE_KEY);
+    localStorage.removeItem("calibrain.authToken");
   } catch {
-    return null;
+    // ignore storage failures
   }
-})();
+}
+
 export const getAuthToken = () => authToken;
 export const setAuthToken = (tok: string | null) => {
   authToken = tok && tok.trim() ? tok.trim() : null;
-  if (typeof window !== "undefined") {
-    try {
-      if (authToken) localStorage.setItem(AUTH_STORAGE_KEY, authToken);
-      else localStorage.removeItem(AUTH_STORAGE_KEY);
-    } catch {
-      // ignore storage failures
-    }
-  }
 };
 
 export const WS_URL = (): string => {
@@ -52,13 +47,15 @@ export async function api<T = any>(path: string, opts?: RequestInit): Promise<T>
           authenticated: false,
           local: false,
           mode: body.mode || s.auth.mode,
+          passcodeKind: body.passcode_kind ?? s.auth.passcodeKind,
         },
       }));
     }
-    const err = new Error(body.error || r.statusText) as Error & { status?: number; authRequired?: boolean; liveConfirmationRequired?: boolean };
+    const err = new Error(body.error || r.statusText) as Error & { status?: number; authRequired?: boolean; liveConfirmationRequired?: boolean; retryAfterSec?: number };
     err.status = r.status;
     err.authRequired = !!body?.auth_required;
     err.liveConfirmationRequired = !!body?.live_confirmation_required;
+    err.retryAfterSec = typeof body?.retry_after_sec === "number" ? body.retry_after_sec : undefined;
     throw err;
   }
   return (r.headers.get("content-type")?.includes("json") ? r.json() : r.text()) as Promise<T>;
@@ -68,13 +65,14 @@ export const post = <T = any>(path: string, body?: unknown) =>
   api<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 
 export async function refreshAuthStatus() {
-  const st = await api<{ local: boolean; authenticated: boolean; requires_auth: boolean; mode: "env_token" | "claimed" | "unclaimed" }>("/api/auth/status");
+  const st = await api<{ local: boolean; authenticated: boolean; requires_auth: boolean; mode: AuthMode; passcode_kind?: AuthKind }>("/api/auth/status");
   setState({
     auth: {
       checked: true,
       requiresAuth: !!st.requires_auth,
       authenticated: !!st.authenticated,
       mode: st.mode || "unclaimed",
+      passcodeKind: st.passcode_kind ?? null,
       local: !!st.local,
     },
   });
@@ -82,20 +80,33 @@ export async function refreshAuthStatus() {
 }
 
 export async function claimPasscode(passcode: string) {
-  const res = await post<{ ok: boolean; token: string; expiresAt: number; mode: "env_token" | "claimed" | "unclaimed" }>("/api/auth/claim", { passcode });
+  const res = await post<{ ok: boolean; token: string; expiresAt: number; mode: AuthMode; passcode_kind?: AuthKind }>("/api/auth/claim", { passcode });
   setAuthToken(res.token);
   setState((s) => ({
-    auth: { ...s.auth, checked: true, authenticated: true, mode: res.mode || "claimed" },
+    auth: { ...s.auth, checked: true, authenticated: true, mode: res.mode || "claimed", passcodeKind: res.passcode_kind ?? s.auth.passcodeKind },
     apiError: null,
   }));
   return res;
 }
 
 export async function loginPasscode(passcode: string) {
-  const res = await post<{ ok: boolean; token: string; expiresAt: number; mode: "env_token" | "claimed" | "unclaimed" }>("/api/auth/login", { passcode });
+  const res = await post<{ ok: boolean; token: string; expiresAt: number; mode: AuthMode; passcode_kind?: AuthKind }>("/api/auth/login", { passcode });
   setAuthToken(res.token);
   setState((s) => ({
-    auth: { ...s.auth, checked: true, authenticated: true, mode: res.mode || s.auth.mode },
+    auth: { ...s.auth, checked: true, authenticated: true, mode: res.mode || s.auth.mode, passcodeKind: res.passcode_kind ?? s.auth.passcodeKind },
+    apiError: null,
+  }));
+  return res;
+}
+
+export async function changePasscode(currentPasscode: string | null, newPasscode: string) {
+  const res = await post<{ ok: boolean; token: string; expiresAt: number; mode: AuthMode; passcode_kind?: AuthKind }>("/api/auth/change", {
+    ...(currentPasscode != null ? { current_passcode: currentPasscode } : {}),
+    new_passcode: newPasscode,
+  });
+  setAuthToken(res.token);
+  setState((s) => ({
+    auth: { ...s.auth, checked: true, authenticated: true, mode: res.mode || "claimed", passcodeKind: res.passcode_kind ?? s.auth.passcodeKind },
     apiError: null,
   }));
   return res;

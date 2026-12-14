@@ -4,11 +4,14 @@ import path from "node:path";
 import type { NextFunction, Request, Response } from "express";
 import { redactSecrets } from "./secrets.ts";
 
+export type PasscodeKind = "pin4" | "passphrase";
+
 export interface AuthFileData {
   version: 1;
   salt: string;
   hash: string;
   claimed_at: number;
+  kind?: PasscodeKind;
 }
 
 export interface AuthStatus {
@@ -17,6 +20,7 @@ export interface AuthStatus {
   requires_auth: boolean;
   mode: "env_token" | "claimed" | "unclaimed";
   claimed: boolean;
+  passcode_kind: PasscodeKind | "token" | null;
 }
 
 export interface SessionPayload {
@@ -77,8 +81,13 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 
 export class RateLimiter {
   private hits = new Map<string, number[]>();
+  private windowMs: number;
+  private maxHits: number;
 
-  constructor(private windowMs: number, private maxHits: number) {}
+  constructor(windowMs: number, maxHits: number) {
+    this.windowMs = windowMs;
+    this.maxHits = maxHits;
+  }
 
   check(key: string, nowMs = Date.now()): { allowed: boolean; remaining: number; retryAfterSec: number } {
     const cutoff = nowMs - this.windowMs;
@@ -102,11 +111,32 @@ export class RateLimiter {
   }
 }
 
+const MAX_FAILS_BEFORE_LOCKOUT = 5;
+const MAX_LOCKOUT_SEC = 900;
+
+export class AuthLockoutError extends Error {
+  retryAfterSec: number;
+  constructor(retryAfterSec: number) {
+    super(`Too many failed passcode attempts; retry in ${retryAfterSec}s`);
+    this.name = "AuthLockoutError";
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+export function validatePasscodeFormat(passcode: string): { ok: true; clean: string; kind: PasscodeKind } | { ok: false; error: string } {
+  const clean = (passcode || "").trim();
+  if (/^\d{4}$/.test(clean)) return { ok: true, clean, kind: "pin4" };
+  if (clean.length >= 8) return { ok: true, clean, kind: "passphrase" };
+  return { ok: false, error: "Enter a 4-digit PIN or a passcode of at least 8 characters" };
+}
+
 export class AuthManager {
   private authFilePath: string;
   private signingSecret: string;
   private revokedJtis = new Set<string>();
   private claimedRecord: AuthFileData | null = null;
+  private failedAttempts = 0;
+  private lockoutUntilMs = 0;
 
   constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
     this.authFilePath = opts.authFilePath || path.resolve(process.cwd(), ".data", "auth.json");
@@ -159,6 +189,14 @@ export class AuthManager {
     if (this.envAccessToken) return "env_token";
     if (this.claimedRecord) return "claimed";
     return "unclaimed";
+  }
+
+  getPasscodeKind(): PasscodeKind | "token" | null {
+    if (this.envAccessToken) return "token";
+    if (this.claimedRecord) {
+      return this.claimedRecord.kind === "pin4" ? "pin4" : "passphrase";
+    }
+    return null;
   }
 
   issueSessionToken(sub = "operator"): { token: string; expiresAt: number } {
@@ -254,7 +292,30 @@ export class AuthManager {
       requires_auth: !local,
       mode,
       claimed: mode !== "unclaimed",
+      passcode_kind: this.getPasscodeKind(),
     };
+  }
+
+  private assertNotLockedOut(now = Date.now()): void {
+    if (this.lockoutUntilMs > now) {
+      throw new AuthLockoutError(Math.max(1, Math.ceil((this.lockoutUntilMs - now) / 1000)));
+    }
+  }
+
+  private recordFailure(now = Date.now(), label = "Invalid passcode"): never {
+    this.failedAttempts += 1;
+    if (this.failedAttempts >= MAX_FAILS_BEFORE_LOCKOUT) {
+      const retrySec = Math.min(MAX_LOCKOUT_SEC, 60 * Math.pow(2, this.failedAttempts - MAX_FAILS_BEFORE_LOCKOUT));
+      this.lockoutUntilMs = now + retrySec * 1000;
+      throw new AuthLockoutError(retrySec);
+    }
+    const left = MAX_FAILS_BEFORE_LOCKOUT - this.failedAttempts;
+    throw new Error(this.failedAttempts >= 2 ? `${label} (${left} attempt${left === 1 ? "" : "s"} left)` : label);
+  }
+
+  private clearFailures(): void {
+    this.failedAttempts = 0;
+    this.lockoutUntilMs = 0;
   }
 
   claim(passcode: string): { token: string; expiresAt: number } {
@@ -264,23 +325,27 @@ export class AuthManager {
     if (this.claimedRecord) {
       throw new Error("Operator access is already claimed; sign in with your passcode");
     }
-    const clean = (passcode || "").trim();
-    if (clean.length < 8) {
-      throw new Error("Passcode must be at least 8 characters");
+    const parsed = validatePasscodeFormat(passcode);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
     }
     const salt = crypto.randomBytes(16).toString("hex");
-    const hash = this.hashPasscode(clean, salt);
-    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000 });
+    const hash = this.hashPasscode(parsed.clean, salt);
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind });
+    this.clearFailures();
     return this.issueSessionToken("operator");
   }
 
   login(passcode: string): { token: string; expiresAt: number } {
+    const now = Date.now();
+    this.assertNotLockedOut(now);
     const clean = (passcode || "").trim();
     if (!clean) throw new Error("Passcode is required");
     if (this.envAccessToken) {
       if (!timingSafeEqualStr(clean, this.envAccessToken)) {
-        throw new Error("Invalid operator access token");
+        this.recordFailure(now, "Invalid operator access token");
       }
+      this.clearFailures();
       return this.issueSessionToken("env_operator");
     }
     if (!this.claimedRecord) {
@@ -288,8 +353,35 @@ export class AuthManager {
     }
     const computed = this.hashPasscode(clean, this.claimedRecord.salt);
     if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
-      throw new Error("Invalid passcode");
+      this.recordFailure(now, "Invalid passcode");
     }
+    this.clearFailures();
+    return this.issueSessionToken("operator");
+  }
+
+  changePasscode(currentPasscode: string | null, newPasscode: string, bypassCurrentCheck = false): { token: string; expiresAt: number } {
+    if (this.envAccessToken) {
+      throw new Error("Operator passcode is managed by CALIBRAIN_ACCESS_TOKEN");
+    }
+    const now = Date.now();
+    if (this.claimedRecord && !bypassCurrentCheck) {
+      this.assertNotLockedOut(now);
+      const cur = (currentPasscode || "").trim();
+      if (!cur) throw new Error("Current passcode is required");
+      const computed = this.hashPasscode(cur, this.claimedRecord.salt);
+      if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
+        this.recordFailure(now, "Current passcode is incorrect");
+      }
+      this.clearFailures();
+    }
+    const parsed = validatePasscodeFormat(newPasscode);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = this.hashPasscode(parsed.clean, salt);
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind });
+    this.clearFailures();
     return this.issueSessionToken("operator");
   }
 }

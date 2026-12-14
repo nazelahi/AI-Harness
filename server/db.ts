@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import type { PersistedEngineState } from "./persistence.ts";
 
@@ -22,7 +23,7 @@ export function initDb(): SqliteDb | null {
   if (db) return db;
   try {
     // Node 22.5+ / 24 built-in SQLite (no native C++ rebuild needed for Electron)
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const require = createRequire(import.meta.url);
     const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string) => SqliteDb };
     const dir = getDataDir();
     fs.mkdirSync(dir, { recursive: true });

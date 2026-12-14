@@ -296,6 +296,204 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
       assert.equal(val.overall.return_distribution.independent_windows, 1);
       assert.ok(val.overall.return_distribution.brier_model != null);
     }
+
+    // Test computeMetrics empty spearman null-safety, pending labels ETA, and filtered renderReport
+    const dir2 = makeTempDir();
+    try {
+      const unlabelledEng = new Engine(s, { persistenceDir: dir2 });
+      const emptyMetrics = unlabelledEng.computeMetrics({});
+      assert.equal(emptyMetrics.edge.spearman_ev_vs_realised_r, null);
+      assert.equal(emptyMetrics.pending_labels, 0);
+      unlabelledEng.decisions.push({
+        id: 99,
+        run_id: 1,
+        ts: Date.now() / 1000 - 300,
+        symbol: "ETHUSDT",
+        decision_tf: "5",
+        model_provider: "gemini",
+        action: "flat",
+        price: 3000,
+        sl_bp: 40,
+        tp_bp: 60,
+        horizon_min: 120,
+        latency_ms: 150,
+        error_kind: null,
+        error_msg: null,
+        issues_json: [],
+        parsed_json: null,
+        decision_json: {},
+        state_json: null,
+        label_json: null,
+        attempts: 2,
+        probe: null,
+        probe_of: null,
+        qset_version: "perp-v2",
+      });
+      const pendingMetrics = unlabelledEng.computeMetrics({ symbol: "ETHUSDT" });
+      assert.equal(pendingMetrics.pending_labels, 1);
+      assert.ok(typeof pendingMetrics.next_label_eta_s === "number" && pendingMetrics.next_label_eta_s > 0);
+      assert.equal(pendingMetrics.ops.retried_requests, 1);
+      assert.equal(pendingMetrics.per_symbol.length, 1);
+      assert.equal(pendingMetrics.per_symbol[0].symbol, "ETHUSDT");
+      const md = unlabelledEng.renderReport({ symbol: "ETHUSDT", model: "gemini" });
+      assert.ok(md.includes("symbol=ETHUSDT"));
+      assert.ok(md.includes("1 pending"));
+
+      // Verify computeValidation scopes execution/trades by tf/model/runId and averages gross_edge_r per decision
+      unlabelledEng.persistence.flushNow();
+      assert.ok(unlabelledEng.persistence.diagnostics.saves_ok >= 1);
+      const baseTs = Math.floor(Date.now() / 1000) - 20_000;
+      unlabelledEng.decisions.push(
+        {
+          id: 101,
+          run_id: 1,
+          ts: baseTs,
+          symbol: "BTCUSDT",
+          decision_tf: "5",
+          model_provider: "gemini",
+          action: "long",
+          price: 60000,
+          sl_bp: 50,
+          tp_bp: 75,
+          horizon_min: 15,
+          latency_ms: 100,
+          error_kind: null,
+          error_msg: null,
+          issues_json: [],
+          parsed_json: { long_bracket: { type: "choice", probs: { target_first: 0.5, stop_first: 0.3, neither: 0.2 } } },
+          decision_json: { ev_long_r: 0.2, ev_short_r: -0.2, meta: { base_rates: {} } },
+          state_json: null,
+          label_json: { long_r: 0.5, short_r: -0.5, long_bracket: "target_first", short_bracket: "stop_first" },
+          attempts: 1,
+          probe: null,
+          probe_of: null,
+          qset_version: "perp-v2",
+        },
+        {
+          id: 102,
+          run_id: 2,
+          ts: baseTs + 3600,
+          symbol: "BTCUSDT",
+          decision_tf: "15",
+          model_provider: "gemini",
+          action: "long",
+          price: 60000,
+          sl_bp: 100,
+          tp_bp: 150,
+          horizon_min: 15,
+          latency_ms: 120,
+          error_kind: null,
+          error_msg: null,
+          issues_json: [],
+          parsed_json: { long_bracket: { type: "choice", probs: { target_first: 0.5, stop_first: 0.3, neither: 0.2 } } },
+          decision_json: { ev_long_r: 0.2, ev_short_r: -0.2, meta: { base_rates: {} } },
+          state_json: null,
+          label_json: { long_r: 0.5, short_r: -0.5, long_bracket: "target_first", short_bracket: "stop_first" },
+          attempts: 1,
+          probe: null,
+          probe_of: null,
+          qset_version: "perp-v2",
+        }
+      );
+      unlabelledEng.trades.push(
+        {
+          id: 201,
+          run_id: 1,
+          decision_id: 101,
+          symbol: "BTCUSDT",
+          side: "long",
+          mode: "strict",
+          status: "closed",
+          entry_mode: "taker",
+          opened_ts: baseTs,
+          closed_ts: baseTs + 300,
+          ref_price: 60000,
+          decision_price: 60000,
+          entry_price: 60000,
+          exit_price: 60300,
+          requested_qty: 0.1,
+          qty: 0.1,
+          notional: 6000,
+          risk_usd: 30,
+          ev_r: 0.2,
+          sl_price: 59700,
+          tp_price: 60450,
+          exchange_sl_price: 59700,
+          horizon_min: 15,
+          horizon_ts: baseTs + 900,
+          fees: 6,
+          pnl_usdt: 24,
+          realized_pnl: 24,
+          r_multiple: 0.8,
+          r_mult: 0.8,
+          close_reason: "target",
+          entry_slip_bp: 2,
+          exit_slip_bp: 0,
+          exit_fills: 1,
+          entry_wait_ms: 0,
+          entry_latency_ms: 100,
+          order_id: null,
+          client_order_id: null,
+          sl_order_id: null,
+          tp_order_id: null,
+          reconciled: true,
+          protection_verified: true,
+        },
+        {
+          id: 202,
+          run_id: 2,
+          decision_id: 102,
+          symbol: "BTCUSDT",
+          side: "long",
+          mode: "strict",
+          status: "closed",
+          entry_mode: "taker",
+          opened_ts: baseTs + 3600,
+          closed_ts: baseTs + 3900,
+          ref_price: 60000,
+          decision_price: 60000,
+          entry_price: 60000,
+          exit_price: 59400,
+          requested_qty: 0.1,
+          qty: 0.1,
+          notional: 6000,
+          risk_usd: 60,
+          ev_r: 0.2,
+          sl_price: 59400,
+          tp_price: 60900,
+          exchange_sl_price: 59400,
+          horizon_min: 15,
+          horizon_ts: baseTs + 4500,
+          fees: 6,
+          pnl_usdt: -66,
+          realized_pnl: -66,
+          r_multiple: -1.1,
+          r_mult: -1.1,
+          close_reason: "stop",
+          entry_slip_bp: 4,
+          exit_slip_bp: 3,
+          exit_fills: 1,
+          entry_wait_ms: 0,
+          entry_latency_ms: 120,
+          order_id: null,
+          client_order_id: null,
+          sl_order_id: null,
+          tp_order_id: null,
+          reconciled: true,
+          protection_verified: true,
+        }
+      );
+      const valTf5 = unlabelledEng.computeValidation({ tf: "5" });
+      assert.equal(valTf5.execution.trades, 1);
+      assert.equal(valTf5.execution.closed, 1);
+      assert.equal(valTf5.execution.entry_latency_ms?.mean, 100);
+      const valAll = unlabelledEng.computeValidation({});
+      assert.equal(valAll.execution.trades, 2);
+      const expectedGrossR = Math.round(((0.5 + valAll.edge_vs_cost.model_side_all_bars.cost_bp / 50 + (0.5 + valAll.edge_vs_cost.model_side_all_bars.cost_bp / 100)) / 2) * 1000) / 1000;
+      assert.equal(valAll.edge_vs_cost.model_side_all_bars.gross_edge_r, expectedGrossR);
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -488,18 +488,24 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
 export class BinancePrivateClient {
   private timeOffsetMs = 0;
   private dualSidePosition: boolean | null = null;
+  private apiKey: string;
+  private apiSecret: string;
+  private venueSpec: { private_rest: string; name?: string };
   private fetchImpl: typeof fetch;
   private onDiagnostic?: (source: string, message: string, level?: "info" | "warn" | "error") => void;
 
   constructor(
-    private apiKey: string,
-    private apiSecret: string,
-    private venueSpec: { private_rest: string; name?: string },
+    apiKey: string,
+    apiSecret: string,
+    venueSpec: { private_rest: string; name?: string },
     opts: {
       fetchImpl?: typeof fetch;
       onDiagnostic?: (source: string, message: string, level?: "info" | "warn" | "error") => void;
     } = {}
   ) {
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.venueSpec = venueSpec;
     this.fetchImpl = opts.fetchImpl || fetch;
     this.onDiagnostic = opts.onDiagnostic;
   }
@@ -888,6 +894,16 @@ export class BinancePrivateStream {
   private lastRenewTs: number | null = null;
   private lastError: string | null = null;
   private connected = false;
+  private apiKey: string;
+  private venueSpec: { private_rest: string; private_ws: string };
+  private cb: {
+    onStatus: (connected: boolean, err?: string, health?: PrivateStreamHealth) => void;
+    onWallet: (rows: any[]) => void;
+    onExecution: (rows: any[]) => void;
+    onOrder?: (rows: any[]) => void;
+    onPosition?: (rows: any[]) => void;
+    onDiagnostic?: (source: string, msg: string, level?: "info" | "warn" | "error") => void;
+  };
   private fetchImpl: typeof fetch;
   private wsFactory: (url: string) => WebSocket;
   private renewIntervalMs: number;
@@ -897,10 +913,10 @@ export class BinancePrivateStream {
   private maxBackoffMs: number;
 
   constructor(
-    private apiKey: string,
+    apiKey: string,
     _apiSecret: string,
-    private venueSpec: { private_rest: string; private_ws: string },
-    private cb: {
+    venueSpec: { private_rest: string; private_ws: string },
+    cb: {
       onStatus: (connected: boolean, err?: string, health?: PrivateStreamHealth) => void;
       onWallet: (rows: any[]) => void;
       onExecution: (rows: any[]) => void;
@@ -918,6 +934,9 @@ export class BinancePrivateStream {
       maxBackoffMs?: number;
     } = {}
   ) {
+    this.apiKey = apiKey;
+    this.venueSpec = venueSpec;
+    this.cb = cb;
     this.fetchImpl = opts.fetchImpl || fetch;
     this.wsFactory = opts.wsFactory || ((url: string) => new WebSocket(url));
     this.renewIntervalMs = opts.renewIntervalMs ?? 25 * 60_000; // renew every 25m (Binance expires at 60m)

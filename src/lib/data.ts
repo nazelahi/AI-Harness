@@ -128,10 +128,12 @@ export function connectSocket() {
       setState((s) => ({ socket: { ...s.socket, lastMsg: now, msgs: s.socket.msgs + 1 } }));
       const kind: string = msg.kind;
       if (kind === "account") setState((s) => (s.ov ? { ov: { ...s.ov, account: msg.data } } : {}));
-      else if (kind === "decision" || kind === "probe" || kind === "labels") soon("dec", loadDecisions);
-      else if (kind === "trade") {
+      else if (kind === "decision" || kind === "probe" || kind === "labels") {
+        soon("dec", loadDecisions);
+        setState((s) => ({ rev: { ...s.rev, eval: s.rev.eval + 1 } }));
+      } else if (kind === "trade") {
         soon("ov", loadOverview);
-        setState((s) => ({ rev: { ...s.rev, trades: s.rev.trades + 1 } }));
+        setState((s) => ({ rev: { ...s.rev, trades: s.rev.trades + 1, eval: s.rev.eval + 1 } }));
       } else if (kind === "news") soon("news", loadNews, 500);
       else if (kind === "settings") soon("ov", loadOverview);
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);

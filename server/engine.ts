@@ -1125,12 +1125,19 @@ export class Engine {
   async setGeminiKey(apiKey: string) {
     const trimmed = (apiKey || "").trim();
     if (!trimmed) throw new Error("Gemini API key is required");
-    saveEnv({ GEMINI_API_KEY: trimmed });
-    this.kairos = new ModelClient(this.s);
-    const test = await this.kairos.testModel("gemini");
+    const prevEnvKey = process.env.GEMINI_API_KEY;
+    const prevKairos = this.kairos;
+    process.env.GEMINI_API_KEY = trimmed;
+    const candidate = new ModelClient(this.s);
+    const test = await candidate.testModel("gemini");
     if (!test.ok) {
+      if (prevEnvKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevEnvKey;
+      this.kairos = prevKairos;
       throw new Error(`Gemini test failed: ${test.error}`);
     }
+    saveEnv({ GEMINI_API_KEY: trimmed });
+    this.kairos = candidate;
     this.emit("event", this.recordEvent("info", "keys", `Custom Gemini API key saved & verified (${test.model}, ${test.latency_ms}ms)`));
     this.emit("settings", {});
     return { ok: true, latency_ms: test.latency_ms, model: test.model };
@@ -2797,6 +2804,12 @@ export class Engine {
     const okDecs = decs.filter((d) => !d.error_kind);
     const errDecs = decs.filter((d) => !!d.error_kind);
     const lab = okDecs.filter((d) => d.label_json != null);
+    const pending = okDecs.filter((d) => d.label_json == null);
+    const nowSec = Date.now() / 1000;
+    const pendingEtas = pending
+      .map((d) => Math.max(0, Math.round(d.ts + (d.horizon_min || 120) * 60 - nowSec)))
+      .filter((x) => Number.isFinite(x));
+    const nextLabelEtaS = pendingEtas.length ? Math.min(...pendingEtas) : null;
     const lats = okDecs.map((d) => d.latency_ms).filter((x): x is number => typeof x === "number").sort((a, b) => a - b);
     const toks = okDecs.map((d) => d.usage_json?.approx_input_tokens).filter((x): x is number => typeof x === "number");
 
@@ -2806,7 +2819,12 @@ export class Engine {
     for (const d of okDecs) policyActions[d.action] = (policyActions[d.action] || 0) + 1;
 
     // Trades metrics
-    const trades = this.trades.filter((t) => (!filters.runId || t.run_id === filters.runId) && (!filters.symbol || t.symbol === filters.symbol));
+    const trades = this.trades.filter(
+      (t) =>
+        (!filters.runId || t.run_id === filters.runId) &&
+        (!filters.symbol || t.symbol === filters.symbol) &&
+        (!filters.sinceTs || t.opened_ts >= filters.sinceTs)
+    );
     const closed = trades.filter((t) => t.status === "closed");
     const pnls = closed.map((t) => t.pnl_usdt || 0);
     const rs = closed.map((t) => t.r_multiple).filter((x): x is number => typeof x === "number");
@@ -2815,13 +2833,27 @@ export class Engine {
     const netPnl = pnls.reduce((a, b) => a + b, 0);
     const fees = closed.reduce((a, t) => a + t.fees, 0);
 
-    // Max drawdown
+    // Max drawdown + chronological equity curve
     let cum = 0, peak = 0, maxDd = 0;
-    for (const t of [...closed].sort((a, b) => (a.closed_ts || 0) - (b.closed_ts || 0))) {
-      cum += t.pnl_usdt || 0;
+    const sortedClosed = [...closed].sort((a, b) => (a.closed_ts || a.opened_ts || 0) - (b.closed_ts || b.opened_ts || 0));
+    const equityCurve = sortedClosed.map((t) => {
+      const pnl = t.pnl_usdt || 0;
+      cum += pnl;
       peak = Math.max(peak, cum);
-      maxDd = Math.max(maxDd, peak - cum);
-    }
+      const dd = peak - cum;
+      maxDd = Math.max(maxDd, dd);
+      return {
+        ts: t.closed_ts || t.opened_ts || 0,
+        symbol: t.symbol,
+        side: t.side,
+        mode: t.mode || "strict",
+        pnl: roundTo(pnl, 2),
+        cum_pnl: roundTo(cum, 2),
+        dd: roundTo(dd, 2),
+        r: typeof t.r_multiple === "number" ? roundTo(t.r_multiple, 2) : null,
+        reason: t.close_reason || null,
+      };
+    });
 
     const byReason: Record<string, number> = {};
     const byMode: Record<string, { n: number; pnl: number; wins: number; win_rate: number }> = {};
@@ -3052,6 +3084,79 @@ export class Engine {
     }
 
     const avgPredEv = closed.map((t) => t.ev_r).filter((x): x is number => typeof x === "number");
+    const spEv = spearman(predEvs, realRs);
+
+    // Compact per-symbol breakdown for EVAL table
+    const symKeys = Array.from(new Set([...decs.map((d) => d.symbol), ...closed.map((t) => t.symbol)])).sort();
+    const perSymbolSummary = symKeys.map((sym) => {
+      const sDecs = okDecs.filter((d) => d.symbol === sym);
+      const sLab = lab.filter((d) => d.symbol === sym);
+      const sClosed = closed.filter((t) => t.symbol === sym);
+      const sPnl = sClosed.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
+      const sWins = sClosed.filter((t) => (t.pnl_usdt || 0) > 0).length;
+      const calcSymSkill = (q: "long_bracket" | "short_bracket") => {
+        let bm = 0, bb = 0, cnt = 0;
+        for (const d of sLab) {
+          const probs = d.parsed_json?.[q]?.probs;
+          const base = d.decision_json?.meta?.base_rates?.[q];
+          const actual = d.label_json?.[q];
+          if (!probs || !base || !actual) continue;
+          const k = BRACKET_IDS.indexOf(actual);
+          if (k < 0) continue;
+          const vm = BRACKET_IDS.map((id) => probs[id] ?? 0);
+          const vb = BRACKET_IDS.map((id) => base[id] ?? 0);
+          bm += brier(vm, k);
+          bb += brier(vb, k);
+          cnt++;
+        }
+        return cnt && bb > 0 ? roundTo(1 - bm / bb, 3) : null;
+      };
+      return {
+        symbol: sym,
+        requests: decs.filter((d) => d.symbol === sym).length,
+        ok: sDecs.length,
+        labelled: sLab.length,
+        pending: sDecs.length - sLab.length,
+        skill_long: calcSymSkill("long_bracket"),
+        skill_short: calcSymSkill("short_bracket"),
+        trades: sClosed.length,
+        win_rate: sClosed.length ? roundTo(sWins / sClosed.length, 3) : null,
+        net_pnl_usdt: roundTo(sPnl, 2),
+      };
+    });
+
+    const observations: string[] = [];
+    if (lab.length) {
+      observations.push(
+        `${lab.length} labelled decisions evaluated across ${new Set(lab.map((d) => d.symbol)).size} symbols${pending.length ? ` (${pending.length} pending)` : ""}.`
+      );
+      if (lbScore.n && lbScore.skill_vs_climatology != null) {
+        observations.push(
+          `Long bracket skill vs base rates: ${lbScore.skill_vs_climatology >= 0 ? "+" : ""}${lbScore.skill_vs_climatology} (${lbScore.skill_vs_climatology > 0 ? "beats" : "trails"} climatology, n=${lbScore.n}).`
+        );
+      }
+      if (sbScore.n && sbScore.skill_vs_climatology != null) {
+        observations.push(
+          `Short bracket skill vs base rates: ${sbScore.skill_vs_climatology >= 0 ? "+" : ""}${sbScore.skill_vs_climatology} (${sbScore.skill_vs_climatology > 0 ? "beats" : "trails"} climatology, n=${sbScore.n}).`
+        );
+      }
+      if (predEvs.length >= 10 && spEv != null) {
+        observations.push(`EV-to-realised-R rank correlation ρ = ${roundTo(spEv, 3)} across ${predEvs.length} side-decisions.`);
+      }
+      if (ss.n > 0) {
+        observations.push(`Strict signals: ${ss.n} labelled · mean ${roundTo(ss.mean_r ?? 0, 3)}R · win ${Math.round((ss.win_rate ?? 0) * 100)}%.`);
+      }
+    } else if (pending.length > 0) {
+      const etaTxt = nextLabelEtaS != null ? (nextLabelEtaS <= 60 ? "due within 1m" : `next label in ~${Math.ceil(nextLabelEtaS / 60)}m`) : "awaiting horizon";
+      observations.push(`${pending.length} completed decision${pending.length === 1 ? "" : "s"} awaiting horizon resolution (${etaTxt}).`);
+    } else {
+      observations.push("No labelled decisions yet — decisions are scored automatically after their horizon elapses.");
+    }
+    if (closed.length > 0) {
+      observations.push(
+        `Trading: ${closed.length} closed trade${closed.length === 1 ? "" : "s"} · net ${netPnl >= 0 ? "+" : ""}${roundTo(netPnl, 2)} USDT · win ${Math.round((wins.length / closed.length) * 100)}%.`
+      );
+    }
 
     return {
       ops: {
@@ -3066,12 +3171,15 @@ export class Engine {
         responses_with_issues: okDecs.filter((d) => d.issues_json?.length > 0).length,
         input_tokens_mean: toks.length ? Math.round(toks.reduce((a, b) => a + b, 0) / toks.length) : null,
         input_tokens_max: toks.length ? Math.max(...toks) : null,
-        retried_requests: 0,
+        retried_requests: decs.filter((d) => (d.attempts || 1) > 1).length,
       },
       policy: {
         actions: policyActions,
       },
       labelled: lab.length,
+      pending_labels: pending.length,
+      next_label_eta_s: nextLabelEtaS,
+      per_symbol: perSymbolSummary,
       trading: {
         closed: closed.length,
         net_pnl_usdt: roundTo(netPnl, 2),
@@ -3085,6 +3193,7 @@ export class Engine {
         by_reason: byReason,
         by_side: bySide,
         attempts_by_status: attemptsByStatus,
+        equity_curve: equityCurve,
         execution: {
           entry_slip_bp: distStats(entrySlips),
           stop_exit_slip_bp: distStats(stopSlips),
@@ -3097,7 +3206,7 @@ export class Engine {
       },
       edge: {
         n: predEvs.length,
-        spearman_ev_vs_realised_r: roundTo(spearman(predEvs, realRs) ?? 0, 3),
+        spearman_ev_vs_realised_r: spEv != null ? roundTo(spEv, 3) : null,
         by_predicted_ev: byPredEv,
         strict_signals_n: ss.n,
         strict_signals_mean_r: ss.mean_r,
@@ -3131,13 +3240,7 @@ export class Engine {
         fitted_at: this.calibrator.fitted_at,
         report: this.calibrator.report,
       },
-      observations: lab.length
-        ? [
-            `${lab.length} labelled decisions evaluated across ${new Set(lab.map((d) => d.symbol)).size} symbols.`,
-            ...(lbScore.n ? [`Long bracket skill vs base rates: ${lbScore.skill_vs_climatology} (n=${lbScore.n}).`] : []),
-            ...(sbScore.n ? [`Short bracket skill vs base rates: ${sbScore.skill_vs_climatology} (n=${sbScore.n}).`] : []),
-          ]
-        : ["No labelled decisions yet — decisions are scored automatically after their horizon elapses."],
+      observations,
       news: {
         requests: this.newsStats.requests,
         ok: this.newsStats.ok,
@@ -3258,8 +3361,18 @@ export class Engine {
           : { ok: false, why: "90% CI includes 0" };
     }
 
-    const closedTrades = this.trades.filter((t) => t.status === "closed" && (!filters.runId || t.run_id === filters.runId));
     const decById = new Map<number, DecisionRecord>(this.decisions.map((d) => [d.id, d]));
+    const filteredTrades = this.trades.filter((t) => {
+      if (filters.runId && t.run_id !== filters.runId) return false;
+      if (filters.model || filters.tf) {
+        const d = t.decision_id ? decById.get(t.decision_id) : undefined;
+        if (!d) return false;
+        if (filters.model && d.model_provider !== filters.model) return false;
+        if (filters.tf && d.decision_tf !== filters.tf) return false;
+      }
+      return true;
+    });
+    const closedTrades = filteredTrades.filter((t) => t.status === "closed");
 
     const buildGroups = (keys: (string | number)[], keyFn: (d: DecisionRecord) => (string | number)[], tradeKeyFn: (t: TradeRecord, d?: DecisionRecord) => (string | number)[]) => {
       const map = new Map<string | number, { decs: DecisionRecord[]; trades: TradeRecord[] }>();
@@ -3344,6 +3457,7 @@ export class Engine {
     const costs = computeCosts(this.s);
     const edgeSet = (arr: DecisionRecord[]) => {
       const rs: number[] = [];
+      const grossRs: number[] = [];
       const bps: number[] = [];
       const costBps: number[] = [];
       for (const d of arr) {
@@ -3353,6 +3467,7 @@ export class Engine {
         const sl = d.sl_bp || 40;
         const grossR = r + costBp / sl;
         rs.push(r);
+        grossRs.push(grossR);
         bps.push(grossR * sl);
         costBps.push(costBp);
       }
@@ -3360,12 +3475,13 @@ export class Engine {
       const grossBp = bps.reduce((a, b) => a + b, 0) / bps.length;
       const costBpMean = costBps.reduce((a, b) => a + b, 0) / costBps.length;
       const netR = rs.reduce((a, b) => a + b, 0) / rs.length;
+      const grossRMean = grossRs.reduce((a, b) => a + b, 0) / grossRs.length;
       return {
         n: rs.length,
         gross_edge_bp: roundTo(grossBp, 2),
         cost_bp: roundTo(costBpMean, 2),
         net_bp: roundTo(grossBp - costBpMean, 2),
-        gross_edge_r: roundTo(netR + costBpMean / Math.max(1, arr[0]?.sl_bp || 40), 3),
+        gross_edge_r: roundTo(grossRMean, 3),
         net_r: roundTo(netR, 3),
       };
     };
@@ -3432,10 +3548,11 @@ export class Engine {
       }
     }
 
-    const entrySlips = this.trades.map((t) => t.entry_slip_bp).filter((x): x is number => typeof x === "number");
+    const entrySlips = filteredTrades.map((t) => t.entry_slip_bp).filter((x): x is number => typeof x === "number");
     const stopSlips = closedTrades.filter((t) => t.close_reason === "stop").map((t) => t.exit_slip_bp).filter((x): x is number => typeof x === "number");
     const feeBps = closedTrades.filter((t) => t.notional > 0).map((t) => (t.fees / t.notional) * 10000);
-    const makerOrders = this.trades.filter((t) => t.entry_mode === "maker");
+    const entryLatencies = filteredTrades.map((t) => t.entry_latency_ms).filter((x): x is number => typeof x === "number");
+    const makerOrders = filteredTrades.filter((t) => t.entry_mode === "maker");
     const makerFilled = makerOrders.filter((t) => t.status === "open" || t.status === "closed");
     const makerWaits = makerFilled.map((t) => t.entry_wait_ms).filter((x): x is number => typeof x === "number");
     const makerMissedRs = makerOrders
@@ -3476,7 +3593,7 @@ export class Engine {
         strict_signals: edgeSet(lab.filter((d) => d.decision_json?.strict_action && d.decision_json.strict_action !== "flat")),
       },
       execution: {
-        trades: this.trades.length,
+        trades: filteredTrades.length,
         closed: closedTrades.length,
         implementation_shortfall_bp: distStats(entrySlips),
         entry_slip_vs_testnet_bp: distStats(entrySlips),
@@ -3492,7 +3609,7 @@ export class Engine {
           missed_trades: makerOrders.filter((t) => t.status === "unfilled").length,
           missed_mean_r: makerMissedRs.length ? roundTo(makerMissedRs.reduce((a, b) => a + b, 0) / makerMissedRs.length, 3) : null,
         },
-        entry_latency_ms: null,
+        entry_latency_ms: distStats(entryLatencies),
       },
       filters: { run: filters.runId ?? null, model: filters.model ?? this.s.model_provider, tf: filters.tf ?? this.s.decision_tf },
       live_cost_model: { target_bp: costs.target_bp, stop_bp: costs.stop_bp, time_bp: costs.neither_bp, entry_mode: this.s.entry_mode },
@@ -3590,18 +3707,50 @@ export class Engine {
     return { runs: out, overall };
   }
 
-  renderReport(model?: string | null, runId?: number | null): string {
-    const m = this.computeMetrics({ model, runId });
+  renderReport(
+    modelOrFilters?: string | null | { symbol?: string | null; sinceTs?: number | null; tf?: string | null; qset?: string | null; runId?: number | null; model?: string | null },
+    runId?: number | null
+  ): string {
+    const filters =
+      modelOrFilters && typeof modelOrFilters === "object"
+        ? modelOrFilters
+        : { model: modelOrFilters ?? null, runId: runId ?? null };
+    const m = this.computeMetrics(filters);
+    const mq = m.model_quality;
+    const rows = [mq.long_bracket, mq.short_bracket, mq.return_distribution, mq.direction, mq.big_move, mq.mean_reversion].filter((r: any) => r && r.n > 0);
+    const filterParts = [
+      filters.symbol ? `symbol=${filters.symbol}` : null,
+      filters.tf ? `tf=${filters.tf}m` : null,
+      filters.runId ? `run=#${filters.runId}` : null,
+      filters.qset ? `qset=${filters.qset}` : null,
+      filters.model ? `model=${filters.model}` : null,
+    ].filter(Boolean);
+
     return [
-      `# AI Harness Report`,
+      `# Calibrain Evaluation Report`,
       ``,
       `- **Venue**: ${this.s.venue_spec.label}`,
-      `- **Model**: ${model || this.s.model_spec.label} (${this.s.getModelId()})`,
-      `- **Timeframe**: ${this.s.decision_tf}m (horizon ${this.s.horizon_bars * this.s.decision_tf_minutes}m)`,
-      `- **Decisions**: ${m.ops.requests} (${m.ops.ok} ok, ${m.labelled} labelled)`,
-      `- **Closed Trades**: ${m.trading.closed} | Net PnL: ${m.trading.net_pnl_usdt} USDT`,
+      `- **Model**: ${filters.model || this.s.model_spec.label} (${this.s.getModelId()})`,
+      `- **Timeframe**: ${filters.tf || this.s.decision_tf}m (horizon ${this.s.horizon_bars * this.s.decision_tf_minutes}m)`,
+      ...(filterParts.length ? [`- **Filters**: ${filterParts.join(" · ")}`] : []),
+      `- **Decisions**: ${m.ops.requests} (${m.ops.ok} ok, ${m.labelled} labelled, ${m.pending_labels} pending)`,
+      `- **Edge**: ρ(EV, R) = ${m.edge.spearman_ev_vs_realised_r ?? "—"} · Strict ${m.edge.strict_signals_n} (${m.edge.strict_signals_mean_r ?? "—"}R) · Explore ${m.edge.exploration_signals_n} (${m.edge.exploration_signals_mean_r ?? "—"}R)`,
+      `- **Closed Trades**: ${m.trading.closed} | Net PnL: ${m.trading.net_pnl_usdt} USDT | Win Rate: ${m.trading.win_rate != null ? `${Math.round(m.trading.win_rate * 100)}%` : "—"}`,
+      ...(rows.length
+        ? [
+            ``,
+            `## Question Scores`,
+            `| Question | n | Score | Climatology | Skill |`,
+            `| --- | ---: | ---: | ---: | ---: |`,
+            ...rows.map((r: any) => {
+              const sc = "rps" in r ? r.rps : r.brier;
+              const cl = "rps_climatology" in r ? r.rps_climatology : r.brier_climatology;
+              return `| ${r.name} | ${r.n} | ${sc ?? "—"} | ${cl ?? "—"} | ${r.skill_vs_climatology ?? "—"} |`;
+            }),
+          ]
+        : []),
       ``,
-      `## Observations`,
+      `## Findings`,
       ...m.observations.map((o) => `- ${o}`),
     ].join("\n");
   }

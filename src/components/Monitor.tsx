@@ -217,7 +217,7 @@ function KairosPanel() {
   const facts: [string, React.ReactNode, string?][] = v2 ? [
     ["P(up), calibrated", <>{pct(d.p_up)} <span className="muted">raw {pct(d.p_up_raw)}</span></>, "Calibrated P(price higher at horizon); raw = model alone"],
     ["Big move", <>{pct(d.p_big_move)} <span className="muted">base {pct(d.p_big_move_base)}</span></>, "Calibrated P(move ≥ 1 stop either way) against its base rate"],
-    ["Mean reversion", p.mean_reversion ? pct(p.mean_reversion.p) : "—"],
+    ...(p.mean_reversion ? [["Mean reversion", pct(p.mean_reversion.p)] as [string, React.ReactNode, string?]] : []),
     ["Model weight", fx(typeof d.weights?.long_bracket === "object" ? d.weights.long_bracket.model : d.weights?.long_bracket, 2), "w in w × model + (1 − w) × base rates"],
     ...(d.events !== undefined ? [
       ["Events", d.events?.length ? d.events.join(", ").replace(/_/g, " ") : "none", "Market events on the decision bar. With trade trigger = events, trades happen only on these bars."],
@@ -431,7 +431,7 @@ function MarketMap({ visible }: { visible: boolean }) {
               const ty = r.y + 8 + (ls ? ls + 13 : 9);
               const mine = tracked.includes(r.symbol);
               return (
-                <g key={r.symbol} data-tip={`${r.symbol} · ${px(r.last)}\n24h ${sg(r.pct24h, 2, "%")}\nturnover $${usd(r.turnover24h)} · OI $${usd(r.oi_value)}\nfunding ${sg(r.funding * 100, 4, "%")}`}
+                <g key={r.symbol} data-tip={`${r.symbol} · ${px(r.last)}\n24h ${sg(r.pct24h, 2, "%")}\nturnover $${usd(r.turnover24h)} · OI $${usd(r.oi_value)}\nfunding ${sg(isNum(r.funding) ? Number(r.funding) * 100 : null, 4, "%")}`}
                   onClick={() => { if (mine) selectSymbol(r.symbol); }} style={mine ? { cursor: "pointer" } : undefined}>
                   <rect className={mine ? "trk" : ""} x={r.x} y={r.y} width={Math.max(r.w, 0)} height={Math.max(r.h, 0)} rx={room > 24 ? 7 : 3} fill={heat(r.pct24h)} />
                   {ls > 0 && (COIN_LOGOS[base]
