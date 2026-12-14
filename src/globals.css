@@ -100,15 +100,23 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .app-header {
   position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 6px 14px;
-  -webkit-app-region: drag;
   background: linear-gradient(135deg, rgba(0, 47, 59, 0.95), rgba(0, 36, 46, 0.98)), radial-gradient(circle at 10% 20%, rgba(20, 184, 166, 0.18), transparent 45%);
   border-bottom: 1px solid rgba(45, 212, 191, 0.32);
   box-shadow: inset 0 -1px 0 rgba(153, 246, 228, 0.15), 0 16px 36px -16px rgba(0, 10, 14, 0.9);
 }
-html.electron-mac .app-header { padding-left: 92px; }
-.app-header button, .app-header input, .app-header select, .app-header a, .app-header .cmd, .app-header .nav-tabs, .app-header [role="button"] {
+html.electron-mac .app-header,
+html.electron-win .app-header {
+  -webkit-app-region: drag;
+  user-select: none;
+  flex-wrap: nowrap;
+}
+html.electron-mac:not(.electron-fullscreen) .app-header { padding-left: 108px; }
+html.electron-win:not(.electron-fullscreen) .app-header { padding-right: 180px; }
+html.electron .app-header .cmd-right { flex-wrap: nowrap; }
+.app-header button, .app-header input, .app-header select, .app-header a, .app-header .cmd, .app-header .cmd-drop, .app-header .nav-tabs, .app-header [role="button"] {
   -webkit-app-region: no-drag;
 }
+.app-header input { user-select: text; }
 .brand { display: flex; align-items: center; gap: 10px; flex: none; }
 .brand .brand-svg { display: block; flex: none; filter: drop-shadow(0 0 12px rgba(45, 212, 191, .45)); }
 .brand .brand-name { font: 700 16px/1 var(--sans); letter-spacing: -.015em; color: var(--text); white-space: nowrap; }

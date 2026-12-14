@@ -11,7 +11,7 @@ let server: http.Server | null = null;
 let engine: Engine | null = null;
 let serverUrl = "";
 
-app.setName("AI Herness");
+app.setName("AI Harness");
 
 async function startBackend(): Promise<string> {
   process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
@@ -50,20 +50,48 @@ async function startBackend(): Promise<string> {
 }
 
 function createWindow(url: string) {
+  const isMac = process.platform === "darwin";
+  const isWin = process.platform === "win32";
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 700,
-    title: "AI Herness",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 14, y: 16 },
-    backgroundColor: "#0a0a0c",
+    title: "AI Harness",
+    backgroundColor: "#00232c",
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 14, y: 14 },
+        }
+      : isWin
+        ? {
+            titleBarStyle: "hidden" as const,
+            titleBarOverlay: {
+              color: "#002b36",
+              symbolColor: "#eee8d5",
+              height: 41,
+            },
+          }
+        : {}),
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
       zoomFactor: 0.8,
     },
+  });
+
+  const syncFullscreenClass = (fs: boolean) => {
+    mainWindow?.webContents
+      .executeJavaScript(`document.documentElement.classList.toggle("electron-fullscreen", ${fs});`)
+      .catch(() => {});
+  };
+
+  mainWindow.on("enter-full-screen", () => syncFullscreenClass(true));
+  mainWindow.on("leave-full-screen", () => syncFullscreenClass(false));
+  mainWindow.webContents.on("did-finish-load", () => {
+    syncFullscreenClass(mainWindow?.isFullScreen() ?? false);
   });
 
   mainWindow.loadURL(url);

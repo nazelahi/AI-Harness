@@ -85,8 +85,12 @@ export function AppHeader() {
   const [sel, setSel] = useState(0);
 
   useEffect(() => {
-    if (typeof navigator !== "undefined" && navigator.userAgent.includes("Electron") && navigator.platform.toUpperCase().includes("MAC")) {
-      document.documentElement.classList.add("electron-mac");
+    if (typeof navigator !== "undefined" && navigator.userAgent.includes("Electron")) {
+      const cls = document.documentElement.classList;
+      cls.add("electron");
+      const plat = (navigator.platform || navigator.userAgent).toUpperCase();
+      if (plat.includes("MAC")) cls.add("electron-mac");
+      else if (plat.includes("WIN")) cls.add("electron-win");
     }
     return () => {
       if (flashTimer.current) clearTimeout(flashTimer.current);

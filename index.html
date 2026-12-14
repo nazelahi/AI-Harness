@@ -15,6 +15,18 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <style>:root { --font-sans: 'Plus Jakarta Sans'; --font-mono: 'JetBrains Mono'; }</style>
+    <script>
+      (function () {
+        var ua = navigator.userAgent || "";
+        if (ua.indexOf("Electron") !== -1) {
+          var d = document.documentElement.classList;
+          d.add("electron");
+          var p = (navigator.platform || ua).toUpperCase();
+          if (p.indexOf("MAC") !== -1) d.add("electron-mac");
+          else if (p.indexOf("WIN") !== -1) d.add("electron-win");
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
