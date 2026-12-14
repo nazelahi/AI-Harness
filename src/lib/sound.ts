@@ -52,9 +52,7 @@ class SoundEngine {
   }
 
   public resume(): void {
-    if (this.ctx && this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
-    }
+    this.getContext();
   }
 
   public isEnabled(): boolean {

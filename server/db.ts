@@ -16,7 +16,11 @@ interface SqliteDb {
 let db: SqliteDb | null = null;
 
 export function getDataDir(): string {
-  return process.env.CALIBRAIN_DATA_DIR?.trim() || path.join(process.cwd(), "data");
+  const envDir = process.env.CALIBRAIN_DATA_DIR?.trim();
+  if (envDir) return envDir;
+  const legacyDir = path.join(process.cwd(), "data");
+  if (fs.existsSync(path.join(legacyDir, "calibrain.db"))) return legacyDir;
+  return path.resolve(process.cwd(), ".data");
 }
 
 export function initDb(): SqliteDb | null {
@@ -75,18 +79,39 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
     );
     for (const t of state.trades) {
       if (t && typeof t.id === "number") {
+        const pnl =
+          typeof t.pnl_usdt === "number"
+            ? t.pnl_usdt
+            : typeof t.realized_pnl === "number"
+              ? t.realized_pnl
+              : typeof t.pnl === "number"
+                ? t.pnl
+                : null;
+        const openedAt =
+          typeof t.opened_ts === "number"
+            ? t.opened_ts
+            : typeof t.opened_at === "number"
+              ? t.opened_at
+              : null;
+        const closedAt =
+          typeof t.closed_ts === "number"
+            ? t.closed_ts
+            : typeof t.closed_at === "number"
+              ? t.closed_at
+              : null;
         upsertTrade.run(
           t.id,
           t.symbol ?? null,
           t.side ?? null,
           t.status ?? null,
-          typeof t.pnl === "number" ? t.pnl : null,
-          typeof t.opened_at === "number" ? t.opened_at : null,
-          typeof t.closed_at === "number" ? t.closed_at : null,
+          pnl,
+          openedAt,
+          closedAt,
           JSON.stringify(t)
         );
       }
     }
+    conn.exec("DELETE FROM trades WHERE id NOT IN (SELECT id FROM trades ORDER BY id DESC LIMIT 2000)");
 
     const upsertEvent = conn.prepare(
       "INSERT OR REPLACE INTO events (id, ts, level, msg, payload) VALUES (?, ?, ?, ?, ?)"
@@ -102,13 +127,15 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
         );
       }
     }
+    conn.exec("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 5000)");
     conn.exec("COMMIT");
-  } catch {
+  } catch (err) {
     try {
       conn.exec("ROLLBACK");
     } catch {
       // ignore rollback errors
     }
+    throw err;
   }
 }
 

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { NextFunction, Request, Response } from "express";
+import { readKvFromDb, writeKvToDb } from "./db.ts";
 import { redactSecrets } from "./secrets.ts";
 
 export type PasscodeKind = "pin4" | "passphrase";
@@ -64,12 +65,26 @@ export function isLocalDirectRequest(req: {
   return isLoopbackHostHeader(host);
 }
 
+function isTrustedProxyPeer(addr: string | undefined | null): boolean {
+  if (process.env.CALIBRAIN_TRUST_PROXY === "1") return true;
+  if (!addr) return false;
+  const raw = addr.trim().toLowerCase().replace(/^::ffff:/, "");
+  if (raw === "127.0.0.1" || raw === "::1" || raw === "localhost") return true;
+  if (raw.startsWith("10.") || raw.startsWith("192.168.")) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(raw)) return true;
+  if (raw.startsWith("fc") || raw.startsWith("fd")) return true;
+  return false;
+}
+
 export function clientIpOf(req: Request): string {
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) {
-    return xff.split(",")[0].trim();
+  const remoteAddr = req.socket?.remoteAddress || "unknown";
+  if (isTrustedProxyPeer(remoteAddr)) {
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      return xff.split(",")[0].trim();
+    }
   }
-  return req.socket?.remoteAddress || "unknown";
+  return remoteAddr;
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -133,18 +148,28 @@ export function validatePasscodeFormat(passcode: string): { ok: true; clean: str
 export class AuthManager {
   private authFilePath: string;
   private signingSecret: string;
-  private revokedJtis = new Set<string>();
+  private revokedJtis = new Map<string, number>();
   private claimedRecord: AuthFileData | null = null;
-  private failedAttempts = 0;
-  private lockoutUntilMs = 0;
+  private failByIp = new Map<string, { count: number; lockoutUntilMs: number }>();
 
   constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
-    this.authFilePath = opts.authFilePath || path.resolve(process.cwd(), ".data", "auth.json");
-    this.signingSecret =
+    const defaultDir = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data");
+    this.authFilePath = opts.authFilePath || path.join(defaultDir, "auth.json");
+    let secret =
       opts.signingSecret ||
       process.env.CALIBRAIN_SESSION_SECRET?.trim() ||
       process.env.CALIBRAIN_ACCESS_TOKEN?.trim() ||
-      crypto.randomBytes(32).toString("hex");
+      "";
+    if (!secret) {
+      const persisted = readKvFromDb("session_signing_secret")?.trim();
+      if (persisted && persisted.length >= 32) {
+        secret = persisted;
+      } else {
+        secret = crypto.randomBytes(32).toString("hex");
+        writeKvToDb("session_signing_secret", secret);
+      }
+    }
+    this.signingSecret = secret;
     this.loadClaimed();
   }
 
@@ -241,9 +266,17 @@ export class AuthManager {
   revokeToken(rawToken: string | undefined | null): void {
     const payload = this.verifyToken(rawToken);
     if (payload?.jti && payload.jti !== "env") {
-      this.revokedJtis.add(payload.jti);
+      const nowSec = Math.floor(Date.now() / 1000);
+      this.revokedJtis.set(payload.jti, payload.exp);
       if (this.revokedJtis.size > 2000) {
-        this.revokedJtis.clear();
+        for (const [jti, exp] of this.revokedJtis.entries()) {
+          if (exp <= nowSec) this.revokedJtis.delete(jti);
+        }
+        while (this.revokedJtis.size > 5000) {
+          const oldestKey = this.revokedJtis.keys().next().value;
+          if (!oldestKey) break;
+          this.revokedJtis.delete(oldestKey);
+        }
       }
     }
   }
@@ -256,6 +289,21 @@ export class AuthManager {
     }
     const xTok = req.headers?.["x-calibrain-token"];
     if (typeof xTok === "string" && xTok.trim()) return xTok.trim();
+    const wsProto = req.headers?.["sec-websocket-protocol"];
+    const wsProtoStr = Array.isArray(wsProto) ? wsProto.join(",") : wsProto;
+    if (wsProtoStr) {
+      for (const part of wsProtoStr.split(",")) {
+        const p = part.trim();
+        if (p.startsWith("cbauth.")) {
+          try {
+            const decoded = Buffer.from(p.slice("cbauth.".length), "base64url").toString("utf8").trim();
+            if (decoded) return decoded;
+          } catch {
+            // ignore malformed subprotocol token
+          }
+        }
+      }
+    }
     if (req.url && req.url.includes("token=")) {
       try {
         const parsed = new URL(req.url, "http://127.0.0.1");
@@ -296,26 +344,36 @@ export class AuthManager {
     };
   }
 
-  private assertNotLockedOut(now = Date.now()): void {
-    if (this.lockoutUntilMs > now) {
-      throw new AuthLockoutError(Math.max(1, Math.ceil((this.lockoutUntilMs - now) / 1000)));
+  private assertNotLockedOut(clientKey = "global", now = Date.now()): void {
+    const rec = this.failByIp.get(clientKey);
+    if (rec && rec.lockoutUntilMs > now) {
+      throw new AuthLockoutError(Math.max(1, Math.ceil((rec.lockoutUntilMs - now) / 1000)));
     }
   }
 
-  private recordFailure(now = Date.now(), label = "Invalid passcode"): never {
-    this.failedAttempts += 1;
-    if (this.failedAttempts >= MAX_FAILS_BEFORE_LOCKOUT) {
-      const retrySec = Math.min(MAX_LOCKOUT_SEC, 60 * Math.pow(2, this.failedAttempts - MAX_FAILS_BEFORE_LOCKOUT));
-      this.lockoutUntilMs = now + retrySec * 1000;
+  private recordFailure(clientKey = "global", now = Date.now(), label = "Invalid passcode"): never {
+    if (this.failByIp.size > 2000) {
+      for (const [k, v] of this.failByIp.entries()) {
+        if (v.lockoutUntilMs <= now) this.failByIp.delete(k);
+        if (this.failByIp.size <= 1500) break;
+      }
+    }
+    const cur = this.failByIp.get(clientKey) || { count: 0, lockoutUntilMs: 0 };
+    cur.count += 1;
+    if (cur.count >= MAX_FAILS_BEFORE_LOCKOUT) {
+      const retrySec = Math.min(MAX_LOCKOUT_SEC, 60 * Math.pow(2, cur.count - MAX_FAILS_BEFORE_LOCKOUT));
+      cur.lockoutUntilMs = now + retrySec * 1000;
+      this.failByIp.set(clientKey, cur);
       throw new AuthLockoutError(retrySec);
     }
-    const left = MAX_FAILS_BEFORE_LOCKOUT - this.failedAttempts;
-    throw new Error(this.failedAttempts >= 2 ? `${label} (${left} attempt${left === 1 ? "" : "s"} left)` : label);
+    this.failByIp.set(clientKey, cur);
+    const left = MAX_FAILS_BEFORE_LOCKOUT - cur.count;
+    throw new Error(cur.count >= 2 ? `${label} (${left} attempt${left === 1 ? "" : "s"} left)` : label);
   }
 
-  private clearFailures(): void {
-    this.failedAttempts = 0;
-    this.lockoutUntilMs = 0;
+  private clearFailures(clientKey?: string): void {
+    if (clientKey) this.failByIp.delete(clientKey);
+    else this.failByIp.clear();
   }
 
   claim(passcode: string): { token: string; expiresAt: number } {
@@ -336,16 +394,16 @@ export class AuthManager {
     return this.issueSessionToken("operator");
   }
 
-  login(passcode: string): { token: string; expiresAt: number } {
+  login(passcode: string, clientKey = "global"): { token: string; expiresAt: number } {
     const now = Date.now();
-    this.assertNotLockedOut(now);
+    this.assertNotLockedOut(clientKey, now);
     const clean = (passcode || "").trim();
     if (!clean) throw new Error("Passcode is required");
     if (this.envAccessToken) {
       if (!timingSafeEqualStr(clean, this.envAccessToken)) {
-        this.recordFailure(now, "Invalid operator access token");
+        this.recordFailure(clientKey, now, "Invalid operator access token");
       }
-      this.clearFailures();
+      this.clearFailures(clientKey);
       return this.issueSessionToken("env_operator");
     }
     if (!this.claimedRecord) {
@@ -353,26 +411,31 @@ export class AuthManager {
     }
     const computed = this.hashPasscode(clean, this.claimedRecord.salt);
     if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
-      this.recordFailure(now, "Invalid passcode");
+      this.recordFailure(clientKey, now, "Invalid passcode");
     }
-    this.clearFailures();
+    this.clearFailures(clientKey);
     return this.issueSessionToken("operator");
   }
 
-  changePasscode(currentPasscode: string | null, newPasscode: string, bypassCurrentCheck = false): { token: string; expiresAt: number } {
+  changePasscode(
+    currentPasscode: string | null,
+    newPasscode: string,
+    bypassCurrentCheck = false,
+    clientKey = "global",
+  ): { token: string; expiresAt: number } {
     if (this.envAccessToken) {
       throw new Error("Operator passcode is managed by CALIBRAIN_ACCESS_TOKEN");
     }
     const now = Date.now();
     if (this.claimedRecord && !bypassCurrentCheck) {
-      this.assertNotLockedOut(now);
+      this.assertNotLockedOut(clientKey, now);
       const cur = (currentPasscode || "").trim();
       if (!cur) throw new Error("Current passcode is required");
       const computed = this.hashPasscode(cur, this.claimedRecord.salt);
       if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
-        this.recordFailure(now, "Current passcode is incorrect");
+        this.recordFailure(clientKey, now, "Current passcode is incorrect");
       }
-      this.clearFailures();
+      this.clearFailures(clientKey);
     }
     const parsed = validatePasscodeFormat(newPasscode);
     if (!parsed.ok) {

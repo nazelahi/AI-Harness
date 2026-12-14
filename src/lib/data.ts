@@ -1,6 +1,6 @@
 "use client";
 // Loaders (REST, for slow-changing data) and the live socket (/ws, for everything that moves).
-import { api, WS_URL } from "./api";
+import { api, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
 import { notifyEvent, notifySignal, notifyTrade } from "./notifications";
@@ -102,7 +102,8 @@ export function connectSocket() {
       ws.onclose = null;
       ws.close();
     }
-    const sock = new WebSocket(WS_URL());
+    const protos = WS_PROTOCOLS();
+    const sock = protos ? new WebSocket(WS_URL(), protos) : new WebSocket(WS_URL());
     ws = sock;
     sock.onopen = () => {
       if (closed) {

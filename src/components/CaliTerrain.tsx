@@ -130,6 +130,9 @@ export function CaliTerrain() {
   const data = useReadings((x) => x.data);
   const loading = useReadings((x) => x.loading);
   const mkt = useStore((s) => s.mkt);
+  const viewHidden = useStore((s) => s.view !== "monitor");
+  const hiddenRef = useRef(viewHidden);
+  hiddenRef.current = viewHidden;
   const decTf = String(useStore((s) => s.ov?.settings?.decision_tf_minutes) ?? data?.tf ?? "5");
   const bars = useLiveBars();
   const wrap = useRef<HTMLDivElement>(null);
@@ -142,7 +145,11 @@ export function CaliTerrain() {
   const [hover, setHover] = useState<{ x: number; y: number; i: number } | null>(null);
   const [opacity, setOpacity] = useState(0.85);
 
-  useEffect(() => { loadReadings().catch(() => {}); }, [mkt?.symbol]);
+  useEffect(() => {
+    if (mkt?.symbol && data?.symbol !== mkt.symbol) {
+      loadReadings().catch(() => {});
+    }
+  }, [mkt?.symbol, data?.symbol]);
 
   const sameTf = !!data && !!mkt && Number(data.tf) === Number(mkt.tf);
   const model = useMemo(() => (sameTf && bars && data ? buildModel(bars, data, Number(mkt.tf) || 5) : null), [sameTf, bars, data, mkt?.tf]);
@@ -183,7 +190,7 @@ export function CaliTerrain() {
     size();
     const frame = () => {
       st.raf = requestAnimationFrame(frame);
-      if (document.hidden) return;
+      if (document.hidden || hiddenRef.current) return;
       const now = performance.now();
       const k = Math.min(1, (now - st.t0) / 1100), e = 1 - Math.pow(1 - k, 3);
       group.scale.y = 0.02 + 0.98 * e;  // the landscape rises in once

@@ -28,7 +28,7 @@ async function main() {
   attachWebSocket(server, engine, auth);
 
   server.listen(PORT, HOST, () => {
-    console.log(`AI Herness listening on http://${HOST}:${PORT}`);
+    console.log(`AI Harness listening on http://${HOST}:${PORT}`);
   });
 
   const shutdown = () => {

@@ -75,6 +75,7 @@ export interface NormalizedOrder {
   working_type: string;
   status: string;
   raw_status: string;
+  positionSide?: "BOTH" | "LONG" | "SHORT";
   update_time: number;
 }
 
@@ -376,6 +377,7 @@ export function normalizeBinanceOrder(o: any): NormalizedOrder {
     working_type: String(o.workingType || ""),
     status: normalizeBinanceOrderStatus(rawStatus),
     raw_status: rawStatus,
+    positionSide: (o.positionSide === "LONG" || o.positionSide === "SHORT" ? o.positionSide : "BOTH") as "BOTH" | "LONG" | "SHORT",
     update_time: Number(o.updateTime ?? o.time ?? Date.now()),
   };
 }
@@ -384,9 +386,13 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
   const slMap = new Map<string, NormalizedOrder>();
   const tpMap = new Map<string, NormalizedOrder>();
   for (const ord of openOrders) {
+    const posSide = ord.positionSide && ord.positionSide !== "BOTH" ? ord.positionSide : "BOTH";
+    const keyed = `${ord.symbol}:${posSide}`;
     if (ord.raw_type === "STOP_MARKET" || ord.raw_type === "STOP" || ord.order_type === "StopMarket") {
+      if (!slMap.has(keyed)) slMap.set(keyed, ord);
       if (!slMap.has(ord.symbol)) slMap.set(ord.symbol, ord);
     } else if (ord.raw_type === "TAKE_PROFIT_MARKET" || ord.raw_type === "TAKE_PROFIT" || ord.order_type === "TakeProfitMarket") {
+      if (!tpMap.has(keyed)) tpMap.set(keyed, ord);
       if (!tpMap.has(ord.symbol)) tpMap.set(ord.symbol, ord);
     }
   }
@@ -396,16 +402,18 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
     .map((p: any) => {
       const amt = Number(p.positionAmt || 0);
       const side: "long" | "short" = amt > 0 ? "long" : "short";
+      const positionSide = (p.positionSide === "LONG" || p.positionSide === "SHORT" ? p.positionSide : "BOTH") as "BOTH" | "LONG" | "SHORT";
       const entry = Number(p.entryPrice || 0);
       const mark = Number(p.markPrice || entry || 0);
       const size = Math.abs(amt);
-      const slOrd = slMap.get(p.symbol);
-      const tpOrd = tpMap.get(p.symbol);
+      const key = `${p.symbol}:${positionSide}`;
+      const slOrd = slMap.get(key) || (positionSide === "BOTH" ? slMap.get(p.symbol) : undefined);
+      const tpOrd = tpMap.get(key) || (positionSide === "BOTH" ? tpMap.get(p.symbol) : undefined);
       return {
         symbol: String(p.symbol),
         side,
         apiSide: amt > 0 ? "Buy" : "Sell",
-        positionSide: (p.positionSide === "LONG" || p.positionSide === "SHORT" ? p.positionSide : "BOTH") as "BOTH" | "LONG" | "SHORT",
+        positionSide,
         size,
         notional: Math.abs(Number(p.notional || size * mark)),
         entry_price: entry,
@@ -577,15 +585,20 @@ export class BinancePrivateClient {
     return data;
   }
 
+  private dualSideFetchedAt = 0;
+
   async getDualSidePosition(forceRefresh = false): Promise<boolean> {
-    if (this.dualSidePosition !== null && !forceRefresh) return this.dualSidePosition;
+    if (this.dualSidePosition !== null && !forceRefresh && Date.now() - this.dualSideFetchedAt < 30_000) {
+      return this.dualSidePosition;
+    }
     try {
       const res = await this.request("GET", "/fapi/v1/positionSide/dual");
       this.dualSidePosition = Boolean(res?.dualSidePosition);
+      this.dualSideFetchedAt = Date.now();
+      return this.dualSidePosition;
     } catch {
-      this.dualSidePosition = false;
+      return this.dualSidePosition ?? false;
     }
-    return this.dualSidePosition;
   }
 
   async getWalletBalance(): Promise<{ total: number; available: number; equity: number; unrealized_pnl: number; currency: string }> {
@@ -656,14 +669,16 @@ export class BinancePrivateClient {
     }
   }
 
-  async placeOrder(order: OrderRequest, filters?: InstrumentFilters): Promise<NormalizedOrder> {
+  async placeOrder(order: OrderRequest, filters?: InstrumentFilters, allowDualRetry = true): Promise<NormalizedOrder> {
     const dualSide = await this.getDualSidePosition();
     let positionSide = order.positionSide;
-    if (dualSide && !positionSide) {
+    if (dualSide && (!positionSide || positionSide === "BOTH")) {
       const isClosing = Boolean(order.reduceOnly || order.closePosition);
       positionSide = isClosing
         ? order.side === "Buy" ? "SHORT" : "LONG"
         : order.side === "Buy" ? "LONG" : "SHORT";
+    } else if (!dualSide) {
+      positionSide = "BOTH";
     }
 
     const { params, clientOrderId } = buildBinanceOrderParams({ ...order, positionSide }, filters, dualSide);
@@ -672,6 +687,11 @@ export class BinancePrivateClient {
       const res = await this.request("POST", "/fapi/v1/order", params);
       return normalizeBinanceOrder(res);
     } catch (err: any) {
+      if (err instanceof BinanceError && err.code === -4061 && allowDualRetry) {
+        this.dualSideFetchedAt = 0;
+        await this.getDualSidePosition(true);
+        return this.placeOrder(order, filters, false);
+      }
       // Idempotent recovery: if request timed out or returned 5xx, check exchange by clientOrderId BEFORE retrying!
       if (err instanceof BinanceError && err.retryable) {
         this.onDiagnostic?.("binance_order_uncertain", `Uncertain order ${params.symbol} (${clientOrderId}), reconciling before retry`, "warn");
@@ -774,15 +794,18 @@ export class BinancePrivateClient {
       );
     }
 
-    // Verify protective orders actually exist in openOrders
+    // Verify newly placed protective orders actually exist in openOrders
     const open = await this.getOpenOrders(symbol);
-    const hasSl = !slOrder || open.some((o) => o.order_id === slOrder!.order_id || o.raw_type === "STOP_MARKET");
-    const hasTp = !tpOrder || open.some((o) => o.order_id === tpOrder!.order_id || o.raw_type === "TAKE_PROFIT_MARKET");
+    const matchesOrder = (o: NormalizedOrder, target: NormalizedOrder) =>
+      o.order_id === target.order_id || (Boolean(target.client_order_id) && o.client_order_id === target.client_order_id);
+    const hasSl = !slOrder || open.some((o) => matchesOrder(o, slOrder!));
+    const hasTp = !tpOrder || open.some((o) => matchesOrder(o, tpOrder!));
     return { slOrder, tpOrder, verified: hasSl && hasTp };
   }
 
   async setTradingStop(params: {
     symbol: string;
+    positionSide?: "long" | "short";
     stopLoss?: string | number;
     takeProfit?: string | number;
     slTriggerBy?: string;
@@ -791,7 +814,9 @@ export class BinancePrivateClient {
   }): Promise<{ slOrder: NormalizedOrder | null; tpOrder: NormalizedOrder | null; verified: boolean }> {
     const symbol = params.symbol.toUpperCase();
     const positions = await this.getPositions(true);
-    const pos = positions.find((p) => p.symbol === symbol);
+    const pos = positions.find(
+      (p) => p.symbol === symbol && (!params.positionSide || p.side === params.positionSide)
+    );
     if (!pos || pos.size <= 0) {
       throw new BinanceError(-2026, `Cannot set SL/TP: no open position on ${symbol}`, { path: "/fapi/v1/order" });
     }
@@ -803,16 +828,19 @@ export class BinancePrivateClient {
       throw new BinanceValidationError("setTradingStop requires stopLoss and/or takeProfit");
     }
 
-    // Cancel existing protective orders of the type(s) being replaced
-    for (const o of open) {
+    const closeApiSide: "Buy" | "Sell" = pos.side === "long" ? "Sell" : "Buy";
+    const toCancel = open.filter((o) => {
+      const sameSide =
+        pos.positionSide !== "BOTH"
+          ? o.positionSide === pos.positionSide || (!o.positionSide && o.side === closeApiSide)
+          : o.side === closeApiSide;
+      if (!sameSide) return false;
       const isSl = o.raw_type === "STOP_MARKET" || o.raw_type === "STOP";
       const isTp = o.raw_type === "TAKE_PROFIT_MARKET" || o.raw_type === "TAKE_PROFIT";
-      if ((wantSl && isSl) || (wantTp && isTp)) {
-        await this.cancelOrder(symbol, o.order_id);
-      }
-    }
+      return (wantSl && isSl) || (wantTp && isTp);
+    });
 
-    const res = await this.placeProtectiveOrders({
+    const placeOpts = {
       symbol,
       positionSide: pos.side,
       stopLoss: wantSl ? params.stopLoss : null,
@@ -820,12 +848,63 @@ export class BinancePrivateClient {
       workingType: params.slTriggerBy || params.tpTriggerBy || "LastPrice",
       filters: params.filters,
       clientPrefix: "cb_mod",
-    });
+    };
+
+    const restorePriorStops = async (cancelled: NormalizedOrder[]) => {
+      const oldSl = cancelled.find((o) => (o.raw_type === "STOP_MARKET" || o.raw_type === "STOP") && o.stop_price);
+      const oldTp = cancelled.find((o) => (o.raw_type === "TAKE_PROFIT_MARKET" || o.raw_type === "TAKE_PROFIT") && o.stop_price);
+      if (!oldSl && !oldTp) return;
+      await this.placeProtectiveOrders({
+        symbol,
+        positionSide: pos.side,
+        stopLoss: oldSl?.stop_price ?? null,
+        takeProfit: oldTp?.stop_price ?? null,
+        workingType: oldSl?.working_type || oldTp?.working_type || "LastPrice",
+        filters: params.filters,
+        clientPrefix: "cb_rst",
+      }).catch(() => null);
+    };
+
+    let res: { slOrder: NormalizedOrder | null; tpOrder: NormalizedOrder | null; verified: boolean };
+    let cancelledEarly: NormalizedOrder[] = [];
+    try {
+      res = await this.placeProtectiveOrders(placeOpts);
+    } catch (err: any) {
+      // Binance -4130 forbids a second concurrent closePosition trigger in the same direction
+      if (err instanceof BinanceError && err.code === -4130 && toCancel.length > 0) {
+        for (const o of toCancel) {
+          const cancelled = await this.cancelOrder(symbol, o.order_id).catch(() => null);
+          if (cancelled) cancelledEarly.push(o);
+        }
+        try {
+          res = await this.placeProtectiveOrders(placeOpts);
+        } catch (replaceErr) {
+          await restorePriorStops(cancelledEarly);
+          throw replaceErr;
+        }
+      } else {
+        throw err;
+      }
+    }
 
     if (!res.verified) {
+      if (cancelledEarly.length > 0) {
+        await restorePriorStops(cancelledEarly);
+      }
       throw new BinanceError(-1, `Protective order placement could not be verified in openOrders for ${symbol}`, {
         path: "/fapi/v1/openOrders",
       });
+    }
+
+    // Cancel prior protective orders only after replacement orders are verified on exchange
+    if (cancelledEarly.length === 0 && toCancel.length > 0) {
+      for (const o of toCancel) {
+        if (o.order_id !== res.slOrder?.order_id && o.order_id !== res.tpOrder?.order_id) {
+          await this.cancelOrder(symbol, o.order_id).catch((err) => {
+            this.onDiagnostic?.("binance_cleanup", `Stale protective order cancel failed (${symbol} ${o.order_id}): ${err?.message || err}`, "warn");
+          });
+        }
+      }
     }
     return res;
   }
@@ -833,11 +912,12 @@ export class BinancePrivateClient {
   async closePositionMarket(
     symbol: string,
     filters?: InstrumentFilters,
-    clientOrderId?: string
+    clientOrderId?: string,
+    preferredSide?: "long" | "short"
   ): Promise<{ closed: boolean; order: NormalizedOrder | null; remainingSize: number; prevPosition: NormalizedPosition | null }> {
     const upper = symbol.toUpperCase();
     const positions = await this.getPositions(false);
-    const pos = positions.find((p) => p.symbol === upper) || null;
+    const pos = positions.find((p) => p.symbol === upper && (!preferredSide || p.side === preferredSide)) || null;
     if (!pos || pos.size <= 0) {
       return { closed: false, order: null, remainingSize: 0, prevPosition: null };
     }
@@ -856,13 +936,22 @@ export class BinancePrivateClient {
       filters
     );
 
-    // Cancel leftover SL/TP orders on the symbol once closing order executes
-    await this.cancelAll(upper).catch((err) => {
-      this.onDiagnostic?.("binance_cleanup", `Post-close cancelAll(${upper}) failed: ${err?.message || err}`, "warn");
-    });
+    // Cancel leftover protective/closing orders only for this position side (safe in Hedge Mode)
+    const remainingOpen = await this.getOpenOrders(upper).catch(() => []);
+    for (const o of remainingOpen) {
+      const sameSide =
+        pos.positionSide !== "BOTH"
+          ? o.positionSide === pos.positionSide
+          : o.side === closeSide || o.close_position || o.reduce_only;
+      if (sameSide) {
+        await this.cancelOrder(upper, o.order_id).catch((err) => {
+          this.onDiagnostic?.("binance_cleanup", `Post-close cancel(${upper} ${o.order_id}) failed: ${err?.message || err}`, "warn");
+        });
+      }
+    }
 
     const after = await this.getPositions(false);
-    const rem = after.find((p) => p.symbol === upper)?.size ?? 0;
+    const rem = after.find((p) => p.symbol === upper && p.side === pos.side)?.size ?? 0;
     return {
       closed: rem <= 0,
       order,

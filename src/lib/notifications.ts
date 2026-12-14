@@ -35,7 +35,42 @@ let toasts: MacOSToast[] = [];
 const listeners = new Set<() => void>();
 const recentIds = new Set<string>();
 
+let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+function syncTickTimer() {
+  if (typeof window === "undefined") return;
+  if (toasts.length > 0 && !tickTimer) {
+    tickTimer = setInterval(() => {
+      let changed = false;
+      const next: MacOSToast[] = [];
+      for (const t of toasts) {
+        if (t.paused) {
+          next.push(t);
+          continue;
+        }
+        const rem = Math.max(0, t.remainingMs - 250);
+        changed = true;
+        if (rem > 0) {
+          next.push({ ...t, remainingMs: rem });
+        }
+      }
+      toasts = next;
+      if (toasts.length === 0 && tickTimer) {
+        clearInterval(tickTimer);
+        tickTimer = null;
+      }
+      if (changed) {
+        listeners.forEach((fn) => fn());
+      }
+    }, 250);
+  } else if (toasts.length === 0 && tickTimer) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+  }
+}
+
 function notifyChange() {
+  syncTickTimer();
   listeners.forEach((fn) => fn());
 }
 
@@ -66,24 +101,6 @@ export function pauseAllToasts() {
 export function resumeAllToasts() {
   toasts = toasts.map((t) => ({ ...t, paused: false }));
   notifyChange();
-}
-
-// Timer tick every 100ms for smooth progress bar countdown and auto-dismiss
-if (typeof window !== "undefined") {
-  setInterval(() => {
-    let changed = false;
-    const now = Date.now();
-    toasts = toasts.filter((t) => {
-      if (t.paused) return true;
-      t.remainingMs -= 100;
-      if (t.remainingMs <= 0) {
-        changed = true;
-        return false;
-      }
-      return true;
-    });
-    if (changed) notifyChange();
-  }, 100);
 }
 
 function recordRecent(key: string, ttlMs = 4000): boolean {
@@ -175,10 +192,12 @@ export function notifySignal(dec: any) {
  */
 export function notifyTrade(tr: any) {
   if (!tr || !tr.symbol) return;
+  const isClosed = tr.status === "closed" || tr.close_reason;
   const dedupKey = `trd_${tr.id || ""}_${tr.order_id || ""}_${tr.symbol}_${tr.status || "open"}`;
   if (!recordRecent(dedupKey)) return;
+  // Also mark cross-source trade/event key so companion `event` frame does not trigger a duplicate toast
+  recordRecent(`trd_ev_${tr.symbol}_${isClosed ? "close" : "open"}`, 2500);
 
-  const isClosed = tr.status === "closed" || tr.close_reason;
   const action = tr.side ? tr.side.toLowerCase() : "buy";
   const isMaker = !!tr.is_maker;
 
@@ -243,17 +262,20 @@ export function notifyTrade(tr: any) {
 export function notifyEvent(ev: any) {
   if (!ev) return;
   if (ev.kind === "trade_open" || ev.kind === "maker_fallback") {
-    const dedupKey = `ev_${ev.kind}_${ev.symbol}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
+    if (ev.symbol && !recordRecent(`trd_ev_${ev.symbol}_open`, 2500)) return;
+    const dedupKey = `ev_${ev.kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
     if (!recordRecent(dedupKey)) return;
+    const msgStr = String(ev.msg || ev.message || "");
+    const inferredAction = /\bshort\b|\bsell\b/i.test(msgStr) ? "short" : /\blong\b|\bbuy\b/i.test(msgStr) ? "long" : "trade";
     sound.playTradeSound("open");
     const toast: MacOSToast = {
       id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: "trade",
       tag: "AUTO TRADE",
-      title: `${short(ev.symbol || "BTCUSDT")} · ORDER FILLED`,
+      title: `${ev.symbol ? short(ev.symbol) : "HARNESS"} · ORDER FILLED`,
       symbol: ev.symbol,
-      action: "buy",
-      headline: ev.msg || "Auto-trade order executed",
+      action: inferredAction,
+      headline: msgStr || "Auto-trade order executed",
       details: [{ label: "Status", value: "Filled", tone: "up" }],
       ts: Date.now(),
       duration: 7500,
@@ -267,17 +289,19 @@ export function notifyEvent(ev: any) {
     toasts = [toast, ...toasts.slice(0, 3)];
     notifyChange();
   } else if (ev.kind === "trade_close") {
-    const dedupKey = `ev_${ev.kind}_${ev.symbol}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
+    if (ev.symbol && !recordRecent(`trd_ev_${ev.symbol}_close`, 2500)) return;
+    const dedupKey = `ev_${ev.kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
     if (!recordRecent(dedupKey)) return;
+    const msgStr = String(ev.msg || ev.message || "");
     sound.playTradeSound("close");
     const toast: MacOSToast = {
       id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: "trade",
       tag: "POSITION CLOSED",
-      title: `${short(ev.symbol || "BTCUSDT")} · POSITION EXIT`,
+      title: `${ev.symbol ? short(ev.symbol) : "HARNESS"} · POSITION EXIT`,
       symbol: ev.symbol,
       action: "close",
-      headline: ev.msg || "Position closed",
+      headline: msgStr || "Position closed",
       details: [{ label: "Status", value: "Exit", tone: "amb" }],
       ts: Date.now(),
       duration: 7500,

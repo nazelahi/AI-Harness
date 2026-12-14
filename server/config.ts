@@ -131,7 +131,7 @@ const G_MODEL = "Model budget";
 
 export const EDITABLE_LIST: EditableFieldMeta[] = [
   { k: "venue", env: "CTB_VENUE", kind: "choice", min: null, max: null, group: G_VENUE, label: "Order venue", help: "binance = Binance USDⓈ-M Futures live market · binance-testnet = Binance Futures testnet.", choices: ["binance", "binance-testnet"], restart: true },
-  { k: "cost_realism", env: "CTB_COST_REALISM", kind: "bool", min: null, max: null, group: G_VENUE, label: "Cost realism", help: "Book trades against live Binance orderbook, fee schedule and funding", choices: null, restart: false },
+  { k: "cost_realism", env: "CTB_COST_REALISM", kind: "bool", min: null, max: null, group: G_VENUE, label: "Cost realism", help: "Apply live fee and slippage schedule in EV and labeling (venue fills use native Binance execution)", choices: null, restart: false },
   { k: "taker_fee_bp", env: "CTB_TAKER_FEE_BP", kind: "float", min: 0, max: 50, group: G_VENUE, label: "Taker fee bp", help: "Fee schedule for taker legs (Binance standard: 5.0)", choices: null, restart: false },
   { k: "maker_fee_bp", env: "CTB_MAKER_FEE_BP", kind: "float", min: -5, max: 50, group: G_VENUE, label: "Maker fee bp", help: "Fee schedule for maker legs (Binance standard: 2.0)", choices: null, restart: false },
   { k: "slippage_bp", env: "CTB_SLIPPAGE_BP", kind: "float", min: 0, max: 100, group: G_VENUE, label: "Taker entry slip bp", help: "Default until enough taker entries are measured", choices: null, restart: false },
@@ -334,7 +334,6 @@ export class Settings {
   binance_keys: Record<VenueName, [string, string]>;
 
   constructor() {
-    this.symbols = envList("CTB_SYMBOLS", "BTCUSDT,ETHUSDT,HYPEUSDT,XRPUSDT,SOLUSDT,DOGEUSDT,XAUUSDT");
     try {
       const savedRaw = readKvFromDb("settings_env");
       if (savedRaw) {
@@ -346,6 +345,7 @@ export class Settings {
     } catch {
       // ignore db read errors
     }
+    this.symbols = envList("CTB_SYMBOLS", "BTCUSDT,ETHUSDT,HYPEUSDT,XRPUSDT,SOLUSDT,DOGEUSDT,XAUUSDT");
     this.decision_tf = process.env.CTB_DECISION_TF || "5";
     this.horizon_bars = envInt("CTB_HORIZON_BARS", 24);
     this.atr_tf = process.env.CTB_ATR_TF || "15";

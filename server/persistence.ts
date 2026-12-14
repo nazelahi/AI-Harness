@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { syncSnapshotToDb } from "./db.ts";
+import { readKvFromDb, syncSnapshotToDb } from "./db.ts";
 
 export interface PersistedEngineState {
   version: 1;
@@ -81,7 +81,7 @@ export class StatePersistence {
   };
 
   constructor(
-    baseDir = path.resolve(process.cwd(), ".data"),
+    baseDir = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data"),
     fileName = "harness-state.json",
     onDiagnostic?: (msg: string, level: "warn" | "error") => void
   ) {
@@ -111,6 +111,17 @@ export class StatePersistence {
     }
   }
 
+  private tryReadFromDb(): PersistedEngineState | null {
+    try {
+      const raw = readKvFromDb("engine_state");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return validatePersistedState(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   load(): PersistedEngineState | null {
     this.diagnostics.recovered_from_backup = false;
     this.diagnostics.corrupt_backup_path = null;
@@ -122,13 +133,18 @@ export class StatePersistence {
         this.diagnostics.recovered_from_backup = true;
         return bak.state;
       }
+      const dbState = this.tryReadFromDb();
+      if (dbState) {
+        this.diagnostics.recovered_from_backup = true;
+        return dbState;
+      }
       return null;
     }
 
     const primary = this.tryReadAndValidate(this.filePath);
     if (primary.state) return primary.state;
 
-    // Primary file exists but is corrupted or invalid schema -> preserve for forensics and recover from .bak
+    // Primary file exists but is corrupted or invalid schema -> preserve for forensics and recover from .bak or SQLite
     this.diagnostics.last_load_error = primary.error || "corrupted state file";
     try {
       const corruptPath = `${this.filePath}.corrupt.${Date.now()}`;
@@ -142,6 +158,11 @@ export class StatePersistence {
     if (bak.state) {
       this.diagnostics.recovered_from_backup = true;
       return bak.state;
+    }
+    const dbState = this.tryReadFromDb();
+    if (dbState) {
+      this.diagnostics.recovered_from_backup = true;
+      return dbState;
     }
     return null;
   }
@@ -186,7 +207,11 @@ export class StatePersistence {
         fs.closeSync(fd);
       }
       fs.renameSync(tmp, this.filePath);
-      syncSnapshotToDb(snap);
+      try {
+        syncSnapshotToDb(snap);
+      } catch (dbErr: any) {
+        this.onDiagnostic?.(`SQLite snapshot sync failed: ${String(dbErr?.message || dbErr)}`, "warn");
+      }
       this.dirty = false;
       this.diagnostics.last_save_at = Date.now() / 1000;
       this.diagnostics.last_save_ok = true;

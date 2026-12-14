@@ -95,49 +95,105 @@ export function PriceChart() {
     for (const l of lines.current) l.series.update(point(b[i], l.values(b)[i], l, i) as any);
   };
 
-  // (re)build the indicator series whenever the selection changes
+  // Incrementally sync indicator series/panes so unchanged series and pane sizes are preserved
   useEffect(() => {
     const ch = chart.current, cs = candles.current;
     if (!ch || !cs) return;
-    for (const l of lines.current) ch.removeSeries(l.series);
-    lines.current = [];
-    for (let i = ch.panes().length - 1; i > 0; i--) ch.removePane(i);
-    const add = (k: string, def: any, opts: any, values: Line["values"], pane = 0, color?: Line["color"]) => {
+
+    const want = new Set<string>();
+    if (ind.includes("vol")) want.add("vol");
+    for (const p of [20, 50, 200] as const) if (ind.includes(`ema${p}` as IndicatorId)) want.add(`ema${p}`);
+    if (ind.includes("sma50")) want.add("sma50");
+    if (ind.includes("bb")) { want.add("bbU"); want.add("bbM"); want.add("bbL"); }
+    if (ind.includes("vwap")) want.add("vwap");
+    if (ind.includes("rsi")) want.add("rsi");
+    if (ind.includes("macd")) { want.add("macdH"); want.add("macd"); want.add("macdS"); }
+
+    lines.current = lines.current.filter((l) => {
+      if (want.has(l.key)) return true;
+      ch.removeSeries(l.series);
+      return false;
+    });
+
+    const curPanes = ch.panes();
+    for (let i = curPanes.length - 1; i > 0; i--) {
+      if (curPanes[i].getSeries().length === 0) ch.removePane(i);
+    }
+
+    const existingKeys = new Set(lines.current.map((l) => l.key));
+    const addIfMissing = (k: string, def: any, opts: any, values: Line["values"], pane = 0, color?: Line["color"]) => {
+      if (existingKeys.has(k)) return null;
       const s = ch.addSeries(def, opts, pane) as ISeriesApi<SeriesType>;
-      lines.current.push({ key: k, series: s, values, color });
+      const lineDef: Line = { key: k, series: s, values, color };
+      lines.current.push(lineDef);
+      existingKeys.add(k);
+      const b = bars.current;
+      if (b.length) {
+        const vals = values(b);
+        s.setData(b.map((x, i) => point(x, vals[i], lineDef, i)) as any);
+      }
       return s;
     };
-    const closes = (b: Candle[]) => b.map((x) => x.close);
-    if (ind.includes("vol")) {
-      add("vol", HistogramSeries, { priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false },
+
+    let cachedSig = "";
+    let cachedCloses: number[] = [];
+    let cachedBb: ReturnType<typeof bollinger> | null = null;
+    let cachedMacd: ReturnType<typeof macd> | null = null;
+    const closes = (b: Candle[]) => {
+      const last = b[b.length - 1];
+      const sig = `${b.length}:${last?.time ?? 0}:${last?.close ?? 0}`;
+      if (sig !== cachedSig) {
+        cachedSig = sig;
+        cachedCloses = b.map((x) => x.close);
+        cachedBb = null;
+        cachedMacd = null;
+      }
+      return cachedCloses;
+    };
+    const getBb = (b: Candle[]) => {
+      const c = closes(b);
+      if (!cachedBb) cachedBb = bollinger(c);
+      return cachedBb;
+    };
+    const getMacd = (b: Candle[]) => {
+      const c = closes(b);
+      if (!cachedMacd) cachedMacd = macd(c);
+      return cachedMacd;
+    };
+    if (want.has("vol")) {
+      addIfMissing("vol", HistogramSeries, { priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false },
         (b) => b.map((x) => x.volume), 0, (_v, i) => (bars.current[i] && bars.current[i].close >= bars.current[i].open ? "rgba(46,224,165,.28)" : "rgba(244,107,101,.28)"));
       ch.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
     }
-    cs.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: ind.includes("vol") ? 0.2 : 0.06 } });
-    for (const p of [20, 50, 200] as const) if (ind.includes(`ema${p}` as IndicatorId)) add(`ema${p}`, LineSeries, { color: C[`ema${p}`], ...line }, (b) => ema(closes(b), p));
-    if (ind.includes("sma50")) add("sma50", LineSeries, { color: C.sma50, ...line }, (b) => sma(closes(b), 50));
-    if (ind.includes("bb")) {
-      add("bbU", LineSeries, { color: C.bb, ...line, lineStyle: 2 }, (b) => bollinger(closes(b)).up);
-      add("bbM", LineSeries, { color: C.bb, ...line }, (b) => bollinger(closes(b)).mid);
-      add("bbL", LineSeries, { color: C.bb, ...line, lineStyle: 2 }, (b) => bollinger(closes(b)).lo);
+    cs.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: want.has("vol") ? 0.2 : 0.06 } });
+    for (const p of [20, 50, 200] as const) if (want.has(`ema${p}`)) addIfMissing(`ema${p}`, LineSeries, { color: C[`ema${p}`], ...line }, (b) => ema(closes(b), p));
+    if (want.has("sma50")) addIfMissing("sma50", LineSeries, { color: C.sma50, ...line }, (b) => sma(closes(b), 50));
+    if (want.has("bbU")) {
+      addIfMissing("bbU", LineSeries, { color: C.bb, ...line, lineStyle: 2 }, (b) => getBb(b).up);
+      addIfMissing("bbM", LineSeries, { color: C.bb, ...line }, (b) => getBb(b).mid);
+      addIfMissing("bbL", LineSeries, { color: C.bb, ...line, lineStyle: 2 }, (b) => getBb(b).lo);
     }
-    if (ind.includes("vwap")) add("vwap", LineSeries, { color: C.vwap, ...line, lineWidth: 2 }, (b) => vwap(b));
-    let pane = 1;
-    if (ind.includes("rsi")) {
-      const s = add("rsi", LineSeries, { color: C.rsi, lineWidth: 1, priceLineVisible: false, lastValueVisible: true }, (b) => rsi(closes(b)), pane);
-      for (const lvl of [70, 30]) s.createPriceLine({ price: lvl, color: "rgba(45,212,191,.22)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "" });
-      pane++;
+    if (want.has("vwap")) addIfMissing("vwap", LineSeries, { color: C.vwap, ...line, lineWidth: 2 }, (b) => vwap(b));
+    if (want.has("rsi") && !existingKeys.has("rsi")) {
+      const rsiPane = ch.panes().length;
+      const s = addIfMissing("rsi", LineSeries, { color: C.rsi, lineWidth: 1, priceLineVisible: false, lastValueVisible: true }, (b) => rsi(closes(b)), rsiPane);
+      if (s) {
+        for (const lvl of [70, 30]) s.createPriceLine({ price: lvl, color: "rgba(45,212,191,.22)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "" });
+        const panes = ch.panes();
+        if (panes[0]) panes[0].setStretchFactor(3);
+        if (panes[rsiPane]) panes[rsiPane].setStretchFactor(1);
+      }
     }
-    if (ind.includes("macd")) {
-      add("macdH", HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, (b) => macd(closes(b)).hist, pane,
+    if (want.has("macd") && !existingKeys.has("macd")) {
+      const macdPane = ch.panes().length;
+      addIfMissing("macdH", HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, (b) => getMacd(b).hist, macdPane,
         (v) => (v >= 0 ? "rgba(46,224,165,.45)" : "rgba(244,107,101,.45)"));
-      add("macd", LineSeries, { color: C.macd, ...line, lastValueVisible: true }, (b) => macd(closes(b)).line, pane);
-      add("macdS", LineSeries, { color: C.macdSig, ...line }, (b) => macd(closes(b)).signal, pane);
-      pane++;
+      addIfMissing("macd", LineSeries, { color: C.macd, ...line, lastValueVisible: true }, (b) => getMacd(b).line, macdPane);
+      addIfMissing("macdS", LineSeries, { color: C.macdSig, ...line }, (b) => getMacd(b).signal, macdPane);
+      const panes = ch.panes();
+      if (panes[0]) panes[0].setStretchFactor(3);
+      if (panes[macdPane]) panes[macdPane].setStretchFactor(1);
     }
-    const panes = ch.panes();
-    if (panes.length > 1) { panes[0].setStretchFactor(3); for (let i = 1; i < panes.length; i++) panes[i].setStretchFactor(1); }
-    drawAll();
   }, [ind]);
 
   // full reload when the symbol/timeframe (or its REST snapshot) changes
@@ -145,6 +201,7 @@ export function PriceChart() {
     const ch = chart.current, cs = candles.current;
     if (!ch || !cs) return;
     if (!mkt?.bars?.length) {
+      setBarSink(null);
       bars.current = [];
       byTime.current = new Map();
       setOhlc(null);

@@ -47,6 +47,8 @@ export class SymbolState {
   derivs_ts = 0;
   missing_candle_gaps: Record<string, number> = {};
   trades: TradePrint[] = [];
+  private flowBuckets = new Map<number, { buy: number; sell: number; count: number }>();
+  private flowStartTs: number | null = null;
   liquidations: [number, string, number][] = []; // [ts_ms, side, notional]
   large_trades: [number, string, number, number, number][] = []; // [ts_ms, side, qty, price, notional]
   oi_history: [number, number][] = [];
@@ -110,7 +112,8 @@ export class SymbolState {
       }
       bars.push(incoming);
       bars.sort((a, b) => a.t - b.t);
-      if (bars.length > 1000) bars.splice(0, bars.length - 1000);
+      const maxBars = tf === "1" ? 1500 : 1000;
+      if (bars.length > maxBars) bars.splice(0, bars.length - maxBars);
       this.last_update = Date.now() / 1000;
       return { accepted: true, closedNewly: false, gapDetected: false, staleIgnored: false };
     }
@@ -122,7 +125,8 @@ export class SymbolState {
     }
 
     bars.push(incoming);
-    if (bars.length > 1000) bars.splice(0, bars.length - 1000);
+    const maxBars = tf === "1" ? 1500 : 1000;
+    if (bars.length > maxBars) bars.splice(0, bars.length - maxBars);
     this.last_update = Date.now() / 1000;
     return { accepted: true, closedNewly: incoming.closed, gapDetected, staleIgnored: false };
   }
@@ -142,6 +146,25 @@ export class SymbolState {
     const notional = qty * price;
     this.trades.push({ ts, side, qty, price, notional });
     if (this.trades.length > 6000) this.trades.splice(0, this.trades.length - 6000);
+
+    if (this.flowStartTs === null || ts < this.flowStartTs) this.flowStartTs = ts;
+    const sec = Math.floor(ts / 1000);
+    let bucket = this.flowBuckets.get(sec);
+    if (!bucket) {
+      bucket = { buy: 0, sell: 0, count: 0 };
+      this.flowBuckets.set(sec, bucket);
+    }
+    if (side === "Buy") bucket.buy += notional;
+    else bucket.sell += notional;
+    bucket.count++;
+
+    if (this.flowBuckets.size > 4500) {
+      const expireSec = Math.floor((Date.now() - 70 * 60_000) / 1000);
+      for (const k of this.flowBuckets.keys()) {
+        if (k < expireSec) this.flowBuckets.delete(k);
+      }
+    }
+
     if (notional >= largeThr) {
       this.large_trades.push([ts, side, qty, price, notional]);
       if (this.large_trades.length > 200) this.large_trades.splice(0, this.large_trades.length - 200);
@@ -149,17 +172,32 @@ export class SymbolState {
     this.last_update = Date.now() / 1000;
   }
 
+  flowCoverageStartTs(): number | null {
+    return this.flowStartTs ?? (this.trades.length ? this.trades[0].ts : null);
+  }
+
   flowWindow(minutes: number) {
     const cutoff = Date.now() - minutes * 60_000;
     let buy = 0;
     let sell = 0;
     let count = 0;
-    for (let i = this.trades.length - 1; i >= 0; i--) {
-      const tr = this.trades[i];
-      if (tr.ts < cutoff) break;
-      count++;
-      if (tr.side === "Buy") buy += tr.notional;
-      else sell += tr.notional;
+    if (this.flowBuckets.size > 0) {
+      const cutoffSec = Math.floor(cutoff / 1000);
+      for (const [sec, b] of this.flowBuckets) {
+        if (sec >= cutoffSec) {
+          buy += b.buy;
+          sell += b.sell;
+          count += b.count;
+        }
+      }
+    } else {
+      for (let i = this.trades.length - 1; i >= 0; i--) {
+        const tr = this.trades[i];
+        if (tr.ts < cutoff) break;
+        count++;
+        if (tr.side === "Buy") buy += tr.notional;
+        else sell += tr.notional;
+      }
     }
     const total = buy + sell;
     return {

@@ -152,7 +152,7 @@ function VenueQuotaCard({ draft, keys }: { draft: Record<string, any>; keys: any
         </div>
         <div>
           <span>Cost realism</span>
-          <b className="mono">{draft.cost_realism ? "Active book/fees" : "Off"}</b>
+          <b className="mono">{draft.cost_realism ? "EV fee/slip active" : "Off"}</b>
         </div>
         <div>
           <span>Model budget</span>

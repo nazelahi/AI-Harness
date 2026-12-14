@@ -171,6 +171,7 @@ export class BinancePublicFeed {
   onDiagnostic?: (source: string, msg: string, level?: "info" | "warn" | "error") => void;
   private stopped = false;
   private sockets = new Set<WebSocket>();
+  private socketMeta = new Map<WebSocket, { batch: string[]; lastMsgSec: number }>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -215,7 +216,7 @@ export class BinancePublicFeed {
     const nowSec = Date.now() / 1000;
     for (const sym of this.store.symbols) {
       const st = this.store.get(sym);
-      if (st.ticker_ts === 0) {
+      if (st.ticker_ts === 0 && Number(st.ticker?.lastPrice || 0) > 0) {
         st.ticker_ts = nowSec;
       }
     }
@@ -235,7 +236,7 @@ export class BinancePublicFeed {
           const res = await binanceGet(MAINNET_REST, "/fapi/v1/klines", {
             symbol,
             interval,
-            limit: 500,
+            limit: tf === "1" ? 1000 : 500,
           });
           const normalized = normalizeBinanceBars(res || [], tf, Date.now());
           if (normalized.length) {
@@ -305,6 +306,34 @@ export class BinancePublicFeed {
     }
   }
 
+  async pollVenueTicker(symbol: string): Promise<void> {
+    if (this.venueRest === MAINNET_REST) {
+      const st = this.store.state[symbol];
+      if (st?.ticker?.lastPrice) {
+        st.testnet_ticker = { ...st.ticker };
+        st.testnet_ticker_ts = st.ticker_ts || Date.now() / 1000;
+      }
+      return;
+    }
+    try {
+      const b = await binanceGet(this.venueRest, "/fapi/v1/ticker/bookTicker", { symbol });
+      if (b) {
+        const st = this.store.get(symbol);
+        const bid = Number(b.bidPrice || 0);
+        const ask = Number(b.askPrice || 0);
+        const mid = bid > 0 && ask > 0 ? (bid + ask) / 2 : Number(st.ticker.lastPrice || 0);
+        st.testnet_ticker = {
+          lastPrice: mid || undefined,
+          bid1Price: bid || undefined,
+          ask1Price: ask || undefined,
+        };
+        st.testnet_ticker_ts = Date.now() / 1000;
+      }
+    } catch (err) {
+      this.reportError(`binance_venue_ticker:${symbol}`, err);
+    }
+  }
+
   async pollVenueTickers(): Promise<void> {
     if (this.venueRest === MAINNET_REST) {
       for (const sym of this.store.symbols) {
@@ -343,103 +372,103 @@ export class BinancePublicFeed {
     const st = this.store.get(symbol);
     let anySuccess = false;
 
-    try {
-      const res = await binanceGet(MAINNET_REST, "/fapi/v1/premiumIndex", { symbol });
-      if (res && res.markPrice) {
-        st.ticker = {
-          ...st.ticker,
-          markPrice: Number(res.markPrice),
-          indexPrice: Number(res.indexPrice),
-          fundingRate: Number(res.lastFundingRate),
-          nextFundingTime: Number(res.nextFundingTime),
-        };
-        anySuccess = true;
-      }
-    } catch (err) {
-      this.reportError(`premium_index:${symbol}`, err);
-    }
+    const tasks = [
+      binanceGet(MAINNET_REST, "/fapi/v1/premiumIndex", { symbol })
+        .then((res) => {
+          if (res && res.markPrice) {
+            st.ticker = {
+              ...st.ticker,
+              markPrice: Number(res.markPrice),
+              indexPrice: Number(res.indexPrice),
+              fundingRate: Number(res.lastFundingRate),
+              nextFundingTime: Number(res.nextFundingTime),
+            };
+            anySuccess = true;
+          }
+        })
+        .catch((err) => this.reportError(`premium_index:${symbol}`, err)),
 
-    try {
-      const oi = await binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol });
-      if (oi && oi.openInterest) {
-        const mark = Number(st.ticker.markPrice || st.ticker.lastPrice || 0);
-        st.ticker = {
-          ...st.ticker,
-          openInterest: Number(oi.openInterest),
-          openInterestValue: mark > 0 ? Number(oi.openInterest) * mark : st.ticker.openInterestValue,
-        };
-        anySuccess = true;
-      }
-    } catch (err) {
-      this.reportError(`open_interest:${symbol}`, err);
-    }
+      binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol })
+        .then((oi) => {
+          if (oi && oi.openInterest) {
+            const mark = Number(st.ticker.markPrice || st.ticker.lastPrice || 0);
+            st.ticker = {
+              ...st.ticker,
+              openInterest: Number(oi.openInterest),
+              openInterestValue: mark > 0 ? Number(oi.openInterest) * mark : st.ticker.openInterestValue,
+            };
+            anySuccess = true;
+          }
+        })
+        .catch((err) => this.reportError(`open_interest:${symbol}`, err)),
 
-    try {
-      const hist = await binanceGet(MAINNET_REST, "/futures/data/openInterestHist", {
+      binanceGet(MAINNET_REST, "/futures/data/openInterestHist", {
         symbol,
         period: "5m",
         limit: fullHistory || !st.oi_history.length ? 96 : 12,
-      });
-      if (Array.isArray(hist) && hist.length) {
-        const merged = new Map<number, number>(st.oi_history);
-        for (const row of hist) {
-          const ts = Number(row.timestamp);
-          const val = Number(row.sumOpenInterestValue || row.sumOpenInterest || 0);
-          if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) merged.set(ts, val);
-        }
-        st.oi_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-200);
-        anySuccess = true;
-      }
-    } catch (err) {
-      this.reportError(`oi_hist:${symbol}`, err);
-    }
+      })
+        .then((hist) => {
+          if (Array.isArray(hist) && hist.length) {
+            const merged = new Map<number, number>(st.oi_history);
+            for (const row of hist) {
+              const ts = Number(row.timestamp);
+              const val = Number(row.sumOpenInterestValue || row.sumOpenInterest || 0);
+              if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) merged.set(ts, val);
+            }
+            st.oi_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-200);
+            anySuccess = true;
+          }
+        })
+        .catch((err) => this.reportError(`oi_hist:${symbol}`, err)),
 
-    try {
-      const ls = await binanceGet(MAINNET_REST, "/futures/data/globalLongShortAccountRatio", {
+      binanceGet(MAINNET_REST, "/futures/data/globalLongShortAccountRatio", {
         symbol,
         period: "5m",
         limit: fullHistory || !st.ls_ratio.length ? 48 : 8,
-      });
-      if (Array.isArray(ls) && ls.length) {
-        const merged = new Map<number, [number, number, number]>(st.ls_ratio.map((x) => [x[0], x]));
-        for (const row of ls) {
-          const ts = Number(row.timestamp);
-          const longAcc = Number(row.longAccount);
-          const shortAcc = Number(row.shortAccount);
-          if (Number.isFinite(ts) && Number.isFinite(longAcc) && Number.isFinite(shortAcc)) {
-            merged.set(ts, [ts, longAcc, shortAcc]);
+      })
+        .then((ls) => {
+          if (Array.isArray(ls) && ls.length) {
+            const merged = new Map<number, [number, number, number]>(st.ls_ratio.map((x) => [x[0], x]));
+            for (const row of ls) {
+              const ts = Number(row.timestamp);
+              const longAcc = Number(row.longAccount);
+              const shortAcc = Number(row.shortAccount);
+              if (Number.isFinite(ts) && Number.isFinite(longAcc) && Number.isFinite(shortAcc)) {
+                merged.set(ts, [ts, longAcc, shortAcc]);
+              }
+            }
+            st.ls_ratio = Array.from(merged.values()).sort((a, b) => a[0] - b[0]).slice(-120);
+            anySuccess = true;
           }
-        }
-        st.ls_ratio = Array.from(merged.values()).sort((a, b) => a[0] - b[0]).slice(-120);
-        anySuccess = true;
-      }
-    } catch (err) {
-      this.reportError(`ls_ratio:${symbol}`, err);
-    }
+        })
+        .catch((err) => this.reportError(`ls_ratio:${symbol}`, err)),
 
-    try {
-      const fr = await binanceGet(MAINNET_REST, "/fapi/v1/fundingRate", {
+      binanceGet(MAINNET_REST, "/fapi/v1/fundingRate", {
         symbol,
         limit: fullHistory || !st.funding_history.length ? 21 : 5,
-      });
-      if (Array.isArray(fr) && fr.length) {
-        const merged = new Map<number, number>(st.funding_history);
-        for (const row of fr) {
-          const ts = Number(row.fundingTime);
-          const rate = Number(row.fundingRate);
-          if (Number.isFinite(ts) && Number.isFinite(rate)) merged.set(ts, rate);
-        }
-        st.funding_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-48);
-        anySuccess = true;
-      }
-    } catch (err) {
-      this.reportError(`funding_rate:${symbol}`, err);
-    }
+      })
+        .then((fr) => {
+          if (Array.isArray(fr) && fr.length) {
+            const merged = new Map<number, number>(st.funding_history);
+            for (const row of fr) {
+              const ts = Number(row.fundingTime);
+              const rate = Number(row.fundingRate);
+              if (Number.isFinite(ts) && Number.isFinite(rate)) merged.set(ts, rate);
+            }
+            st.funding_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-48);
+            anySuccess = true;
+          }
+        })
+        .catch((err) => this.reportError(`funding_rate:${symbol}`, err)),
+    ];
 
+    await Promise.allSettled(tasks);
     if (anySuccess) {
       st.derivs_ts = Date.now() / 1000;
     }
   }
+
+  private batchTimers = new Set<ReturnType<typeof setTimeout>>();
 
   start() {
     this.stopped = false;
@@ -452,9 +481,11 @@ export class BinancePublicFeed {
       if (this.stopped) return;
       pollCount++;
       try {
-        for (const sym of this.store.symbols) {
+        const syms = [...this.store.symbols];
+        const concurrency = 4;
+        for (let i = 0; i < syms.length; i += concurrency) {
           if (this.stopped) return;
-          await this.pollDerivs(sym);
+          await Promise.all(syms.slice(i, i + concurrency).map((sym) => this.pollDerivs(sym)));
         }
         await this.pollVenueTickers();
         if (pollCount % 4 === 0) await this.pollUniverse();
@@ -600,9 +631,72 @@ export class BinancePublicFeed {
     }, exp + jitter);
   }
 
+  private openSocketBatch(batch: string[], gen: number) {
+    if (this.stopped || gen !== this.generation) return;
+    const wsUrl = `${MAINNET_WS}?streams=${batch.join("/")}`;
+    const ws = this.wsFactory(wsUrl);
+    const meta = { batch, lastMsgSec: 0 };
+    this.sockets.add(ws);
+    this.socketMeta.set(ws, meta);
+
+    ws.on("open", () => {
+      if (this.stopped || gen !== this.generation) {
+        try { ws.close(); } catch {}
+        return;
+      }
+      const nowSec = Date.now() / 1000;
+      meta.lastMsgSec = nowSec;
+      this.store.ws_connected = true;
+      this.store.ws_last_msg = nowSec;
+      this.reconnectAttempts = 0;
+    });
+
+    ws.on("message", (buf: WebSocket.RawData) => {
+      if (this.stopped || gen !== this.generation) return;
+      meta.lastMsgSec = Date.now() / 1000;
+      this.handleWsMessage(buf.toString());
+    });
+
+    ws.on("error", (err: Error) => {
+      if (this.stopped || gen !== this.generation) return;
+      this.reportError("binance_public_ws", err);
+    });
+
+    ws.on("close", () => {
+      this.sockets.delete(ws);
+      this.socketMeta.delete(ws);
+      if (this.sockets.size === 0) {
+        this.store.ws_connected = false;
+      }
+      if (!this.stopped && gen === this.generation && this.sockets.size === 0) {
+        this.scheduleReconnect(gen);
+      } else if (!this.stopped && gen === this.generation) {
+        const exp = Math.min(30_000, 1500 * 2 ** Math.min(4, this.reconnectAttempts++));
+        const jitter = Math.floor(Math.random() * 500);
+        const timer = setTimeout(() => {
+          this.batchTimers.delete(timer);
+          if (!this.stopped && gen === this.generation) {
+            this.openSocketBatch(batch, gen);
+          }
+        }, exp + jitter);
+        this.batchTimers.add(timer);
+      }
+    });
+  }
+
   private connectWs() {
     if (this.stopped) return;
     const gen = this.generation;
+    for (const old of this.sockets) {
+      try {
+        old.removeAllListeners();
+        old.terminate?.();
+        old.close();
+      } catch {}
+    }
+    this.sockets.clear();
+    this.socketMeta.clear();
+
     const streamNames: string[] = [];
     for (const sym of this.store.symbols) {
       const lower = sym.toLowerCase();
@@ -626,55 +720,26 @@ export class BinancePublicFeed {
     }
 
     for (const batch of batches) {
-      const wsUrl = `${MAINNET_WS}?streams=${batch.join("/")}`;
-      const ws = this.wsFactory(wsUrl);
-      this.sockets.add(ws);
-
-      ws.on("open", () => {
-        if (this.stopped || gen !== this.generation) {
-          try { ws.close(); } catch {}
-          return;
-        }
-        this.store.ws_connected = true;
-        this.store.ws_last_msg = Date.now() / 1000;
-        this.reconnectAttempts = 0;
-      });
-
-      ws.on("message", (buf: WebSocket.RawData) => {
-        if (this.stopped || gen !== this.generation) return;
-        this.handleWsMessage(buf.toString());
-      });
-
-      ws.on("error", (err: Error) => {
-        if (this.stopped || gen !== this.generation) return;
-        this.reportError("binance_public_ws", err);
-      });
-
-      ws.on("close", () => {
-        this.sockets.delete(ws);
-        if (this.sockets.size === 0) {
-          this.store.ws_connected = false;
-        }
-        if (!this.stopped && gen === this.generation) {
-          this.scheduleReconnect(gen);
-        }
-      });
+      this.openSocketBatch(batch, gen);
     }
 
     this.pingTimer = setInterval(() => {
       if (this.stopped || gen !== this.generation) return;
       const nowSec = Date.now() / 1000;
-      if (this.store.ws_last_msg > 0 && nowSec - this.store.ws_last_msg > 45) {
-        this.reportError("binance_public_ws", new Error("Public market WebSocket silent >45s; reconnecting"));
-        this.store.ws_connected = false;
-        for (const ws of this.sockets) {
-          try { ws.terminate?.(); ws.close(); } catch {}
+      for (const [ws, meta] of Array.from(this.socketMeta.entries())) {
+        if (meta.lastMsgSec > 0 && nowSec - meta.lastMsgSec > 45) {
+          this.reportError("binance_public_ws", new Error("Public market WebSocket silent >45s; reconnecting socket"));
+          this.sockets.delete(ws);
+          this.socketMeta.delete(ws);
+          try {
+            ws.removeAllListeners();
+            ws.terminate?.();
+            ws.close();
+          } catch {}
+          if (this.sockets.size === 0) this.store.ws_connected = false;
+          this.openSocketBatch(meta.batch, gen);
+          continue;
         }
-        this.sockets.clear();
-        this.scheduleReconnect(gen);
-        return;
-      }
-      for (const ws of this.sockets) {
         try {
           if (typeof ws.ping === "function" && ws.readyState === WebSocket.OPEN) ws.ping();
         } catch {}
@@ -694,6 +759,8 @@ export class BinancePublicFeed {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    for (const t of this.batchTimers) clearTimeout(t);
+    this.batchTimers.clear();
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -705,5 +772,6 @@ export class BinancePublicFeed {
       } catch {}
     }
     this.sockets.clear();
+    this.socketMeta.clear();
   }
 }

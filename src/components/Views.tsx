@@ -72,17 +72,21 @@ export function EvalView() {
   }, [load]);
 
   const report = async () => {
-    const q = buildQuery();
-    const qs = q.toString();
-    const md = await api<string>("/api/report" + (qs ? `?${qs}` : ""));
-    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
     try {
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `model-report-${f.model || "all"}-${new Date().toISOString().slice(0, 16)}.md`;
-      a.click();
-    } finally {
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const q = buildQuery();
+      const qs = q.toString();
+      const md = await api<string>("/api/report" + (qs ? `?${qs}` : ""));
+      const url = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `model-report-${f.model || "all"}-${new Date().toISOString().slice(0, 16)}.md`;
+        a.click();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (e: any) {
+      setErr(e?.message || "Failed to export report");
     }
   };
   const toolbar = (
@@ -547,7 +551,7 @@ export function NewsView() {
             </div>
           </div>
           <div className="eval-hcard">
-            <div className="ev-ht"><span>Impact distribution</span><span className="ev-hsub">{headlines.length} headlines</span></div>
+            <div className="ev-ht"><span>Impact distribution</span><span className="ev-hsub">{forecasts.length} rated · {headlines.length} feed</span></div>
             <div className="ev-stackbar" style={{ height: 9 }}>
               {impCounts.high > 0 && <span className="seg-dn" style={{ width: `${(impCounts.high / fDenom) * 100}%` }} data-tip={`High impact: ${impCounts.high}`} />}
               {impCounts.medium > 0 && <span className="seg-warn" style={{ width: `${(impCounts.medium / fDenom) * 100}%` }} data-tip={`Medium impact: ${impCounts.medium}`} />}

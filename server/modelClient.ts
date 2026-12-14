@@ -284,9 +284,30 @@ function buildGeminiSchema(questions: Record<string, any>) {
 
 export class ModelClient {
   settings: Settings;
+  private apiKeyOverride?: string;
+  private cachedClients = new Map<string, GoogleGenAI>();
 
-  constructor(settings: Settings) {
+  constructor(settings: Settings, apiKeyOverride?: string) {
     this.settings = settings;
+    this.apiKeyOverride = apiKeyOverride?.trim() || undefined;
+  }
+
+  private getApiKey(provider: string = this.settings.model_provider): string {
+    if (this.apiKeyOverride && provider === "gemini") return this.apiKeyOverride;
+    return this.settings.getModelApiKey(provider);
+  }
+
+  private getClient(apiKey: string): GoogleGenAI {
+    let client = this.cachedClients.get(apiKey);
+    if (!client) {
+      client = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+      if (this.cachedClients.size > 4) this.cachedClients.clear();
+      this.cachedClients.set(apiKey, client);
+    }
+    return client;
   }
 
   get provider(): string {
@@ -302,7 +323,7 @@ export class ModelClient {
   }
 
   get configured(): boolean {
-    return Boolean(this.settings.getModelApiKey());
+    return Boolean(this.getApiKey());
   }
 
   private async callGeminiOnce(
@@ -387,11 +408,9 @@ export class ModelClient {
     model: string,
     state: Record<string, any>,
     questions: Record<string, any>,
-  ): Promise<{ raw: any; latencyMs: number }> {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    });
+    onAttempt?: (attempt: number) => void,
+  ): Promise<{ raw: any; latencyMs: number; attempts: number }> {
+    const ai = this.getClient(apiKey);
     const prompt = JSON.stringify({ state, questions });
     const plan: Array<{ model: string; waitMs: number }> = [
       { model, waitMs: 800 },
@@ -406,8 +425,10 @@ export class ModelClient {
     let lastInfo = { msg: "Gemini request failed", status: undefined as number | undefined, transient: false };
     for (let i = 0; i < plan.length; i++) {
       const step = plan[i];
+      if (i > 0) onAttempt?.(i + 1);
       try {
-        return await this.callGeminiOnce(ai, step.model, prompt, questions);
+        const res = await this.callGeminiOnce(ai, step.model, prompt, questions);
+        return { ...res, attempts: i + 1 };
       } catch (err: any) {
         lastInfo = this.formatGeminiError(err);
         const hasNext = i < plan.length - 1;
@@ -423,17 +444,22 @@ export class ModelClient {
     throw new Error(lastInfo.msg);
   }
 
-  async systemOne(state: Record<string, any>, questions: Record<string, any>, providerOverride?: string): Promise<{ raw: any; latencyMs: number }> {
+  async systemOne(
+    state: Record<string, any>,
+    questions: Record<string, any>,
+    providerOverride?: string,
+    opts?: { onAttempt?: (attempt: number) => void },
+  ): Promise<{ raw: any; latencyMs: number; attempts?: number }> {
     const provider = providerOverride || this.provider;
     if (provider !== "gemini") {
       throw new Error(`Unsupported model provider: ${provider}`);
     }
-    const apiKey = this.settings.getModelApiKey(provider);
+    const apiKey = this.getApiKey(provider);
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY is not set");
     }
     const model = this.settings.getModelId(provider);
-    return this.systemOneGemini(apiKey, model, state, questions);
+    return this.systemOneGemini(apiKey, model, state, questions, opts?.onAttempt);
   }
 
   async analyzeNewsHeadlines(
@@ -453,14 +479,11 @@ export class ModelClient {
     }>
   > {
     if (!items.length) return [];
-    const apiKey = this.settings.getModelApiKey("gemini");
+    const apiKey = this.getApiKey("gemini");
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY is not set");
     }
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    });
+    const ai = this.getClient(apiKey);
     const model = this.settings.getModelId("gemini");
     const isGemini4 = model.startsWith("gemini-4-");
     const payload = {
@@ -531,9 +554,13 @@ export class ModelClient {
       raw = await runOnce(model);
     } catch (err: any) {
       const info = this.formatGeminiError(err);
-      if (info.transient && model !== "gemini-3.5-flash-lite") {
+      if (info.transient) {
         await new Promise((r) => setTimeout(r, 900));
-        raw = await runOnce(isGemini4 ? "gemini-3.5-flash-lite" : model);
+        try {
+          raw = await runOnce(isGemini4 ? "gemini-3.5-flash-lite" : model);
+        } catch (retryErr: any) {
+          throw new Error(this.formatGeminiError(retryErr).msg);
+        }
       } else {
         throw new Error(info.msg);
       }
@@ -578,7 +605,7 @@ export class ModelClient {
     if (provider !== "gemini") {
       return { ok: false, error: `Unsupported model provider: ${provider}` };
     }
-    const apiKey = this.settings.getModelApiKey(provider);
+    const apiKey = this.getApiKey(provider);
     if (!apiKey) {
       return { ok: false, error: "GEMINI_API_KEY is not set" };
     }

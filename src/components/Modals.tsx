@@ -234,7 +234,7 @@ function TfModal({ tf }: { tf: string }) {
           <Row k="Model requests / hour" a={`~${cur.required_rph}`} b={`~${nxt.required_rph}`} />
           <Row k="Input tokens / hour" a={tok(cur.required_rph)} b={tok(nxt.required_rph)} />
         </div>
-        <p className="muted" style={{ margin: "8px 0 0" }}>Takes effect at the next {nxt.label} bar close. Open positions keep their original time-stop. Every decision is stamped with its timeframe, so EVAL can compare them separately. Saved to .env.</p>
+        <p className="muted" style={{ margin: "8px 0 0" }}>Takes effect at the next {nxt.label} bar close. Open positions keep their original time-stop. Every decision is stamped with its timeframe, so EVAL can compare them separately. Saved to settings.</p>
         {over && <div className="warnbox"><b className="amb">Budget.</b> {nxt.label} needs ~{nxt.required_rph} requests/hour but the cap is {budget}. With the current cap, about {Math.round(100 * (1 - budget / nxt.required_rph))}% of bars would be skipped.</div>}
         {tf === "1" && <div className="warnbox"><b className="amb">1m note.</b> Gemini answers in ~3–8 s, so 1m entries land a few seconds into the next bar, and the 40bp stop floor means fees are ~0.37R per trade.</div>}
         {err && <div className="keymsg bad">{err}</div>}
@@ -357,7 +357,7 @@ function UniverseModal() {
           ? <button className="btn primary" disabled={busy || !changed} onClick={() => apply(true)}>Apply and raise cap to {need}/h</button>
           : <button className="btn primary" disabled={busy || !changed || !sel.length} onClick={() => apply(false)}>Apply {sel.length} markets</button>}
         <button className="btn ghost" onClick={() => setState({ modal: null })}>Cancel</button>
-        <span className="muted">Applying saves to .env and restarts the service (~15 s). Open positions keep being managed; a symbol with an open bot trade cannot be removed. Auto-trade stays as it is.</span>
+        <span className="muted">Applying saves settings and hot-reloads market feeds in place without restarting. Open positions keep being managed; a symbol with an open bot trade cannot be removed. Auto-trade stays as it is.</span>
       </div>
     </Dialog>
   );

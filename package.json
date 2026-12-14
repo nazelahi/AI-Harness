@@ -16,8 +16,8 @@
     "electron:build:mac": "npm run build && npm run electron:build-main && electron-builder --mac"
   },
   "build": {
-    "appId": "com.ai.herness",
-    "productName": "AI Herness",
+    "appId": "com.ai.harness",
+    "productName": "AI Harness",
     "directories": {
       "output": "release"
     },

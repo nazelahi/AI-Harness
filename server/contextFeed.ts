@@ -35,11 +35,22 @@ function stripHtml(text: string): string {
   return text
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : " ";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : " ";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&rsquo;|&lsquo;|&#39;|&apos;/gi, "'")
+    .replace(/&rdquo;|&ldquo;|&quot;/gi, '"')
+    .replace(/&mdash;|&ndash;/gi, "-")
+    .replace(/&hellip;/gi, "...")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -136,6 +147,14 @@ export class ContextFeed {
             const nid = crypto.createHash("sha1").update(`${source}|${link || title}`).digest("hex").slice(0, 16);
             if (!title || this.seen.has(nid)) continue;
             this.seen.add(nid);
+            if (this.seen.size > 2500) {
+              const dropCount = this.seen.size - 1500;
+              let removed = 0;
+              for (const oldId of this.seen) {
+                this.seen.delete(oldId);
+                if (++removed >= dropCount) break;
+              }
+            }
             const { hits, marketWide } = matchSymbols(title, summary, this.store.symbols);
             fresh.push({
               id: nid,

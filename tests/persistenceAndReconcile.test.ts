@@ -4,8 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Settings } from "../server/config.ts";
+import { closeDb, writeKvToDb } from "../server/db.ts";
 import { Engine } from "../server/engine.ts";
 import { StatePersistence, validatePersistedState } from "../server/persistence.ts";
+import { SecretVault } from "../server/secrets.ts";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-test-"));
@@ -494,6 +496,151 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
     } finally {
       fs.rmSync(dir2, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Settings restores persisted symbols from DB and SecretVault loads encrypted entries from DB without disk file", () => {
+  const dir = makeTempDir();
+  const prevDir = process.env.CALIBRAIN_DATA_DIR;
+  const prevSymbols = process.env.CTB_SYMBOLS;
+  try {
+    delete process.env.CTB_SYMBOLS;
+    process.env.CALIBRAIN_DATA_DIR = dir;
+    closeDb();
+
+    writeKvToDb("settings_env", JSON.stringify({ CTB_SYMBOLS: "SOLUSDT,DOGEUSDT" }));
+    const restored = new Settings();
+    assert.deepEqual(restored.symbols, ["SOLUSDT", "DOGEUSDT"]);
+
+    const vault1 = new SecretVault(dir);
+    vault1.setMany({ GEMINI_API_KEY: "AIzaSyVaultTestKey123456" });
+    const vaultFile = path.join(dir, "secrets.enc.json");
+    assert.equal(fs.existsSync(vaultFile), true);
+    fs.unlinkSync(vaultFile);
+
+    const vault2 = new SecretVault(dir);
+    const loaded = vault2.getAll();
+    assert.equal(loaded.GEMINI_API_KEY, "AIzaSyVaultTestKey123456");
+  } finally {
+    closeDb();
+    if (prevDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    if (prevSymbols !== undefined) process.env.CTB_SYMBOLS = prevSymbols;
+    else delete process.env.CTB_SYMBOLS;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Engine.executeSignal serializes concurrent entries and prevents false orphan halts during provisional opening", async () => {
+  const dir = makeTempDir();
+  try {
+    const s = new Settings();
+    s.venue = "binance";
+    s.symbols = ["BTCUSDT", "ETHUSDT"];
+    s.entry_mode = "taker";
+    s.max_positions = 1;
+    s.max_same_side = 2;
+    s.risk_per_trade_pct = 0.5;
+    s.max_open_risk_pct = 5;
+    s.max_notional_usdt = 2000;
+    s.max_leverage = 5;
+    s.trading_enabled = true;
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    (eng.feed as any).pollVenueTicker = async () => {};
+    let livePositions: any[] = [];
+    let placeCalls = 0;
+    let releaseFirstOrder!: () => void;
+    const firstOrderStarted = new Promise<void>((resolve) => {
+      const origCheck = resolve;
+      let resolved = false;
+      eng.privateClient = {
+        getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 0, currency: "USDT" }),
+        getPositions: async () => [...livePositions],
+        getOpenOrders: async () => [],
+        getClosedPnl: async () => [],
+        setLeverage: async () => {},
+        placeOrder: async (ord: any) => {
+          placeCalls++;
+          if (placeCalls === 1) {
+            if (!resolved) {
+              resolved = true;
+              origCheck();
+            }
+            // Simulate exchange position appearing mid-flight while placeOrder is still awaiting response
+            livePositions = [{ symbol: ord.symbol, side: "long", size: Number(ord.qty), entry_price: 50000, mark_price: 50000, unrealised_pnl: 0 }];
+            await new Promise<void>((r) => {
+              releaseFirstOrder = r;
+            });
+          }
+          return {
+            order_id: `ord_${placeCalls}`,
+            client_order_id: ord.clientOrderId,
+            symbol: ord.symbol,
+            side: ord.side,
+            order_type: "Market",
+            qty: Number(ord.qty),
+            executed_qty: Number(ord.qty),
+            avg_price: ord.refPrice || 50000,
+            status: "Filled",
+          };
+        },
+        placeProtectiveOrders: async () => ({
+          slOrder: { order_id: "sl_1" },
+          tpOrder: { order_id: "tp_1" },
+          verified: true,
+        }),
+      } as any;
+    });
+
+    const mkDec = (id: number, symbol: string, price: number) => ({
+      id,
+      run_id: 1,
+      ts: Date.now() / 1000,
+      symbol,
+      decision_tf: "5",
+      model_provider: "gemini",
+      action: "long" as const,
+      price,
+      sl_bp: 50,
+      tp_bp: 100,
+      horizon_min: 15,
+      latency_ms: 50,
+      error_kind: null,
+      error_msg: null,
+      issues_json: [],
+      parsed_json: null,
+      decision_json: { ev_long_r: 0.25 },
+      state_json: null,
+      label_json: null,
+      attempts: 1,
+      probe: null,
+      probe_of: null,
+      qset_version: "perp-v2",
+    });
+
+    const p1 = (eng as any).executeSignal(mkDec(1, "BTCUSDT", 50000));
+    const p2 = (eng as any).executeSignal(mkDec(2, "ETHUSDT", 3000));
+    await firstOrderStarted;
+
+    // While first order is in-flight, provisional "opening" trade prevents reconcileWithExchange from halting as orphan
+    assert.equal(eng.trades.some((t) => t.symbol === "BTCUSDT" && t.status === "opening"), true);
+    const rec = await eng.reconcileWithExchange(
+      { total: 1000, available: 900, equity: 1000, unrealized_pnl: 0 },
+      livePositions,
+      [],
+      []
+    );
+    assert.equal(eng.haltedReason, null);
+    assert.equal(rec.discrepancies.some((d) => d.includes("Orphaned")), false);
+
+    releaseFirstOrder();
+    await Promise.all([p1, p2]);
+
+    // Second concurrent entry saw max_positions=1 after serialized mutex wait and did NOT place a second order
+    assert.equal(placeCalls, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

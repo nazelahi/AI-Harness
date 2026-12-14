@@ -289,23 +289,118 @@ test("4-digit operator PIN claim, login, lockout after 5 failures, and /api/auth
     });
     assert.equal(oldTokCheck.status, 401);
 
-    // 5 consecutive wrong PIN attempts trigger 429 lockout even across different IPs
+    // 5 consecutive wrong PIN attempts from one IP trigger 429 lockout for that IP, without locking out distinct IPs
+    const attackerHeaders = { "x-forwarded-for": "198.51.100.51", host: "pin.example.test", "content-type": "application/json" };
     for (let i = 1; i <= 4; i++) {
       const fail = await fetch(`${srv.baseUrl}/api/auth/login`, {
         method: "POST",
-        headers: { "x-forwarded-for": `198.51.100.${50 + i}`, host: "pin.example.test", "content-type": "application/json" },
+        headers: attackerHeaders,
         body: JSON.stringify({ passcode: "0000" }),
       });
       assert.equal(fail.status, 401);
     }
     const locked = await fetch(`${srv.baseUrl}/api/auth/login`, {
       method: "POST",
-      headers: { "x-forwarded-for": "198.51.100.99", host: "pin.example.test", "content-type": "application/json" },
+      headers: attackerHeaders,
       body: JSON.stringify({ passcode: "0000" }),
     });
     assert.equal(locked.status, 429);
     assert.ok(Number(locked.headers.get("retry-after")) >= 1);
+
+    const otherIp = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "x-forwarded-for": "198.51.100.99", host: "pin.example.test", "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "0000" }),
+    });
+    assert.equal(otherIp.status, 401);
   } finally {
+    await srv.close();
+  }
+});
+
+test("WebSocket authenticates via Sec-WebSocket-Protocol cbauth subprotocol without query token", async () => {
+  const srv = await startTestServer({ envToken: "ws-proto-secret-99" });
+  try {
+    const fwdHeaders = { "x-forwarded-for": "198.51.100.70", "x-forwarded-host": "ws.example.test", host: "ws.example.test" };
+    const encoded = Buffer.from("ws-proto-secret-99", "utf8").toString("base64url");
+
+    const okResult = await new Promise<{ opened: boolean; protocol: string }>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, ["calibrain", `cbauth.${encoded}`], { headers: fwdHeaders });
+      ws.on("open", () => {
+        const protocol = ws.protocol;
+        ws.close();
+        resolve({ opened: true, protocol });
+      });
+      ws.on("close", (code) => {
+        if (code === 4401) resolve({ opened: false, protocol: "" });
+      });
+    });
+    assert.equal(okResult.opened, true);
+    assert.equal(okResult.protocol, "calibrain");
+
+    const badEncoded = Buffer.from("wrong-secret", "utf8").toString("base64url");
+    const badCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, ["calibrain", `cbauth.${badEncoded}`], { headers: fwdHeaders });
+      ws.on("close", (code) => resolve(code));
+    });
+    assert.equal(badCode, 4401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("POST /api/symbols enforces MAX_SYMBOLS and computes symmetrize RPH budget accurately", async () => {
+  const srv = await startTestServer({ envToken: "sym-test-secret" });
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes("/fapi/v1/exchangeInfo")) {
+        return new Response(
+          JSON.stringify({
+            symbols: [
+              { symbol: "BTCUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT", baseAsset: "BTC" },
+              { symbol: "ETHUSDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT", baseAsset: "ETH" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const headers = {
+      "x-forwarded-for": "198.51.100.71",
+      "x-forwarded-host": "sym.example.test",
+      host: "sym.example.test",
+      Authorization: "Bearer sym-test-secret",
+      "content-type": "application/json",
+    };
+
+    // Exceeding MAX_SYMBOLS is rejected immediately with 400
+    const tooMany = Array.from({ length: 13 }, (_, i) => `SYM${i}USDT`);
+    const maxRes = await origFetch(`${srv.baseUrl}/api/symbols`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ symbols: tooMany }),
+    });
+    assert.equal(maxRes.status, 400);
+
+    // Symmetrized 5m bars with 2 symbols + probe_rate=0.05 -> 2 * 12 * (2 + 3*0.05) = 51.6 -> 52 RPH
+    srv.eng.s.decision_tf = "5";
+    srv.eng.s.symmetrize = true;
+    srv.eng.probe_rate = 0.05;
+    srv.eng.s.kairos_max_requests_per_hour = 40;
+    const budgetRes = await origFetch(`${srv.baseUrl}/api/symbols`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ symbols: ["BTCUSDT", "ETHUSDT"] }),
+    });
+    assert.equal(budgetRes.status, 409);
+    const budgetJson: any = await budgetRes.json();
+    assert.equal(budgetJson.need, 52);
+  } finally {
+    globalThis.fetch = origFetch;
     await srv.close();
   }
 });

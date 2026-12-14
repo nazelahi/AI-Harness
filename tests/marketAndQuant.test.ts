@@ -150,3 +150,29 @@ test("Quantitative indicator, probability normalization, timeframe base-rates, a
   const ev = bracketEv({ target_first: 0.6, stop_first: 0.3, neither: 0.1 }, 50, 100, costs);
   assert.ok(Math.abs(ev - (0.9 - 11.9 / 50)) < 1e-4);
 });
+
+test("SymbolState.flowWindow(60) stays exact past 6,000 trade buffer limit and preserves flowCoverageStartTs", () => {
+  const st = new SymbolState("BTCUSDT");
+  const now = Date.now();
+  const startTs = now - 45 * 60_000;
+
+  let expectedBuy = 0;
+  let expectedSell = 0;
+  for (let i = 0; i < 6500; i++) {
+    const ts = startTs + Math.floor((i / 6500) * 44 * 60_000);
+    const side: "Buy" | "Sell" = i % 3 === 0 ? "Sell" : "Buy";
+    const qty = 0.01;
+    const price = 50_000;
+    st.addTrade(ts, side, qty, price, 100_000);
+    if (side === "Buy") expectedBuy += qty * price;
+    else expectedSell += qty * price;
+  }
+
+  assert.equal(st.trades.length, 6000);
+  assert.equal(st.flowCoverageStartTs(), startTs);
+  const flow60 = st.flowWindow(60);
+  assert.equal(flow60.trades, 6500);
+  assert.equal(flow60.buy_usd, Math.round(expectedBuy));
+  assert.equal(flow60.sell_usd, Math.round(expectedSell));
+  assert.equal(flow60.cvd_usd, Math.round(expectedBuy - expectedSell));
+});

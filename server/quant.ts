@@ -291,6 +291,15 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
 }
 
 export function computeCosts(s: Settings) {
+  if (!s.cost_realism) {
+    return {
+      entry_bp: 0,
+      target_bp: 0,
+      stop_bp: 0,
+      neither_bp: 0,
+      round_trip_bp: 0,
+    };
+  }
   const entryFee = s.entry_mode === "maker" ? s.maker_fee_bp : s.taker_fee_bp;
   const entrySlip = s.entry_mode === "maker" ? 0 : s.slippage_bp;
   const entryCost = entryFee + entrySlip;
@@ -502,7 +511,7 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       taker_buy_share: total > 0 ? Math.round((fw.buy_usd / total) * 10000) / 10000 : 0.5,
     };
   };
-  const oldestTradeTs = st.trades.length ? st.trades[0].ts : null;
+  const oldestTradeTs = st.flowCoverageStartTs();
   const streamCoverageMin = oldestTradeTs ? Math.round(((Date.now() - oldestTradeTs) / 60_000) * 10) / 10 : 0;
 
   const liq15 = st.liqWindow(15);

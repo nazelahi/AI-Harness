@@ -97,10 +97,11 @@ export class SecretVault {
 
   getAll(): Record<string, string> {
     const out: Record<string, string> = {};
-    if (!fs.existsSync(this.vaultPath)) return out;
-    const key = getOrCreateMasterKey(this.dir);
     const vault = this.readVault();
-    for (const [name, entry] of Object.entries(vault.entries)) {
+    const entries = Object.entries(vault.entries);
+    if (!entries.length) return out;
+    const key = getOrCreateMasterKey(this.dir);
+    for (const [name, entry] of entries) {
       try {
         const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(entry.iv, "hex"));
         decipher.setAuthTag(Buffer.from(entry.tag, "hex"));

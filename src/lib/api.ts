@@ -20,9 +20,16 @@ export const setAuthToken = (tok: string | null) => {
   authToken = tok && tok.trim() ? tok.trim() : null;
 };
 
-export const WS_URL = (): string => {
-  const base = `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
-  return authToken ? `${base}?token=${encodeURIComponent(authToken)}` : base;
+export const WS_URL = (): string =>
+  `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
+
+export const WS_PROTOCOLS = (): string[] | undefined => {
+  if (!authToken) return undefined;
+  const bytes = new TextEncoder().encode(authToken);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const b64u = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return ["calibrain", `cbauth.${b64u}`];
 };
 
 export async function api<T = any>(path: string, opts?: RequestInit): Promise<T> {

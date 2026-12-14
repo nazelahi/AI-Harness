@@ -17,7 +17,6 @@ async function startBackend(): Promise<string> {
   process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
   if (app.isPackaged) {
     process.env.NODE_ENV = "production";
-    process.chdir(app.getAppPath());
   }
 
   const settings = new Settings();
@@ -25,7 +24,8 @@ async function startBackend(): Promise<string> {
   await engine.start();
 
   const isProd = app.isPackaged || process.env.NODE_ENV === "production";
-  const { app: expressApp, auth } = createApp(engine, { serveFrontend: isProd });
+  const distDir = path.join(app.getAppPath(), "dist");
+  const { app: expressApp, auth } = createApp(engine, { serveFrontend: isProd, distDir });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import("vite");
@@ -97,7 +97,14 @@ function createWindow(url: string) {
   mainWindow.loadURL(url);
 
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
-    shell.openExternal(targetUrl);
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        shell.openExternal(parsed.toString());
+      }
+    } catch {
+      // ignore malformed URLs
+    }
     return { action: "deny" };
   });
 
@@ -111,7 +118,7 @@ app.whenReady().then(async () => {
     serverUrl = await startBackend();
     createWindow(serverUrl);
   } catch (err) {
-    console.error("Failed to start AI Herness:", err);
+    console.error("Failed to start AI Harness:", err);
     app.quit();
   }
 

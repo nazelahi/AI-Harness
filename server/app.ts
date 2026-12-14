@@ -24,6 +24,7 @@ const SYMBOL_RE = /^[A-Z0-9]{4,24}$/;
 export interface CreateAppOptions {
   auth?: AuthManager;
   serveFrontend?: boolean;
+  distDir?: string;
 }
 
 export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
@@ -88,7 +89,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.post("/api/auth/login", requireRateLimit(authLimiter, "auth_login"), (req, res) => {
     try {
       const passcode = String(req.body?.passcode || "");
-      const session = auth.login(passcode);
+      const session = auth.login(passcode, clientIpOf(req));
       auditSecurity(req, "info", "Operator authenticated via login");
       return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
     } catch (err: any) {
@@ -116,7 +117,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     try {
       const currentPasscode = req.body?.current_passcode != null ? String(req.body.current_passcode) : null;
       const newPasscode = String(req.body?.new_passcode || "");
-      const session = auth.changePasscode(currentPasscode, newPasscode, isLocalDirectRequest(req));
+      const session = auth.changePasscode(currentPasscode, newPasscode, isLocalDirectRequest(req), clientIpOf(req));
       const oldTok = auth.extractBearer(req);
       if (oldTok) auth.revokeToken(oldTok);
       auditSecurity(req, "warn", `Operator passcode updated (${auth.getPasscodeKind()})`);
@@ -877,6 +878,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       new Set(req.body.symbols.map((x: any) => String(x).trim().toUpperCase()).filter(Boolean))
     );
     if (!syms.length) return res.status(400).json({ error: "at least one symbol is required" });
+    if (syms.length > MAX_SYMBOLS) return res.status(400).json({ error: `at most ${MAX_SYMBOLS} symbols allowed` });
     const badFormat = syms.find((sym) => !SYMBOL_RE.test(sym));
     if (badFormat) return res.status(400).json({ error: `invalid symbol format: ${badFormat}` });
 
@@ -887,7 +889,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (openSym) {
       return res.status(409).json({ error: `${openSym} has an open bot trade; close it before removing it from the universe` });
     }
-    const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (1 + 3 * engine.probe_rate));
+    const perDec = s.symmetrize ? 2 : 1;
+    const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (perDec + 3 * engine.probe_rate));
     const updates: Record<string, string> = { CTB_SYMBOLS: syms.join(",") };
     if (need > s.kairos_max_requests_per_hour) {
       if (!req.body?.raise_budget) {
@@ -932,7 +935,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   if (opts.serveFrontend) {
-    const distDir = path.resolve(process.cwd(), "dist");
+    const distDir = opts.distDir || path.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
       res.sendFile(path.join(distDir, "index.html"));
@@ -943,7 +946,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 }
 
 export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthManager) {
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    handleProtocols: (protocols) => {
+      if (protocols.has("calibrain")) return "calibrain";
+      return protocols.values().next().value || false;
+    },
+  });
 
   wss.on("connection", (ws: WebSocket, req) => {
     if (!auth.isAuthenticatedRequest(req)) {

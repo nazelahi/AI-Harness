@@ -70,22 +70,65 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
     return () => window.removeEventListener("calibrain:reset-layout", onReset);
   }, []);
 
-  const handleDragStart = (e: React.DragEvent, key: string) => {
+  const handlePanelMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0 || e.currentTarget.classList.contains("expanded")) {
+      e.currentTarget.draggable = false;
+      return;
+    }
+    const target = e.target as HTMLElement;
+    const header = target.closest(".ph");
+    const isInteractive = !!target.closest("button, a, input, select, .seg, .ind-menu, [role='button'], [data-no-drag]");
+    const canDrag =
+      !!header &&
+      !header.classList.contains("sub") &&
+      header.closest(".pnl") === e.currentTarget &&
+      !isInteractive;
+    const panel = e.currentTarget;
+    panel.draggable = canDrag;
+    if (canDrag) {
+      const clearDrag = () => {
+        panel.draggable = false;
+        window.removeEventListener("mouseup", clearDrag);
+        window.removeEventListener("blur", clearDrag);
+      };
+      window.addEventListener("mouseup", clearDrag, { once: true });
+      window.addEventListener("blur", clearDrag, { once: true });
+    }
+  };
+
+  const handlePanelMouseUp = (e: React.MouseEvent<HTMLElement>) => {
+    e.currentTarget.draggable = false;
+  };
+
+  const handleDragStart = (e: React.DragEvent<HTMLElement>, key: string) => {
+    if (!e.currentTarget.draggable) {
+      e.preventDefault();
+      return;
+    }
     e.dataTransfer.setData("text/plain", key);
+    e.dataTransfer.effectAllowed = "move";
     setDraggingKey(key);
   };
 
-  const handleDragOver = (e: React.DragEvent, key: string) => {
+  const handleDragOver = (e: React.DragEvent<HTMLElement>, key: string) => {
+    if (!draggingKey && !e.dataTransfer.types.includes("text/plain")) return;
     e.preventDefault();
     if (dragOverKey !== key) setDragOverKey(key);
   };
 
-  const handleDrop = (e: React.DragEvent, targetKey: string) => {
+  const handleDragLeave = (e: React.DragEvent<HTMLElement>, key: string) => {
+    if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null) && dragOverKey === key) {
+      setDragOverKey(null);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLElement>, targetKey: string) => {
     e.preventDefault();
+    e.currentTarget.draggable = false;
     const sourceKey = e.dataTransfer.getData("text/plain") || draggingKey;
     setDraggingKey(null);
     setDragOverKey(null);
-    if (!sourceKey || sourceKey === targetKey) return;
+    if (!sourceKey || sourceKey === targetKey || !(sourceKey in panelAreas)) return;
 
     // Swap grid area assignments
     const next = { ...panelAreas };
@@ -95,146 +138,80 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
     savePanelAreas(next);
   };
 
-  const handleDragEnd = () => {
+  const handleDragEnd = (e: React.DragEvent<HTMLElement>) => {
+    e.currentTarget.draggable = false;
     setDraggingKey(null);
     setDragOverKey(null);
   };
 
+  const dragPanelProps = (key: string, baseClass: string) => ({
+    className: `pnl ${baseClass} draggable-panel${draggingKey === key ? " dragging" : ""}${dragOverKey === key ? " drag-over" : ""}`,
+    draggable: false,
+    onMouseDownCapture: handlePanelMouseDown,
+    onMouseUp: handlePanelMouseUp,
+    onDragStart: (e: React.DragEvent<HTMLElement>) => handleDragStart(e, key),
+    onDragOver: (e: React.DragEvent<HTMLElement>) => handleDragOver(e, key),
+    onDragLeave: (e: React.DragEvent<HTMLElement>) => handleDragLeave(e, key),
+    onDrop: (e: React.DragEvent<HTMLElement>) => handleDrop(e, key),
+    onDragEnd: handleDragEnd,
+    style: { gridArea: panelAreas[key] },
+  });
+
   return (
     <main className="view on" style={hidden ? { display: "none" } : undefined}>
       <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}`}>
-        <section
-          className={`pnl a-mon draggable-panel${draggingKey === "mon" ? " dragging" : ""}${dragOverKey === "mon" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "mon")}
-          onDragOver={(e) => handleDragOver(e, "mon")}
-          onDrop={(e) => handleDrop(e, "mon")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.mon }}
-        >
+        <section {...dragPanelProps("mon", "a-mon")}>
           <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>
-            <span className="drag-handle" title="Drag to swap panel">⠿</span> Markets
+            <span className="drag-handle" title="Drag header to swap panel">⠿</span> Markets
           </Ph>
           <div className="pb tight scroll watch-scroll"><Watchlist /></div>
           <Ph code="WEI" sub right="Yahoo, alternative.me">Cross-asset</Ph>
           <div className="pb tight scroll macro"><Macro /></div>
         </section>
 
-        <section
-          className={`pnl a-chart draggable-panel${draggingKey === "chart" ? " dragging" : ""}${dragOverKey === "chart" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "chart")}
-          onDragOver={(e) => handleDragOver(e, "chart")}
-          onDrop={(e) => handleDrop(e, "chart")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.chart }}
-        >
+        <section {...dragPanelProps("chart", "a-chart")}>
           <ChartHeader />
           <PriceChart />
         </section>
 
-        <section
-          className={`pnl a-kai draggable-panel${draggingKey === "kai" ? " dragging" : ""}${dragOverKey === "kai" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "kai")}
-          onDragOver={(e) => handleDragOver(e, "kai")}
-          onDrop={(e) => handleDrop(e, "kai")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.kai }}
-        >
+        <section {...dragPanelProps("kai", "a-kai")}>
           <Ph code="KRS" right={<><button className="mini" onClick={() => ask(false)} data-tip="Ask the model now (1 request)">Ask now</button><button className="mini" onClick={() => ask(true)} aria-label="Ask with consistency probes" data-tip="Ask + repeat and mirror consistency probes (3 extra requests)"><Radar size={13} strokeWidth={1.7} /></button></>}>
-            <span className="drag-handle" title="Drag to swap panel">⠿</span> <ModelBadge /> signal
+            <span className="drag-handle" title="Drag header to swap panel">⠿</span> <ModelBadge /> signal
           </Ph>
           <div className="pb scroll"><KairosPanel /></div>
         </section>
 
-        <section
-          className={`pnl a-acct draggable-panel${draggingKey === "acct" ? " dragging" : ""}${dragOverKey === "acct" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "acct")}
-          onDragOver={(e) => handleDragOver(e, "acct")}
-          onDrop={(e) => handleDrop(e, "acct")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.acct }}
-        >
+        <section {...dragPanelProps("acct", "a-acct")}>
           <Account />
         </section>
 
-        <section
-          className={`pnl a-perf draggable-panel${draggingKey === "perf" ? " dragging" : ""}${dragOverKey === "perf" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "perf")}
-          onDragOver={(e) => handleDragOver(e, "perf")}
-          onDrop={(e) => handleDrop(e, "perf")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.perf }}
-        >
+        <section {...dragPanelProps("perf", "a-perf")}>
           <Ph code="COMP" right={<PerfLegend />}>
-            <span className="drag-handle" title="Drag to swap panel">⠿</span> Relative performance, 24h
+            <span className="drag-handle" title="Drag header to swap panel">⠿</span> Relative performance, 24h
           </Ph>
           <PerfChart />
         </section>
 
-        <section
-          className={`pnl a-map draggable-panel${draggingKey === "map" ? " dragging" : ""}${dragOverKey === "map" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "map")}
-          onDragOver={(e) => handleDragOver(e, "map")}
-          onDrop={(e) => handleDrop(e, "map")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.map }}
-        >
+        <section {...dragPanelProps("map", "a-map")}>
           <MarketMap visible={!hidden} />
         </section>
 
-        <section
-          className={`pnl a-book draggable-panel${draggingKey === "book" ? " dragging" : ""}${dragOverKey === "book" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "book")}
-          onDragOver={(e) => handleDragOver(e, "book")}
-          onDrop={(e) => handleDrop(e, "book")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.book }}
-        >
+        <section {...dragPanelProps("book", "a-book")}>
           <BookPanel />
         </section>
 
-        <section
-          className={`pnl a-news draggable-panel${draggingKey === "news" ? " dragging" : ""}${dragOverKey === "news" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "news")}
-          onDragOver={(e) => handleDragOver(e, "news")}
-          onDrop={(e) => handleDrop(e, "news")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.news }}
-        >
+        <section {...dragPanelProps("news", "a-news")}>
           <Ph code="TOP" right="CoinDesk, Cointelegraph, Decrypt">
-            <span className="drag-handle" title="Drag to swap panel">⠿</span> News
+            <span className="drag-handle" title="Drag header to swap panel">⠿</span> News
           </Ph>
           <div className="pb tight scroll"><NewsMini /></div>
         </section>
 
-        <section
-          className={`pnl a-tape draggable-panel${draggingKey === "tape" ? " dragging" : ""}${dragOverKey === "tape" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "tape")}
-          onDragOver={(e) => handleDragOver(e, "tape")}
-          onDrop={(e) => handleDrop(e, "tape")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.tape }}
-        >
+        <section {...dragPanelProps("tape", "a-tape")}>
           <Tape />
         </section>
 
-        <section
-          className={`pnl a-stats draggable-panel${draggingKey === "stats" ? " dragging" : ""}${dragOverKey === "stats" ? " drag-over" : ""}`}
-          draggable
-          onDragStart={(e) => handleDragStart(e, "stats")}
-          onDragOver={(e) => handleDragOver(e, "stats")}
-          onDrop={(e) => handleDrop(e, "stats")}
-          onDragEnd={handleDragEnd}
-          style={{ gridArea: panelAreas.stats }}
-        >
+        <section {...dragPanelProps("stats", "a-stats")}>
           <Stats />
         </section>
 
@@ -296,12 +273,14 @@ const LastCell = memo(function LastCell({ value }: { value?: string }) {
   const ref = useRef<HTMLTableCellElement>(null);
   useLayoutEffect(() => {
     const el = ref.current;
+    let raf = 0;
     if (el && prev.current && value && prev.current !== value) {
+      const cls = Number(value) > Number(prev.current) ? "flash-up" : "flash-dn";
       el.classList.remove("flash-up", "flash-dn");
-      void el.offsetWidth; // restart the animation
-      el.classList.add(Number(value) > Number(prev.current) ? "flash-up" : "flash-dn");
+      raf = requestAnimationFrame(() => el.classList.add(cls));
     }
     prev.current = value;
+    return () => { if (raf) cancelAnimationFrame(raf); };
   }, [value]);
   return <td ref={ref} className="r">{px(value)}</td>;
 });
@@ -371,6 +350,7 @@ function ChartHeader() {
   const staleFeed = tickerAge != null && tickerAge > 45;
   return (
     <div className="ph chart-head">
+      <span className="drag-handle" title="Drag header to swap panel">⠿</span>
       {symbol && <CoinLogo symbol={symbol} size={26} />}
       <span className="ph-title" style={{ display: "inline-flex", gap: 10, alignItems: "baseline" }}>
         <span className="px">{px(last)}</span>
@@ -415,7 +395,7 @@ function KairosPanel() {
   if (!d)
     return (
       <>
-        <div className="sig-hero">
+        <div className="sig-hero flat">
           <span className="sig-act flat"><Minus size={20} strokeWidth={1.8} aria-hidden="true" />Waiting</span>
           <div className="sig-meta"><b>No signal yet</b><span className="muted">{ov?.kairos.configured ? `${ov.kairos.label} is asked on every closed ${ov.settings.decision_tf_minutes}m bar. Ask now asks straight away.` : "Configure GEMINI_API_KEY in Secrets to start receiving signals."}</span></div>
         </div>
@@ -424,7 +404,7 @@ function KairosPanel() {
         </dl>}
       </>
     );
-  if (d.error_kind) return <><div className="sig-hero"><span className="sig-act dn"><CircleSlash size={20} strokeWidth={1.8} aria-hidden="true" />Error</span><div className="sig-meta"><b>{d.error_kind}</b><span className="muted">{dt(d.ts)}, recorded as a request failure, never as a &quot;no trade&quot; judgment.</span></div></div><p className="muted" style={{ margin: 0 }}>{d.error_msg}</p></>;
+  if (d.error_kind) return <><div className="sig-hero dn"><span className="sig-act dn"><CircleSlash size={20} strokeWidth={1.8} aria-hidden="true" />Error</span><div className="sig-meta"><b>{d.error_kind}</b><span className="muted">{dt(d.ts)}, recorded as a request failure, never as a &quot;no trade&quot; judgment.</span></div></div><p className="muted" style={{ margin: 0 }}>{d.error_msg}</p></>;
   const p = d.parsed || {}, sl = d.sl_bp / 100, tp = d.tp_bp / 100;
   const e = [-2, -1, -1 / 3, 1 / 3, 1, 2].map((x) => x * sl);
   const binL: Record<string, string> = {};
@@ -468,7 +448,7 @@ function KairosPanel() {
     ["Coherence", <>{fx(d.coherence, 2)} <span className={d.issues?.length ? "dn" : "muted"}>{d.issues?.length || 0} issues</span></>]);
   return (
     <>
-      <div className="sig-hero">
+      <div className={`sig-hero ${act}`}>
         <span className={`sig-act ${act}`}><ActIcon size={20} strokeWidth={1.8} aria-hidden="true" />{d.action ? d.action[0].toUpperCase() + d.action.slice(1) : "—"}</span>
         <div className="sig-meta">
           <b>{d.action === "flat" ? "No trade on this bar" : `${d.action === "long" ? "Long" : "Short"} signal`}{d.exploration && <span className="tag xp" style={{ marginLeft: 8 }} data-tip="Exploration trade: strict gates would have stayed flat">explore</span>}</b>
@@ -517,6 +497,7 @@ function Account() {
   };
   const title = (
     <span data-tip={vn.realism ? "Equity is shown as Binance reports it; trade P&L is re-booked at real-market cost" : undefined}>
+      <span className="drag-handle" title="Drag header to swap panel">⠿</span>
       {vn.isLive ? "Live Futures" : "Testnet"} account
       {a?.halted_reason && <span className="tag err" style={{ marginLeft: 8 }}>HALTED</span>}
     </span>
@@ -657,6 +638,7 @@ function MarketMap({ visible }: { visible: boolean }) {
     <>
       <Ph code="IMAP" right={<Seg label="How many markets" value={n} onChange={(v) => setPick(v)}
         options={MAP_SIZES.map((o) => ({ ...o, tip: o.v === "0" ? "Every USDT perpetual on Binance Futures" : `Top ${o.label} by 24h turnover` }))} />}>
+        <span className="drag-handle" title="Drag header to swap panel">⠿</span>
         <span data-tip="Binance Futures USDT perpetuals by 24h turnover. Tile size ∝ √turnover, colour = 24h change; outlined tiles are the markets the bot trades.">{title}</span>
       </Ph>
       <div className="pb map-wrap" ref={host}>
@@ -737,7 +719,7 @@ function BookPanel() {
   const now = useNow(500);
   const b = book && book.symbol === symbol ? book : mkt?.symbol === symbol ? mkt?.book : null;
   const d = Math.max(String(mkt?.ticker?.lastPrice ?? "").split(".")[1]?.length || 0, 0);
-  const head = <Ph code="DOM" right={book?.ts ? <span data-tip="Last push from Binance">{age((now - book.ts) / 1000)}</span> : ""}>Order book</Ph>;
+  const head = <Ph code="DOM" right={book?.ts ? <span data-tip="Last push from Binance">{age((now - book.ts) / 1000)}</span> : ""}><span className="drag-handle" title="Drag header to swap panel">⠿</span> Order book</Ph>;
   if (!b?.bids?.length || !b?.asks?.length) return <>{head}<div className="empty">Book loading…</div></>;
   const bids = b.bids as [number, number][], asks = b.asks as [number, number][];
   const bb = bids[0][0], ba = asks[0][0], mid = (bb + ba) / 2, spr = (10000 * (ba - bb)) / mid;
@@ -814,7 +796,7 @@ function Tape() {
   const t: any[] = Array.isArray(rawTape) ? rawTape : [];
   return (
     <>
-      <Ph code="ALRT" right={`${t.length} events`}>Liquidations and block prints</Ph>
+      <Ph code="ALRT" right={`${t.length} events`}><span className="drag-handle" title="Drag header to swap panel">⠿</span> Liquidations and block prints</Ph>
       <div className="pb tight scroll">
         {t.length ? (
           <table className="t">
@@ -846,7 +828,7 @@ export { KV };
 function Stats() {
   const m = useStore((s) => s.mkt);
   const showState = () => m?.state_preview && setState({ modal: { kind: "state", data: { symbol: m.symbol, preview: m.state_preview } } });
-  if (!m) return <><Ph code="DES">Derivatives and flow</Ph><div className="empty">Loading…</div></>;
+  if (!m) return <><Ph code="DES"><span className="drag-handle" title="Drag header to swap panel">⠿</span> Derivatives and flow</Ph><div className="empty">Loading…</div></>;
   const t = m.ticker, st = m.state_preview?.state || {}, dv = st.derivatives || {}, ob = st.order_book || {}, of = st.order_flow || {};
   const fr = isNum(t.fundingRate) ? 100 * t.fundingRate : null;
   const collecting = <span className="muted">collecting…</span>;
@@ -874,7 +856,7 @@ function Stats() {
           </>
         }
       >
-        <Sym symbol={m.symbol} size={16} /> derivatives, flow and trend
+        <span className="drag-handle" title="Drag header to swap panel">⠿</span> <Sym symbol={m.symbol} size={16} /> derivatives, flow and trend
       </Ph>
       <div className="pb tight scroll">
         <div className="kvcols">
