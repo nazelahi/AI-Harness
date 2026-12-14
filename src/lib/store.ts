@@ -39,6 +39,7 @@ export type State = {
     | { kind: "notice"; data: { title: string; message: string; tone?: "ok" | "bad" | "warn" } }
     | null;
   cmdHint: string | null;
+  panelCustomized: boolean;
   rev: { trades: number; events: number; eval: number; diagnostics: number };
 };
 
@@ -48,6 +49,7 @@ let state: State = {
   ov: null, mon: null, mkt: null, decisions: [], latest: {}, news: { forecasts: [], headlines: [] }, perf: {},
   symbol: null, tf: "5", view: "mon", ticks: {}, book: null,
   socket: { connected: false, lastMsg: 0, latencyMs: null, msgs: 0 }, modal: null, cmdHint: null,
+  panelCustomized: false,
   rev: { trades: 0, events: 0, eval: 0, diagnostics: 0 },
 };
 const listeners = new Set<() => void>();

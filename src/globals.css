@@ -313,6 +313,34 @@ box-shadow: inset 0 1px 0 rgba(254, 240, 138, 0.18), 0 8px 20px -12px rgba(0, 10
 .a-mon { grid-area: mon; } .a-chart { grid-area: chart; } .a-kai { grid-area: kai; } .a-acct { grid-area: acct; } .a-perf { grid-area: perf; }
 .a-map { grid-area: map; } .a-book { grid-area: book; } .a-news { grid-area: news; } .a-tape { grid-area: tape; } .a-stats { grid-area: stats; }
 
+.draggable-panel {
+  cursor: grab;
+}
+.draggable-panel:active {
+  cursor: grabbing;
+}
+.draggable-panel.dragging {
+  opacity: 0.4;
+  transform: scale(0.98);
+}
+.draggable-panel.drag-over {
+  border-color: var(--accent-hi) !important;
+  box-shadow: 0 0 24px rgba(45, 212, 191, 0.45) !important;
+}
+.drag-handle {
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--muted);
+  cursor: grab;
+  font-size: 13px;
+  letter-spacing: -2px;
+  user-select: none;
+  transition: color 0.15s;
+}
+.ph:hover .drag-handle {
+  color: var(--accent-hi);
+}
+
 /* floating decisions dock fixed at bottom */
 .floating-log {
   position: fixed !important;

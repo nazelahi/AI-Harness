@@ -8,7 +8,10 @@ import { notifyEvent, notifySignal, notifyTrade } from "./notifications";
 export async function loadOverview() {
   try {
     const ov = await api("/api/overview");
-    const syms: string[] = ov?.settings?.symbols || [];
+    if (!ov || typeof ov !== "object" || !ov.settings) {
+      throw new Error("Invalid overview response from server");
+    }
+    const syms: string[] = Array.isArray(ov.settings.symbols) ? ov.settings.symbols : [];
     const prevSym = getState().symbol;
     const nextSym = prevSym && syms.includes(prevSym) ? prevSym : syms[0] || null;
     setState((s) => ({
@@ -29,26 +32,35 @@ export async function loadOverview() {
 }
 export async function loadMonitor() {
   const mon = await api("/api/monitor");
+  if (!mon || typeof mon !== "object" || !Array.isArray(mon.rows)) {
+    throw new Error("Invalid monitor response from server");
+  }
   setState({ mon, apiError: null });
 }
 export async function loadMarket() {
   const { symbol, tf } = getState();
   if (!symbol) return;
   const mkt = await api(`/api/market/${symbol}?tf=${tf}`);
+  if (!mkt || typeof mkt !== "object" || !mkt.symbol) return;
   // drop a stale response if the user switched symbol/timeframe meanwhile
   if (getState().symbol === mkt.symbol && getState().tf === mkt.tf) setState({ mkt });
 }
 export async function loadDecisions() {
   const decisions = await api<any[]>("/api/decisions?limit=400");
+  if (!Array.isArray(decisions)) return;
   const latest: Record<string, any> = {};
   for (const d of decisions) if (!latest[d.symbol] && !d.probe) latest[d.symbol] = d;
   setState({ decisions, latest });
 }
 export async function loadPerf() {
-  setState({ perf: await api("/api/perf") });
+  const perf = await api("/api/perf");
+  if (!perf || typeof perf !== "object" || Array.isArray(perf)) return;
+  setState({ perf });
 }
 export async function loadNews() {
-  setState({ news: await api("/api/news") });
+  const news = await api("/api/news");
+  if (!news || typeof news !== "object") return;
+  setState({ news });
 }
 
 export function selectSymbol(symbol: string) {

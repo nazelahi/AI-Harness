@@ -12,43 +12,232 @@ import { COIN_LOGOS } from "@/lib/coins";
 import { ChevronDown, ChevronUp, CircleCheck, CircleSlash, Minus, Radar, TrendingDown, TrendingUp } from "lucide-react";
 
 
+const DEFAULT_PANEL_AREAS: Record<string, string> = {
+  mon: "mon",
+  chart: "chart",
+  kai: "kai",
+  acct: "acct",
+  perf: "perf",
+  map: "map",
+  book: "book",
+  news: "news",
+  tape: "tape",
+  stats: "stats",
+};
+
 export function MonitorView({ hidden }: { hidden: boolean }) {
   const decisions = useStore((s) => s.decisions);
   const latestDec = decisions[0];
   const [logCollapsed, setLogCollapsed] = useState(false);
+  const [panelAreas, setPanelAreas] = useState<Record<string, string>>(() => {
+    if (typeof window === "undefined") return DEFAULT_PANEL_AREAS;
+    try {
+      const stored = localStorage.getItem("calibrain_panel_areas");
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (typeof parsed === "object" && parsed !== null) return { ...DEFAULT_PANEL_AREAS, ...parsed };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_PANEL_AREAS;
+  });
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
+
+  const savePanelAreas = (next: Record<string, string>) => {
+    setPanelAreas(next);
+    const customized = JSON.stringify(next) !== JSON.stringify(DEFAULT_PANEL_AREAS);
+    setState({ panelCustomized: customized });
+    try {
+      localStorage.setItem("calibrain_panel_areas", JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    const customized = JSON.stringify(panelAreas) !== JSON.stringify(DEFAULT_PANEL_AREAS);
+    setState({ panelCustomized: customized });
+  }, [panelAreas]);
+
+  useEffect(() => {
+    const onReset = () => {
+      setPanelAreas(DEFAULT_PANEL_AREAS);
+      setState({ panelCustomized: false });
+    };
+    window.addEventListener("calibrain:reset-layout", onReset);
+    return () => window.removeEventListener("calibrain:reset-layout", onReset);
+  }, []);
+
+  const handleDragStart = (e: React.DragEvent, key: string) => {
+    e.dataTransfer.setData("text/plain", key);
+    setDraggingKey(key);
+  };
+
+  const handleDragOver = (e: React.DragEvent, key: string) => {
+    e.preventDefault();
+    if (dragOverKey !== key) setDragOverKey(key);
+  };
+
+  const handleDrop = (e: React.DragEvent, targetKey: string) => {
+    e.preventDefault();
+    const sourceKey = e.dataTransfer.getData("text/plain") || draggingKey;
+    setDraggingKey(null);
+    setDragOverKey(null);
+    if (!sourceKey || sourceKey === targetKey) return;
+
+    // Swap grid area assignments
+    const next = { ...panelAreas };
+    const temp = next[sourceKey];
+    next[sourceKey] = next[targetKey];
+    next[targetKey] = temp;
+    savePanelAreas(next);
+  };
+
+  const handleDragEnd = () => {
+    setDraggingKey(null);
+    setDragOverKey(null);
+  };
 
   return (
     <main className="view on" style={hidden ? { display: "none" } : undefined}>
       <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}`}>
-        <section className="pnl a-mon">
-          <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>Markets</Ph>
+        <section
+          className={`pnl a-mon draggable-panel${draggingKey === "mon" ? " dragging" : ""}${dragOverKey === "mon" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "mon")}
+          onDragOver={(e) => handleDragOver(e, "mon")}
+          onDrop={(e) => handleDrop(e, "mon")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.mon }}
+        >
+          <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>
+            <span className="drag-handle" title="Drag to swap panel">⠿</span> Markets
+          </Ph>
           <div className="pb tight scroll watch-scroll"><Watchlist /></div>
           <Ph code="WEI" sub right="Yahoo, alternative.me">Cross-asset</Ph>
           <div className="pb tight scroll macro"><Macro /></div>
         </section>
-        <section className="pnl a-chart">
+
+        <section
+          className={`pnl a-chart draggable-panel${draggingKey === "chart" ? " dragging" : ""}${dragOverKey === "chart" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "chart")}
+          onDragOver={(e) => handleDragOver(e, "chart")}
+          onDrop={(e) => handleDrop(e, "chart")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.chart }}
+        >
           <ChartHeader />
           <PriceChart />
         </section>
-        <section className="pnl a-kai">
-          <Ph code="KRS" right={<><button className="mini" onClick={() => ask(false)} data-tip="Ask the model now (1 request)">Ask now</button><button className="mini" onClick={() => ask(true)} aria-label="Ask with consistency probes" data-tip="Ask + repeat and mirror consistency probes (3 extra requests)"><Radar size={13} strokeWidth={1.7} /></button></>}><ModelBadge /> signal</Ph>
+
+        <section
+          className={`pnl a-kai draggable-panel${draggingKey === "kai" ? " dragging" : ""}${dragOverKey === "kai" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "kai")}
+          onDragOver={(e) => handleDragOver(e, "kai")}
+          onDrop={(e) => handleDrop(e, "kai")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.kai }}
+        >
+          <Ph code="KRS" right={<><button className="mini" onClick={() => ask(false)} data-tip="Ask the model now (1 request)">Ask now</button><button className="mini" onClick={() => ask(true)} aria-label="Ask with consistency probes" data-tip="Ask + repeat and mirror consistency probes (3 extra requests)"><Radar size={13} strokeWidth={1.7} /></button></>}>
+            <span className="drag-handle" title="Drag to swap panel">⠿</span> <ModelBadge /> signal
+          </Ph>
           <div className="pb scroll"><KairosPanel /></div>
         </section>
-        <section className="pnl a-acct"><Account /></section>
-        <section className="pnl a-perf">
-          <Ph code="COMP" right={<PerfLegend />}>Relative performance, 24h</Ph>
+
+        <section
+          className={`pnl a-acct draggable-panel${draggingKey === "acct" ? " dragging" : ""}${dragOverKey === "acct" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "acct")}
+          onDragOver={(e) => handleDragOver(e, "acct")}
+          onDrop={(e) => handleDrop(e, "acct")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.acct }}
+        >
+          <Account />
+        </section>
+
+        <section
+          className={`pnl a-perf draggable-panel${draggingKey === "perf" ? " dragging" : ""}${dragOverKey === "perf" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "perf")}
+          onDragOver={(e) => handleDragOver(e, "perf")}
+          onDrop={(e) => handleDrop(e, "perf")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.perf }}
+        >
+          <Ph code="COMP" right={<PerfLegend />}>
+            <span className="drag-handle" title="Drag to swap panel">⠿</span> Relative performance, 24h
+          </Ph>
           <PerfChart />
         </section>
-        <section className="pnl a-map">
+
+        <section
+          className={`pnl a-map draggable-panel${draggingKey === "map" ? " dragging" : ""}${dragOverKey === "map" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "map")}
+          onDragOver={(e) => handleDragOver(e, "map")}
+          onDrop={(e) => handleDrop(e, "map")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.map }}
+        >
           <MarketMap visible={!hidden} />
         </section>
-        <section className="pnl a-book"><BookPanel /></section>
-        <section className="pnl a-news">
-          <Ph code="TOP" right="CoinDesk, Cointelegraph, Decrypt">News</Ph>
+
+        <section
+          className={`pnl a-book draggable-panel${draggingKey === "book" ? " dragging" : ""}${dragOverKey === "book" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "book")}
+          onDragOver={(e) => handleDragOver(e, "book")}
+          onDrop={(e) => handleDrop(e, "book")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.book }}
+        >
+          <BookPanel />
+        </section>
+
+        <section
+          className={`pnl a-news draggable-panel${draggingKey === "news" ? " dragging" : ""}${dragOverKey === "news" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "news")}
+          onDragOver={(e) => handleDragOver(e, "news")}
+          onDrop={(e) => handleDrop(e, "news")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.news }}
+        >
+          <Ph code="TOP" right="CoinDesk, Cointelegraph, Decrypt">
+            <span className="drag-handle" title="Drag to swap panel">⠿</span> News
+          </Ph>
           <div className="pb tight scroll"><NewsMini /></div>
         </section>
-        <section className="pnl a-tape"><Tape /></section>
-        <section className="pnl a-stats"><Stats /></section>
+
+        <section
+          className={`pnl a-tape draggable-panel${draggingKey === "tape" ? " dragging" : ""}${dragOverKey === "tape" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "tape")}
+          onDragOver={(e) => handleDragOver(e, "tape")}
+          onDrop={(e) => handleDrop(e, "tape")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.tape }}
+        >
+          <Tape />
+        </section>
+
+        <section
+          className={`pnl a-stats draggable-panel${draggingKey === "stats" ? " dragging" : ""}${dragOverKey === "stats" ? " drag-over" : ""}`}
+          draggable
+          onDragStart={(e) => handleDragStart(e, "stats")}
+          onDragOver={(e) => handleDragOver(e, "stats")}
+          onDrop={(e) => handleDrop(e, "stats")}
+          onDragEnd={handleDragEnd}
+          style={{ gridArea: panelAreas.stats }}
+        >
+          <Stats />
+        </section>
+
         <section className={`pnl a-log floating-log${logCollapsed ? " collapsed" : ""}`}>
           <div
             className="ph floating-log-head"
@@ -122,15 +311,16 @@ function Watchlist() {
   const ticks = useStore((s) => s.ticks);
   const symbol = useStore((s) => s.symbol);
   const latest = useStore((s) => s.latest);
-  if (!mon) return <div className="empty">Loading…</div>;
+  const rows = Array.isArray(mon?.rows) ? mon.rows : null;
+  if (!rows) return <div className="empty">Loading…</div>;
   return (
     <table className="t">
       <thead><tr><th>Market</th><th className="r">Last</th><th className="r">24h</th><th className="wl-trend">Trend</th><th className="r wl-fund">Funding</th><th className="r">Signal</th></tr></thead>
       <tbody>
-        {mon.rows.map((r: any) => {
-          const t = ticks[r.symbol];
+        {rows.map((r: any) => {
+          const t = ticks?.[r.symbol];
           const last = t?.last ?? r.last, pct = t?.pct24h ?? r.pct24h;
-          const d = latest[r.symbol];
+          const d = latest?.[r.symbol];
           const tip = `${r.symbol}\nfunding ${sg(isNum(r.funding) ? r.funding * 100 : null, 4, "%")}\nmark ${px(t?.mark ?? r.mark)} · index ${px(r.index)}\n24h H ${px(r.high24h)} L ${px(r.low24h)}\nturnover $${usd(r.turnover24h)} · OI $${usd(r.oi_value)}\ntestnet ${px(t?.testnet_last ?? r.testnet_last)} (${sg(r.divergence_bp, 1)} bp)`;
           return (
             <tr key={r.symbol} className={`click ${r.symbol === symbol ? "sel" : ""}`} onClick={() => selectSymbol(r.symbol)} data-tip={tip}>
@@ -333,12 +523,13 @@ function Account() {
   );
   if (!a) return <><Ph code="PRTU">{title}</Ph><div className="pb scroll"><div className="empty">{ov?.executor_error || `No Binance ${vn.name} keys yet.`} <button className="mini" onClick={() => setState({ modal: { kind: "keys" } })}>Add keys</button></div></div></>;
   const st = ov.settings;
+  const positions = Array.isArray(a.positions) ? a.positions : [];
   const cells: [string, React.ReactNode, string][] = [
     ["Equity", fx(w.equity), "USDT, unified account"], ["Available", fx(w.available), "USDT"],
     ["Unrealised", <span key="u" className={ud(w.unrealized_pnl)}>{sg(w.unrealized_pnl)}</span>, "USDT"],
     ["Today P&L", <span key="d" className={ud(a.daily_pnl)}>{sg(a.daily_pnl)}</span>,
       a.cost_realism ? `booked, realism −${fx(a.realism_adj_today ?? 0)}, halts at −${st.daily_loss_limit_pct}%` : `halts at −${st.daily_loss_limit_pct}%`],
-    ["Positions", <span key="p">{a.positions.length}/{st.max_positions} <button className="mini" onClick={() => setPosCap()} data-tip="Change the max number of open positions. Applies to new entries only.">Cap</button></span>, `${a.open_orders} open orders`],
+    ["Positions", <span key="p">{positions.length}/{st.max_positions} <button className="mini" onClick={() => setPosCap()} data-tip="Change the max number of open positions. Applies to new entries only.">Cap</button></span>, `${a.open_orders} open orders`],
     ["Risk per trade", `${st.exploration_mode ? Math.min(st.explore_risk_pct, st.risk_per_trade_pct) : st.risk_per_trade_pct}%`, `entry cap ${st.max_entry_slip_bp} bp, up to ${st.max_leverage}× leverage`],
   ];
   return (
@@ -346,10 +537,10 @@ function Account() {
       <Ph code="PRTU" right={a.last_sync ? `${a.private_stream ? "streaming" : "polling"}, synced ${age(now / 1000 - a.last_sync)} ago` : ""}>{title}</Ph>
       <div className="pb tight scroll acct-body">
         <div className="acct-grid">{cells.map(([l, n, s]) => <div className="cell" key={l} data-tip={`${l}: ${s}`}><div className="l">{l}</div><div className="n">{n}</div><div className="s">{s}</div></div>)}</div>
-        <div className="pos-head"><PhIcon code="PST" /><span>Positions</span><span className="muted">{a.positions.length ? `${a.positions.length} open` : ""}</span></div>
-        {a.positions.length ? (
+        <div className="pos-head"><PhIcon code="PST" /><span>Positions</span><span className="muted">{positions.length ? `${positions.length} open` : ""}</span></div>
+        {positions.length ? (
           <ul className="pos-list">
-            {a.positions.map((x: any) => (
+            {positions.map((x: any) => (
               <li key={x.symbol} className="pos">
                 <div className="pos-l1">
                   <Sym symbol={x.symbol} size={18} />
@@ -421,8 +612,10 @@ function MarketMap({ visible }: { visible: boolean }) {
   const [expanded, setExpandedState] = useState(false);
   const [big, setBig] = useState<{ n: MapSize; rows: any[]; total: number } | null>(null);
   const [noEndpoint, setNoEndpoint] = useState(false);
-  const small: any[] = useStore((s) => s.mon?.universe) || [];
-  const tracked: string[] = useStore((s) => s.ov?.settings.symbols) || [];
+  const smallRaw = useStore((s) => s.mon?.universe);
+  const trackedRaw = useStore((s) => s.ov?.settings?.symbols);
+  const small: any[] = Array.isArray(smallRaw) ? smallRaw : [];
+  const tracked: string[] = Array.isArray(trackedRaw) ? trackedRaw : [];
   const n: MapSize = pick ?? (expanded ? "200" : "40");
 
   useEffect(() => {
@@ -444,14 +637,20 @@ function MarketMap({ visible }: { visible: boolean }) {
     if (n === "40" || !visible) return;
     let stop = false;
     const load = () => api(`/api/market-map?n=${n}`)
-      .then((r: any) => { if (!stop) { setBig({ n, rows: r.universe, total: r.total }); setNoEndpoint(false); } })
+      .then((r: any) => {
+        if (!stop && r && Array.isArray(r.universe)) {
+          setBig({ n, rows: r.universe, total: r.total });
+          setNoEndpoint(false);
+        }
+      })
       .catch(() => { if (!stop) setNoEndpoint(true); });
     load();
     const id = setInterval(() => { if (!document.hidden) load(); }, 10_000);
     return () => { stop = true; clearInterval(id); };
   }, [n, visible]);
 
-  const universe = n !== "40" && big?.n === n ? big.rows : small;
+  const universeRaw = n !== "40" && big?.n === n ? big.rows : small;
+  const universe = Array.isArray(universeRaw) ? universeRaw : [];
   const rects = useMemo(() => (size.w && size.h ? squarify(universe.map((x) => ({ ...x, value: Math.sqrt(x.turnover24h) })), 0, 0, size.w, size.h) : []), [universe, size]);
   const title = expanded ? `Market map, 24h${universe.length ? `, top ${universe.length}` : ""}${big?.total && n !== "40" && big.n === n ? ` of ${big.total}` : ""}` : "Market map";
   return (
@@ -586,7 +785,8 @@ function BookPanel() {
 
 /* ---------------------------------------------------------------- news, tape */
 function NewsMini() {
-  const items: any[] = useStore((s) => s.mon?.news) || [];
+  const rawItems = useStore((s) => s.mon?.news);
+  const items: any[] = Array.isArray(rawItems) ? rawItems : [];
   const symbol = useStore((s) => s.symbol);
   const src: Record<string, string> = { CoinDesk: "CD", Cointelegraph: "CT", Decrypt: "DC" };
   if (!items.length) return <div className="empty">Loading headlines…</div>;
@@ -594,12 +794,13 @@ function NewsMini() {
     <table className="t"><tbody>
       {items.map((h) => {
         const href = safeHref(h.link);
+        const syms: string[] = Array.isArray(h?.symbols) ? h.symbols : [];
         return (
           <tr key={h.id}>
             <td className="muted">{h.published_ts ? hhmm(h.published_ts) : "--:--"}</td><td className="amb">{src[h.source] || "NW"}</td>
-            <td className="wrap" style={h.symbols.includes(symbol) ? { color: "var(--amber)" } : undefined}>
+            <td className="wrap" style={symbol && syms.includes(symbol) ? { color: "var(--amber)" } : undefined}>
               {href ? <a className="news-link" href={href} target="_blank" rel="noopener noreferrer">{h.title}</a> : h.title}{" "}
-              {h.symbols.map((s: string) => <span key={s} className="tag flat">{short(s)}</span>)}
+              {syms.map((s: string) => <span key={s} className="tag flat">{short(s)}</span>)}
             </td>
           </tr>
         );
@@ -609,7 +810,8 @@ function NewsMini() {
 }
 
 function Tape() {
-  const t: any[] = useStore((s) => s.mon?.tape) || [];
+  const rawTape = useStore((s) => s.mon?.tape);
+  const t: any[] = Array.isArray(rawTape) ? rawTape : [];
   return (
     <>
       <Ph code="ALRT" right={`${t.length} events`}>Liquidations and block prints</Ph>
@@ -729,7 +931,7 @@ function Blotter() {
   const decisions = useStore((s) => s.decisions);
   const symbol = useStore((s) => s.symbol);
   const horizon = useStore((s) => s.ov?.settings.horizon_minutes);
-  const rows = decisions.slice(0, 150);
+  const rows = Array.isArray(decisions) ? decisions.slice(0, 150) : [];
   if (!rows.length) return <div className="empty">No model decisions yet</div>;
   return (
     <table className="t">

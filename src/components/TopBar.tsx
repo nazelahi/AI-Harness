@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  ArrowLeftRight, ChartNoAxesCombined, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
+  ArrowLeftRight, ChartNoAxesCombined, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
 } from "lucide-react";
 import { logoutSession, post } from "@/lib/api";
 import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
@@ -76,6 +76,7 @@ export function AppHeader() {
   const view = useStore((s) => s.view);
   const hint = useStore((s) => s.cmdHint);
   const auth = useStore((s) => s.auth);
+  const panelCustomized = useStore((s) => s.panelCustomized);
   const locked = auth.checked && auth.requiresAuth && !auth.authenticated;
   const input = useRef<HTMLInputElement>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -213,6 +214,26 @@ export function AppHeader() {
         </nav>
         {!locked && (
           <>
+            {panelCustomized && (
+              <button
+                className="iconbtn"
+                type="button"
+                onClick={() => {
+                  try {
+                    localStorage.removeItem("calibrain_panel_areas");
+                    setState({ panelCustomized: false });
+                    window.dispatchEvent(new Event("calibrain:reset-layout"));
+                    showNotice("Layout Reset", "Panels restored to original grid positions.", "ok");
+                  } catch {
+                    // ignore
+                  }
+                }}
+                aria-label="Reset panel layout to default"
+                data-tip="Reset panel layout to default"
+              >
+                <RotateCcw size={15} strokeWidth={1.7} />
+              </button>
+            )}
             <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "keys" } })} aria-label="API keys" data-tip="API keys">
               <KeyRound size={16} strokeWidth={1.6} />
             </button>
@@ -492,7 +513,7 @@ export function StatusLine() {
   if (!ov) return <footer className="statusline" />;
   const d = ov.data, k = ov.kairos, a = ov.account, st = ov.settings;
   const v = venueOf(st);
-  const row = mon?.rows.find((r: any) => r.symbol === symbol);
+  const row = Array.isArray(mon?.rows) ? mon.rows.find((r: any) => r.symbol === symbol) : undefined;
   const fund = row?.next_funding_ms ? Math.max(0, row.next_funding_ms - now) / 1000 : null;
   const two = (n: number) => String(n | 0).padStart(2, "0");
   const fundTxt = fund === null ? "—" : `${two(fund / 3600)}:${two((fund % 3600) / 60)}:${two(fund % 60)}`;
