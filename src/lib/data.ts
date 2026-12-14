@@ -3,6 +3,7 @@
 import { api, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
+import { notifyEvent, notifySignal, notifyTrade } from "./notifications";
 
 export async function loadOverview() {
   try {
@@ -129,16 +130,26 @@ export function connectSocket() {
       const kind: string = msg.kind;
       if (kind === "account") setState((s) => (s.ov ? { ov: { ...s.ov, account: msg.data } } : {}));
       else if (kind === "decision" || kind === "probe" || kind === "labels") {
+        if (kind === "decision" && msg.data) {
+          notifySignal(msg.data);
+        }
         soon("dec", loadDecisions);
         setState((s) => ({ rev: { ...s.rev, eval: s.rev.eval + 1 } }));
       } else if (kind === "trade") {
+        if (msg.data) {
+          notifyTrade(msg.data);
+        }
         soon("ov", loadOverview);
         setState((s) => ({ rev: { ...s.rev, trades: s.rev.trades + 1, eval: s.rev.eval + 1 } }));
       } else if (kind === "news") soon("news", loadNews, 500);
       else if (kind === "settings") soon("ov", loadOverview);
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);
-      else if (kind === "event") setState((s) => ({ rev: { ...s.rev, events: s.rev.events + 1 } }));
-      else if (kind === "diagnostic") setState((s) => ({ rev: { ...s.rev, diagnostics: s.rev.diagnostics + 1 } }));
+      else if (kind === "event") {
+        if (msg.data?.level === "trade" || (msg.data?.kind && String(msg.data.kind).startsWith("trade_"))) {
+          notifyEvent(msg.data);
+        }
+        setState((s) => ({ rev: { ...s.rev, events: s.rev.events + 1 } }));
+      } else if (kind === "diagnostic") setState((s) => ({ rev: { ...s.rev, diagnostics: s.rev.diagnostics + 1 } }));
     };
     sock.onclose = (ev) => {
       if (ws === sock) ws = null;

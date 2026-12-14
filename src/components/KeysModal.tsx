@@ -420,7 +420,17 @@ function BinanceCard({
       {(msg || (active && connObj?.error)) && (
         <div className={`keys-banner ${msg ? (msg.ok ? "ok" : "bad") : "bad"}`} role="status">
           {msg?.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
-          <span>{msg?.text || connObj?.error}</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span>{msg?.text || connObj?.error}</span>
+            {String(msg?.text || connObj?.error || "").includes("-2015") && (
+              <ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 11.5, lineHeight: 1.45 }}>
+                <li><b>Venue match:</b> If created on <i>testnet.binancefuture.com</i>, paste under <b>Binance Testnet</b>. If created on <i>binance.com</i>, paste under <b>Binance Futures</b>.</li>
+                <li><b>Futures permission:</b> In Binance API Management, check <b>&quot;Enable Futures&quot;</b>.</li>
+                <li><b>IP Access:</b> In Binance API settings, ensure IP access is set to <b>&quot;Unrestricted&quot;</b>.</li>
+                <li><b>Key formatting:</b> Ensure the entire API Key and Secret were copied with no extra spaces.</li>
+              </ul>
+            )}
+          </div>
         </div>
       )}
     </AccordionCard>

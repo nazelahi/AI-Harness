@@ -9,13 +9,17 @@ import { ChartTypeSwitch } from "./CaliTerrain";
 import { ask, setPosCap, useNow } from "./TopBar";
 import { baseOf, CoinLogo, ExpandBtn, ModelLogo, Ph, PhIcon, Seg, Sym } from "./ui";
 import { COIN_LOGOS } from "@/lib/coins";
-import { CircleCheck, CircleSlash, Minus, Radar, TrendingDown, TrendingUp } from "lucide-react";
+import { ChevronDown, ChevronUp, CircleCheck, CircleSlash, Minus, Radar, TrendingDown, TrendingUp } from "lucide-react";
 
 
 export function MonitorView({ hidden }: { hidden: boolean }) {
+  const decisions = useStore((s) => s.decisions);
+  const latestDec = decisions[0];
+  const [logCollapsed, setLogCollapsed] = useState(false);
+
   return (
     <main className="view on" style={hidden ? { display: "none" } : undefined}>
-      <div className="grid-mon">
+      <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}`}>
         <section className="pnl a-mon">
           <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>Markets</Ph>
           <div className="pb tight scroll watch-scroll"><Watchlist /></div>
@@ -45,9 +49,45 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
         </section>
         <section className="pnl a-tape"><Tape /></section>
         <section className="pnl a-stats"><Stats /></section>
-        <section className="pnl a-log">
-          <Ph code="BLTR" right="click a row for the full request and response">Decisions, <ModelName /></Ph>
-          <div className="pb tight scroll"><Blotter /></div>
+        <section className={`pnl a-log floating-log${logCollapsed ? " collapsed" : ""}`}>
+          <div
+            className="ph floating-log-head"
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("button") && !(e.target as HTMLElement).closest(".float-collapse-btn")) return;
+              setLogCollapsed((c) => !c);
+            }}
+          >
+            <PhIcon code="BLTR" />
+            <span className="ph-title floating-log-title">
+              <b>Decisions, <ModelName /></b>
+              <span className="pill ok floating-count">{decisions.length}</span>
+              {latestDec && (
+                <span className="floating-log-preview">
+                  <span className="mono">{short(latestDec.symbol)}</span>
+                  <span className={`tag ${latestDec.action}`}>{latestDec.action}</span>
+                  <span className="mono">{sg(latestDec.ev_long_r, 2)}R / {sg(latestDec.ev_short_r, 2)}R</span>
+                  <span className="muted">{age(Date.now() / 1000 - latestDec.ts)} ago</span>
+                </span>
+              )}
+            </span>
+            <span className="ph-r floating-log-right">
+              <span className="muted floating-log-hint">click row for details</span>
+              <button
+                type="button"
+                className="float-collapse-btn iconbtn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLogCollapsed((c) => !c);
+                }}
+                aria-label={logCollapsed ? "Expand decisions drawer" : "Collapse decisions drawer"}
+                data-tip={logCollapsed ? "Expand decisions drawer" : "Collapse decisions drawer"}
+              >
+                {logCollapsed ? <ChevronUp size={15} strokeWidth={1.8} /> : <ChevronDown size={15} strokeWidth={1.8} />}
+              </button>
+              <ExpandBtn />
+            </span>
+          </div>
+          {!logCollapsed && <div className="pb tight scroll"><Blotter /></div>}
         </section>
       </div>
     </main>

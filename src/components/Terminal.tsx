@@ -11,6 +11,7 @@ import { Modals } from "./Modals";
 import { ValidationView } from "./Validation";
 import { Tip } from "./Tip";
 import { setExpanded } from "./ui";
+import { MacOSToastContainer } from "./MacOSToasts";
 
 /** Polls only what has no push channel; everything that moves arrives over /ws. */
 function every(ms: number, fn: () => Promise<unknown>, isCancelled: () => boolean) {
@@ -151,6 +152,7 @@ export default function Terminal() {
       <StatusLine />
       <Modals />
       <Tip />
+      <MacOSToastContainer />
     </>
   );
 }

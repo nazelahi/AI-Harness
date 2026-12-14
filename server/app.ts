@@ -808,6 +808,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     } catch (err: any) {
       auditSecurity(req, "warn", `Rejected Binance ${venue} API key update`);
       if (err instanceof BinanceError) {
+        if (err.code === -2015 || String(err.message).includes("-2015")) {
+          const opposite = venue === "binance" ? "Binance Testnet (testnet.binancefuture.com)" : "Binance Live (binance.com)";
+          return res.status(400).json({
+            error: redactSecrets(
+              `Binance Error -2015 (Invalid API-key, IP, or permissions). Please check: (1) Venue match: if your keys were created on ${opposite}, paste them under ${venue === "binance" ? "Testnet" : "Live Futures"}. (2) Permissions: check "Enable Futures" in Binance API Management. (3) IP access: set to "Unrestricted" in Binance API settings. (4) Ensure entire Key & Secret were copied without spaces.`
+            ),
+          });
+        }
         return res.status(400).json({ error: redactSecrets(`Binance rejected the keys: ${err.code} ${err.message}`) });
       }
       return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });

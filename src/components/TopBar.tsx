@@ -7,6 +7,8 @@ import { logoutSession, post } from "@/lib/api";
 import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
 import { getState, openConfirm, openPrompt, setState, showNotice, useStore, venueOf } from "@/lib/store";
 import { age, short } from "@/lib/format";
+import { sound } from "@/lib/sound";
+import { SoundControls } from "./MacOSToasts";
 import { CoinLogo, ModelLogo, Seg, Switch, VenueLogo } from "./ui";
 
 const CITIES: [string, string][] = [["New York", "America/New_York"], ["London", "Europe/London"], ["Dubai", "Asia/Dubai"], ["Mumbai", "Asia/Kolkata"],
@@ -320,6 +322,7 @@ function onKill() {
 export async function ask(probe: boolean) {
   const sym = getState().symbol;
   if (!sym) return;
+  sound.resume();
   setState({ cmdHint: `Asking the model about ${short(sym)}${probe ? " with probes" : ""}…` });
   try {
     await post("/api/decide", { symbol: sym, probe });
@@ -401,6 +404,8 @@ export function ControlBar() {
           <VenueLogo size={18} />{v.isLive ? "Binance Futures · LIVE" : "Binance Testnet"}
           {v.realism && <span className="pill accent" data-tip="Fills and fees are re-booked at Binance orderbook price and fee schedule">cost realism</span>}
         </button>
+        <span className="ctl-sep" aria-hidden="true" />
+        <SoundControls />
       </div>
     </div>
   );
