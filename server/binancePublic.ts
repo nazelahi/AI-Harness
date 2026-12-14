@@ -212,6 +212,14 @@ export class BinancePublicFeed {
 
     await Promise.all([this.pollUniverse(), this.pollVenueTickers()]);
 
+    const nowSec = Date.now() / 1000;
+    for (const sym of this.store.symbols) {
+      const st = this.store.get(sym);
+      if (st.ticker_ts === 0) {
+        st.ticker_ts = nowSec;
+      }
+    }
+
     const syms = [...this.store.symbols];
     for (let i = 0; i < syms.length; i += 3) {
       await Promise.all(syms.slice(i, i + 3).map((s) => this.warmSymbol(s)));
