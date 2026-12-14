@@ -1,0 +1,520 @@
+"use client";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  ArrowLeftRight, ChartNoAxesCombined, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
+} from "lucide-react";
+import { logoutSession, post } from "@/lib/api";
+import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
+import { getState, openConfirm, openPrompt, setState, showNotice, useStore, venueOf } from "@/lib/store";
+import { age, short } from "@/lib/format";
+import { CoinLogo, ModelLogo, Seg, Switch, VenueLogo } from "./ui";
+
+const CITIES: [string, string][] = [["New York", "America/New_York"], ["London", "Europe/London"], ["Dubai", "Asia/Dubai"], ["Mumbai", "Asia/Kolkata"],
+  ["Singapore", "Asia/Singapore"], ["Hong Kong", "Asia/Hong_Kong"], ["Tokyo", "Asia/Tokyo"], ["Sydney", "Australia/Sydney"], ["UTC", "UTC"]];
+
+export function useNow(ms = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(id);
+  }, [ms]);
+  return now;
+}
+
+/** The AI Harness mark: geometric AI monogram with a teal spark node. */
+function BrandMark() {
+  return (
+    <svg className="brand-svg" viewBox="0 0 64 64" width="24" height="24" aria-hidden="true">
+      <path
+        fillRule="evenodd"
+        d="M 19.5 13 H 26.5 L 38 51 H 31 L 28.6 42 H 17.4 L 15 51 H 8 Z M 23 21.5 L 19 36 H 27 Z"
+        fill="#eee8d5"
+      />
+      <rect x="46.5" y="25" width="7" height="26" rx="1" fill="#eee8d5" />
+      <path
+        d="M 50 11 C 51 14.5 52 15.5 55.5 16.5 C 52 17.5 51 18.5 50 22 C 49 18.5 48 17.5 44.5 16.5 C 48 15.5 49 14.5 50 11 Z"
+        fill="#2dd4bf"
+      />
+    </svg>
+  );
+}
+
+const PLACEHOLDER = "Symbol or command (BTC, ASK, EVAL, HELP)";
+
+const COMMANDS: { cmd: string; desc: string }[] = [
+  { cmd: "ASK", desc: "Ask model now" },
+  { cmd: "PRB", desc: "Probe model" },
+  { cmd: "MON", desc: "Monitor view" },
+  { cmd: "EVAL", desc: "Evaluate view" },
+  { cmd: "VALID", desc: "Validation view" },
+  { cmd: "TRADES", desc: "Trades view" },
+  { cmd: "NEWS", desc: "News view" },
+  { cmd: "LOG", desc: "Log view" },
+  { cmd: "1M", desc: "1m timeframe" },
+  { cmd: "5M", desc: "5m timeframe" },
+  { cmd: "15M", desc: "15m timeframe" },
+  { cmd: "1H", desc: "1h timeframe" },
+  { cmd: "4H", desc: "4h timeframe" },
+  { cmd: "KEYS", desc: "API keys" },
+  { cmd: "STRAT", desc: "Strategy settings" },
+  { cmd: "CONFIG", desc: "System config" },
+  { cmd: "UNIV", desc: "Universe / symbols" },
+  { cmd: "HELP", desc: "Command help" },
+];
+
+const VIEWS = [
+  ["mon", "F1", "Monitor", LayoutGrid], ["eval", "F2", "Evaluate", ChartNoAxesCombined], ["valid", "F6", "Validation", ShieldCheck],
+  ["trades", "F3", "Trades", ArrowLeftRight], ["news", "F4", "News", Newspaper], ["log", "F5", "Log", ScrollText],
+] as const;
+
+/** Header: brand, the symbol / command field, the screens, and the switches that change what the bot does. */
+export function AppHeader() {
+  const symbol = useStore((s) => s.symbol);
+  const ov = useStore((s) => s.ov);
+  const view = useStore((s) => s.view);
+  const hint = useStore((s) => s.cmdHint);
+  const auth = useStore((s) => s.auth);
+  const locked = auth.checked && auth.requiresAuth && !auth.authenticated;
+  const input = useRef<HTMLInputElement>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const [sel, setSel] = useState(0);
+
+  useEffect(() => {
+    if (typeof navigator !== "undefined" && navigator.userAgent.includes("Electron") && navigator.platform.toUpperCase().includes("MAC")) {
+      document.documentElement.classList.add("electron-mac");
+    }
+    return () => {
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+    };
+  }, []);
+
+  const flash = (txt: string) => {
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    setState({ cmdHint: txt });
+    flashTimer.current = setTimeout(() => {
+      flashTimer.current = null;
+      setState({ cmdHint: null });
+    }, 2500);
+  };
+
+  const runCommand = async (rawInput: string) => {
+    const raw = rawInput.trim().toUpperCase();
+    setQuery("");
+    setOpen(false);
+    if (input.current) input.current.value = "";
+    if (!raw) return;
+    const syms: string[] = ov?.settings.symbols || [];
+    const sym = syms.find((s) => s === raw || s === raw + "USDT")
+      ?? syms.find((s) => short(s).startsWith(raw) || s.includes(raw));
+    const tfm = ({ "1M": "1", "5M": "5", "15M": "15", "1H": "60", "4H": "240" } as Record<string, string>)[raw];
+    const pc = raw.match(/^(?:POS|MAXPOS)\s+(\d+)$/);
+    const ttf = raw.match(/^(?:TF|TRADE)\s+(1M|5M|15M|1H)$/);
+    const views: Record<string, any> = { MON: "mon", EVAL: "eval", VALID: "valid", VAL: "valid", TRD: "trades", TRADES: "trades", NEWS: "news", N: "news", LOG: "log" };
+    if (pc) return setPosCap(Number(pc[1]));
+    if (ttf) return setState({ modal: { kind: "tf", data: ({ "1M": "1", "5M": "5", "15M": "15", "1H": "60" } as any)[ttf[1]] } });
+    if (sym) return selectSymbol(sym);
+    if (tfm) return selectTf(tfm);
+    if (views[raw]) return setState({ view: views[raw] });
+    if (raw === "ASK" || raw === "PRB") return ask(raw === "PRB");
+    if (raw === "KEYS") return setState({ modal: { kind: "keys" } });
+    if (raw === "STRAT" || raw === "STRATEGY") return setState({ modal: { kind: "strategy" } });
+    if (["CONFIG", "CFG", "SET", "SETTINGS", "PREFS", "VENUE"].includes(raw)) return setState({ modal: { kind: "config" } });
+    if (raw === "UNIV" || raw === "SYMBOLS" || raw === "SYM") return setState({ modal: { kind: "universe" } });
+    if (raw === "HELP" || raw === "?") return setState({ modal: { kind: "help" } });
+    flash(`Unknown command "${raw}". Type HELP for the list.`);
+  };
+
+  const q = query.trim().toUpperCase();
+  const syms: string[] = ov?.settings.symbols || [];
+  const suggestions = q
+    ? [
+        ...syms
+          .filter((s) => short(s).includes(q) || s.includes(q))
+          .map((s) => ({ kind: "sym" as const, value: s, label: short(s), desc: s })),
+        ...COMMANDS
+          .filter((c) => c.cmd.includes(q) || c.desc.toUpperCase().includes(q))
+          .map((c) => ({ kind: "cmd" as const, value: c.cmd, label: c.cmd, desc: c.desc })),
+      ].slice(0, 8)
+    : [];
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (open && suggestions.length > 0 && suggestions[sel]) {
+      return runCommand(suggestions[sel].value);
+    }
+    return runCommand(query);
+  };
+
+
+  return (
+    <header className="app-header">
+      <div className="brand" title="AI Harness: forward-testing harness for classification models">
+        <BrandMark />
+        <span className="brand-name">AI <i>Harness</i></span>
+      </div>
+      <form className="cmd" autoComplete="off" onSubmit={onSubmit} role="search">
+        <Search className="search-ic" size={15} strokeWidth={1.6} aria-hidden="true" />
+        {symbol && <span className="cmd-sec"><CoinLogo symbol={symbol} size={16} />{short(symbol)}</span>}
+        <input
+          id="cmd"
+          ref={input}
+          value={query}
+          onChange={(e) => { setQuery(e.target.value); setOpen(true); setSel(0); }}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setTimeout(() => setOpen(false), 120)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && suggestions.length) {
+              e.preventDefault();
+              setSel((i) => (i + 1) % suggestions.length);
+            } else if (e.key === "ArrowUp" && suggestions.length) {
+              e.preventDefault();
+              setSel((i) => (i - 1 + suggestions.length) % suggestions.length);
+            } else if (e.key === "Escape") {
+              setOpen(false);
+              input.current?.blur();
+            }
+          }}
+          spellCheck={false}
+          placeholder={hint ?? PLACEHOLDER}
+          aria-label="Symbol or command"
+        />
+        <span className="kbd" aria-hidden="true">/</span>
+        <button className="go" type="submit">Go</button>
+        {open && suggestions.length > 0 && (
+          <div className="cmd-drop" role="listbox" aria-label="Suggestions">
+            {suggestions.map((item, idx) => (
+              <button
+                key={`${item.kind}-${item.value}`}
+                type="button"
+                role="option"
+                aria-selected={idx === sel}
+                className={`cmd-opt${idx === sel ? " on" : ""}`}
+                onMouseDown={(e) => { e.preventDefault(); runCommand(item.value); }}
+              >
+                <span className="cmd-opt-l">{item.label}</span>
+                <span className="cmd-opt-d">{item.desc}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </form>
+      <div className="cmd-right">
+        <nav className="nav-tabs" aria-label="Screens">
+          {VIEWS.map(([v, k, l, Icon]) => (
+            <button key={v} type="button" className={`tab${view === v ? " on" : ""}`} aria-current={view === v ? "page" : undefined}
+              aria-label={l} onClick={() => setState({ view: v })} data-tip={`${l} (${k})`}>
+              <Icon size={15} strokeWidth={1.6} aria-hidden="true" />{view === v && <span>{l}</span>}
+            </button>
+          ))}
+        </nav>
+        {!locked && (
+          <>
+            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "keys" } })} aria-label="API keys" data-tip="API keys">
+              <KeyRound size={16} strokeWidth={1.6} />
+            </button>
+            <button className="btn danger" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">
+              <OctagonX size={15} strokeWidth={1.7} aria-hidden="true" />Stop all
+            </button>
+          </>
+        )}
+        {auth.requiresAuth && auth.authenticated && (
+          <button className="iconbtn" type="button" onClick={() => logoutSession()} aria-label="Sign out" data-tip="Lock remote terminal session">
+            <LogOut size={16} strokeWidth={1.6} />
+          </button>
+        )}
+      </div>
+    </header>
+  );
+}
+
+async function enableTrading(clearHalt = false) {
+  const ov = getState().ov;
+  const v = venueOf(ov?.settings);
+  try {
+    await post("/api/trading", {
+      enabled: true,
+      ...(clearHalt ? { clear_halt: true } : {}),
+      ...(v.isLive ? { confirm_live: true, confirmation_phrase: "ENABLE LIVE FUTURES" } : {}),
+    });
+    await loadOverview();
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    if (!clearHalt && /halted/.test(msg)) {
+      openConfirm({
+        title: "Clear halt and resume auto-trade",
+        message: `${msg}\n\nClear the halt and resume auto-trade on ${v.label}?`,
+        confirmLabel: "Clear halt and resume",
+        danger: v.isLive,
+        requirePhrase: v.isLive ? "ENABLE LIVE FUTURES" : undefined,
+        onConfirm: () => enableTrading(true),
+      });
+    } else {
+      showNotice("Auto-trade unavailable", msg, "bad");
+    }
+  }
+}
+
+async function onTrading(on: boolean) {
+  const ov = getState().ov;
+  const v = venueOf(ov?.settings);
+  if (!on) {
+    try {
+      await post("/api/trading", { enabled: false });
+      await loadOverview();
+    } catch (err: any) {
+      showNotice("Auto-trade", String(err?.message || err), "bad");
+    }
+    return;
+  }
+  openConfirm({
+    title: v.isLive ? "Enable LIVE auto-trade (real funds)" : "Turn on Testnet auto-trade",
+    message: v.isLive
+      ? `LIVE EXECUTION WARNING: Orders will be placed on ${v.label} using REAL ACCOUNT CAPITAL when ${ov?.kairos?.label || "model"} signals pass all gates.`
+      : `The bot will place orders on your ${v.label} account (testnet funds) when ${ov?.kairos?.label || "model"} signals pass all gates.`,
+    confirmLabel: v.isLive ? "Enable LIVE auto-trade" : "Turn on auto-trade",
+    danger: v.isLive,
+    requirePhrase: v.isLive ? "ENABLE LIVE FUTURES" : undefined,
+    onConfirm: () => enableTrading(false),
+  });
+}
+
+async function onExplore(on: boolean) {
+  const ov = getState().ov;
+  if (!on) {
+    try {
+      await post("/api/settings", { exploration_mode: false });
+      await loadOverview();
+    } catch (err: any) {
+      showNotice("Explore mode", String(err?.message || err), "bad");
+    }
+    return;
+  }
+  openConfirm({
+    title: "Enable exploration mode",
+    message: `Trade the model's preferred side even when strict quality gates say the edge is unproven.\n\nRisk per exploration trade: ${ov?.settings.explore_risk_pct ?? 0.1}% of equity. Safety gates still apply. Orders are only placed while auto-trade is also on.`,
+    confirmLabel: "Enable explore",
+    onConfirm: async () => {
+      await post("/api/settings", { exploration_mode: true });
+      await loadOverview();
+    },
+  });
+}
+
+function onKill() {
+  const ov = getState().ov;
+  const v = venueOf(ov?.settings);
+  openConfirm({
+    title: "Stop all trading",
+    message: `Close all bot positions on ${v.label}, cancel open orders, and turn auto-trade off?`,
+    confirmLabel: "Stop all and close positions",
+    danger: true,
+    onConfirm: async () => {
+      await post("/api/kill", v.isLive ? { confirm_live: true } : {});
+      await loadOverview();
+    },
+  });
+}
+
+export async function ask(probe: boolean) {
+  const sym = getState().symbol;
+  if (!sym) return;
+  setState({ cmdHint: `Asking the model about ${short(sym)}${probe ? " with probes" : ""}…` });
+  try {
+    await post("/api/decide", { symbol: sym, probe });
+  } catch (e: any) {
+    showNotice("Forecast request failed", String(e?.message || e), "bad");
+  } finally {
+    setState({ cmdHint: null });
+  }
+}
+
+export async function setPosCap(v?: number) {
+  const st = getState().ov?.settings;
+  if (!st) return;
+  if (v != null) {
+    try {
+      await post("/api/settings", { max_positions: v });
+      await loadOverview();
+    } catch (e: any) {
+      showNotice("Max positions", String(e?.message || e), "bad");
+    }
+    return;
+  }
+  openPrompt({
+    title: "Max open positions",
+    message: `Max open positions (1–50). Now ${st.max_positions}.\nOnly affects new entries; open positions stay as they are.\nOne position per symbol, so with ${st.symbols.length} symbols at most ${st.symbols.length} can be open.`,
+    initialValue: String(st.max_positions),
+    min: 1,
+    max: 50,
+    onSubmit: async (raw) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw new Error("Enter a valid number between 1 and 50");
+      await post("/api/settings", { max_positions: n });
+      await loadOverview();
+    },
+  });
+}
+
+/** Second row: what the bot trades on and with (timeframe, model, strategy, venue). */
+export function ControlBar() {
+  const st = useStore((s) => s.ov?.settings);
+  if (!st) return null;
+  const v = venueOf(st);
+  const explore = !!st.exploration_mode, trading = !!st.trading_enabled;
+  const hold = st.horizon_minutes >= 60 ? `${st.horizon_minutes / 60}h` : `${st.horizon_minutes}m`;
+  return (
+    <div className="ctlbar">
+      <div className="ctl-group ctl-main">
+        <span className="ctl" data-tip="How often the model is asked and trades are decided. The chart buttons only change the view.">
+          <span className="ctl-l">Trade every</span>
+          <Seg label="Trading timeframe" value={st.decision_tf as string} onChange={(tf) => tf !== st.decision_tf && setState({ modal: { kind: "tf", data: tf } })}
+            options={Object.entries<any>(st.tf_profiles).map(([tf, p]) => ({ v: tf, label: p.label.toUpperCase(),
+              tip: `${p.label}: decide every ${p.label} close, hold up to ${p.horizon_minutes}m, stop from ${p.atr_tf}m ATR, ~${p.required_rph} model requests/h` }))} />
+          <span className="ctl-h">hold ≤ {hold} · {st.atr_tf}m ATR</span>
+        </span>
+        <span className="ctl-sep" aria-hidden="true" />
+        <ModelSwitch />
+      </div>
+
+      <div className="ctl-group ctl-actions">
+        <label className={`toggle-field${explore ? " on-accent" : ""}`} data-tip="Exploration: trade the model's preferred side even when strict quality gates block it, at reduced risk. Safety gates still apply.">
+          Explore
+          <Switch checked={explore} onChange={onExplore} label="Explore mode" tone="accent" size="sm" />
+        </label>
+        <label className={`toggle-field${trading ? " on-ok" : ""}`} data-tip={`Allow the bot to place orders on your ${venueOf(st).label} account`}>
+          Auto-trade
+          <Switch checked={trading} onChange={onTrading} label="Auto-trade" tone="ok" size="sm" />
+        </label>
+        <span className="ctl-sep" aria-hidden="true" />
+        <button className="btn sm" type="button" onClick={() => setState({ modal: { kind: "strategy" } })}
+          data-tip="Brackets, entries, mirror averaging, trade trigger, filters, sizing, drift action">
+          <Workflow size={14} strokeWidth={1.6} aria-hidden="true" />Strategy
+        </button>
+        <button className="btn sm" type="button" onClick={() => setState({ modal: { kind: "config" } })}
+          data-tip="Venue (demo / testnet), fees and slippage, risk, signal gates, execution, model budget">
+          <SlidersHorizontal size={14} strokeWidth={1.6} aria-hidden="true" />Settings
+        </button>
+        <button type="button" className={`venue-chip ${v.isLive ? "live-env" : "test-env"}`} onClick={() => setState({ modal: { kind: "config" } })}
+          data-tip={`Orders go to ${v.label}. Signals come from Binance Futures market data. Model ${st.model_id}. Click to change the venue.`}>
+          <VenueLogo size={18} />{v.isLive ? "Binance Futures · LIVE" : "Binance Testnet"}
+          {v.realism && <span className="pill accent" data-tip="Fills and fees are re-booked at Binance orderbook price and fee schedule">cost realism</span>}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Active forecasting model indicator (Gemini). */
+function ModelSwitch() {
+  const st = useStore((s) => s.ov?.settings);
+  if (!st?.models) return null;
+  const m = st.models[st.model_provider] || Object.values<any>(st.models)[0];
+  if (!m) return null;
+  return (
+    <span className="ctl" data-tip={`${m.label} (${m.model_id}) via ${m.vendor}`}>
+      <span className="ctl-l">Model</span>
+      <span className="seg">
+        <button type="button" className="on" style={{ cursor: "default" }}>
+          <ModelLogo provider={st.model_provider} size={15} />{m.label}
+        </button>
+      </span>
+    </span>
+  );
+}
+
+export function Alerts({ onRetry }: { onRetry?: () => void }) {
+  const ov = useStore((s) => s.ov);
+  const sock = useStore((s) => s.socket.connected);
+  const apiError = useStore((s) => s.apiError);
+  if (!ov && !apiError) return null;
+  const a: React.ReactNode[] = [];
+  const keys = (e: React.MouseEvent) => { e.preventDefault(); setState({ modal: { kind: "keys" } }); };
+  const logs = (e: React.MouseEvent) => { e.preventDefault(); setState({ view: "log" }); };
+  if (apiError) {
+    a.push(
+      <div key="api" className="alert crit">
+        <b>Engine request issue.</b> {apiError}
+        {onRetry && <a href="#" onClick={(e) => { e.preventDefault(); onRetry(); }}>Retry</a>}
+      </div>
+    );
+  }
+  if (ov) {
+    const v = venueOf(ov.settings);
+    if (!ov.kairos.configured) {
+      a.push(
+        ov.kairos.provider === "gemini"
+          ? <div key="k" className="alert"><b>Gemini key not configured.</b> Market data is live; configure GEMINI_API_KEY in Keys or Secrets to enable forecasts.<a href="#" onClick={keys}>Add key</a></div>
+          : <div key="k" className="alert"><b>{ov.kairos.label || "Model"} key not set.</b> Market data is live; no decisions are made yet.<a href="#" onClick={keys}>Add key</a></div>
+      );
+    }
+    if (ov.kairos.last_error) a.push(<div key="ke" className="alert crit"><b>{ov.kairos.label || "Model"} error.</b> {ov.kairos.last_error}</div>);
+    if (ov.account?.reconciliation_pending) {
+      a.push(<div key="rec" className="alert crit"><b>Reconciliation pending.</b> Startup position state awaits exchange confirmation; automation stays paused.<a href="#" onClick={logs}>View diagnostics</a></div>);
+    }
+    if (ov.account?.halted_reason) {
+      a.push(<div key="h" className="alert crit"><b>Trading halted.</b> {ov.account.halted_reason}<a href="#" onClick={logs}>View diagnostics</a></div>);
+    }
+    if (ov.executor_error) {
+      a.push(<div key="x" className="alert crit"><b>{v.label}.</b> {ov.executor_error}<a href="#" onClick={keys}>Open keys</a></div>);
+    }
+    if (ov.persistence?.last_error) {
+      a.push(<div key="pers" className="alert crit"><b>Persistence error.</b> {ov.persistence.last_error}<a href="#" onClick={logs}>Diagnostics</a></div>);
+    }
+    const staleSyms = Object.entries<any>(ov.data?.freshness || {})
+      .filter(([, f]) => f?.ticker_age_s != null && f.ticker_age_s > 45)
+      .map(([sym]) => short(sym));
+    if (staleSyms.length > 0) {
+      a.push(<div key="stale" className="alert"><b>Stale market feed ({staleSyms.join(", ")}).</b> Execution on stale symbols is blocked until fresh ticks arrive.<a href="#" onClick={logs}>Diagnostics</a></div>);
+    }
+    if (!sock) a.push(<div key="s" className="alert"><b>Live stream reconnecting.</b> Prices and the account update again as soon as the socket is back.</div>);
+  }
+  return a.length ? <div className="alerts">{a}</div> : null;
+}
+
+export function StatusLine() {
+  const ov = useStore((s) => s.ov);
+  const sock = useStore((s) => s.socket);
+  const symbol = useStore((s) => s.symbol);
+  const mon = useStore((s) => s.mon);
+  const now = useNow();
+  const [fmt] = useState(() => Object.fromEntries(CITIES.map(([, tz]) =>
+    [tz, new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" })])));
+  const [local, setLocal] = useState("");
+  useEffect(() => setLocal(Intl.DateTimeFormat().resolvedOptions().timeZone), []);
+  if (!ov) return <footer className="statusline" />;
+  const d = ov.data, k = ov.kairos, a = ov.account, st = ov.settings;
+  const v = venueOf(st);
+  const row = mon?.rows.find((r: any) => r.symbol === symbol);
+  const fund = row?.next_funding_ms ? Math.max(0, row.next_funding_ms - now) / 1000 : null;
+  const two = (n: number) => String(n | 0).padStart(2, "0");
+  const fundTxt = fund === null ? "—" : `${two(fund / 3600)}:${two((fund % 3600) / 60)}:${two(fund % 60)}`;
+  const Dot = ({ c }: { c: string }) => <span className={`dot ${c}`} />;
+  const stale = sock.lastMsg ? (now - sock.lastMsg) / 1000 : null;
+  const world = CITIES.map(([c, tz]) => `${c} ${local ? fmt[tz].format(now) : "--:--"}${tz === local ? " (local)" : ""}`).join("\n");
+  const privState = ov.executor_error ? "offline" : a?.private_stream ? "streaming" : "polling";
+  const privDot = ov.executor_error ? "bad" : a?.private_stream ? "ok" : "warn";
+  const modeCls = a?.halted_reason ? "dn" : a?.trading_enabled ? (v.isLive ? "warn" : "up") : "";
+  const modeLabel = a?.halted_reason ? "HALTED" : a?.trading_enabled ? (v.isLive ? "LIVE AUTO-TRADE" : "testnet auto-trade") : "watching";
+  return (
+    <footer className="statusline">
+      <span><Dot c={d.ws_connected ? "ok" : "bad"} />Binance Feed <b>{d.ws_connected ? "live" : "down"}</b> {Number(d.ws_messages).toLocaleString()} msgs</span>
+      <span data-tip="Browser ⇄ harness WebSocket. Latency = server push time to screen.">
+        <Dot c={sock.connected && stale !== null && stale < 3 ? "ok" : sock.connected ? "warn" : "bad"} />Stream <b>{sock.connected ? "live" : "down"}</b>
+        {sock.latencyMs !== null && <> <b>{sock.latencyMs.toFixed(0)}</b> ms</>}
+      </span>
+      <span><Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour} req/h</span>
+      <span><Dot c={privDot} />{v.short} WS <b>{privState}</b>{a?.last_sync ? ` sync ${age(now / 1000 - a.last_sync)}` : ""}</span>
+      {ov.run && <span data-tip={ov.run.name}>Run <b>{ov.run.id}</b></span>}
+      <span>Mode <b className={modeCls}>{modeLabel}</b>{st.exploration_mode && <b style={{ color: "var(--accent)" }}>+ explore</b>}</span>
+      <span>Labelled <b>{ov.labelled_total}</b></span>
+      <span>{short(symbol || "")} funding in <b>{fundTxt}</b></span>
+      <span className="clocks-mini" data-tip={world} suppressHydrationWarning>
+        <span>NY <b>{local ? fmt["America/New_York"].format(now) : "--:--"}</b></span>
+        <span>LDN <b>{local ? fmt["Europe/London"].format(now) : "--:--"}</b></span>
+        <span>UTC <b>{new Date(now).toISOString().slice(11, 19)}</b></span>
+      </span>
+    </footer>
+  );
+}

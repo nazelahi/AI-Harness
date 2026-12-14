@@ -1,0 +1,1246 @@
+import crypto from "node:crypto";
+import WebSocket from "ws";
+import { redactSecrets } from "./secrets.ts";
+
+export class BinanceError extends Error {
+  code: number;
+  httpStatus?: number;
+  retryable: boolean;
+  path?: string;
+
+  constructor(code: number, message: string, opts: { httpStatus?: number; retryable?: boolean; path?: string } = {}) {
+    super(`Binance Error ${code}: ${redactSecrets(message)}`);
+    this.name = "BinanceError";
+    this.code = code;
+    this.httpStatus = opts.httpStatus;
+    this.retryable = Boolean(opts.retryable);
+    this.path = opts.path;
+  }
+}
+
+export class BinanceValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BinanceValidationError";
+  }
+}
+
+export interface InstrumentFilters {
+  qtyStep: string;
+  minQty: number;
+  maxQty: number;
+  marketQtyStep: string;
+  marketMinQty: number;
+  marketMaxQty: number;
+  tickSize: string;
+  minPrice: number;
+  maxPrice: number;
+  minNotional: number;
+  qtyPrecision: number;
+  pricePrecision: number;
+}
+
+export interface OrderRequest {
+  symbol: string;
+  side: "Buy" | "Sell";
+  orderType: "Limit" | "Market" | "StopMarket" | "TakeProfitMarket";
+  qty?: number | string;
+  price?: number | string;
+  stopPrice?: number | string;
+  timeInForce?: "GTC" | "IOC" | "FOK" | "GTX" | "PostOnly" | string;
+  reduceOnly?: boolean;
+  closePosition?: boolean;
+  workingType?: string;
+  clientOrderId?: string;
+  positionSide?: "BOTH" | "LONG" | "SHORT";
+  refPrice?: number;
+}
+
+export interface NormalizedOrder {
+  order_id: string;
+  orderId: string;
+  client_order_id: string;
+  symbol: string;
+  side: "Buy" | "Sell";
+  order_type: "Limit" | "Market" | "StopMarket" | "TakeProfitMarket" | string;
+  raw_type: string;
+  qty: number;
+  executed_qty: number;
+  price: number;
+  avg_price: number;
+  stop_price: number | null;
+  reduce_only: boolean;
+  close_position: boolean;
+  time_in_force: string;
+  working_type: string;
+  status: string;
+  raw_status: string;
+  update_time: number;
+}
+
+export interface NormalizedPosition {
+  symbol: string;
+  side: "long" | "short";
+  apiSide: "Buy" | "Sell";
+  positionSide: "BOTH" | "LONG" | "SHORT";
+  size: number;
+  notional: number;
+  entry_price: number;
+  mark_price: number;
+  leverage: number;
+  unrealised_pnl: number;
+  liquidation_price: number;
+  stop_loss: number | null;
+  take_profit: number | null;
+  sl_order_id: string | null;
+  tp_order_id: string | null;
+}
+
+export interface ClosedPnlRow {
+  symbol: string;
+  order_id: string;
+  exit_price: number;
+  exec_qty: number;
+  closed_pnl: number;
+  open_fee: number;
+  close_fee: number;
+  fill_count: number;
+  created_at: number;
+  updated_ms: number;
+}
+
+export function stepDecimals(step: string | number | undefined): number {
+  if (step == null) return 0;
+  const n = Number(step);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const s = typeof step === "number" ? n.toString() : String(step).trim();
+  if (/e-/i.test(s)) {
+    const [, exp] = s.toLowerCase().split("e-");
+    return Math.min(12, Math.max(0, Number(exp) || 0));
+  }
+  const dot = s.indexOf(".");
+  if (dot < 0) return 0;
+  return s.slice(dot + 1).replace(/0+$/, "").length;
+}
+
+export function formatStep(val: number, stepStr: string | number | undefined, mode: "floor" | "ceil" | "nearest" = "floor"): string {
+  if (!Number.isFinite(val) || val < 0) {
+    throw new BinanceValidationError(`Invalid numeric value for precision formatting: ${val}`);
+  }
+  const step = Number(stepStr);
+  if (!Number.isFinite(step) || step <= 0) {
+    return Number(val.toPrecision(8)).toString();
+  }
+  const decimals = stepDecimals(stepStr);
+  const scale = 10 ** decimals;
+  const stepInt = Math.max(1, Math.round(step * scale));
+  const rawUnits = (val * scale) / stepInt;
+  const units =
+    mode === "floor"
+      ? Math.floor(rawUnits + 1e-9)
+      : mode === "ceil"
+        ? Math.ceil(rawUnits - 1e-9)
+        : Math.round(rawUnits);
+  const result = (units * stepInt) / scale;
+  return result.toFixed(decimals);
+}
+
+export function roundStepNum(val: number, stepStr: string | number | undefined, mode: "floor" | "ceil" | "nearest" = "floor"): number {
+  return Number(formatStep(val, stepStr, mode));
+}
+
+export function parseInstrumentFilters(inst: any): InstrumentFilters {
+  const filters: any[] = Array.isArray(inst?.filters) ? inst.filters : [];
+  const byType = new Map<string, any>();
+  for (const f of filters) {
+    if (f?.filterType) byType.set(String(f.filterType), f);
+  }
+  const lot = byType.get("LOT_SIZE") || {};
+  const mLot = byType.get("MARKET_LOT_SIZE") || {};
+  const px = byType.get("PRICE_FILTER") || {};
+  const minNotionalFilter = byType.get("MIN_NOTIONAL") || byType.get("NOTIONAL") || {};
+
+  const qtyStep = String(lot.stepSize || inst?.lotSizeFilter?.qtyStep || "0.001");
+  const minQty = Number(lot.minQty || inst?.lotSizeFilter?.minOrderQty || 0.001);
+  const maxQty = Number(lot.maxQty || inst?.lotSizeFilter?.maxOrderQty || 1e9);
+
+  const marketQtyStep = String(mLot.stepSize && Number(mLot.stepSize) > 0 ? mLot.stepSize : qtyStep);
+  const marketMinQty = Number(mLot.minQty && Number(mLot.minQty) > 0 ? mLot.minQty : minQty);
+  const marketMaxQty = Number(mLot.maxQty && Number(mLot.maxQty) > 0 ? mLot.maxQty : maxQty);
+
+  const tickSize = String(px.tickSize || inst?.priceFilter?.tickSize || "0.01");
+  const minPrice = Number(px.minPrice || 0);
+  const maxPrice = Number(px.maxPrice && Number(px.maxPrice) > 0 ? px.maxPrice : 1e9);
+  const minNotional = Number(minNotionalFilter.notional ?? minNotionalFilter.minNotional ?? 5);
+
+  return {
+    qtyStep,
+    minQty: Number.isFinite(minQty) && minQty > 0 ? minQty : 0.001,
+    maxQty: Number.isFinite(maxQty) && maxQty > 0 ? maxQty : 1e9,
+    marketQtyStep,
+    marketMinQty: Number.isFinite(marketMinQty) && marketMinQty > 0 ? marketMinQty : minQty,
+    marketMaxQty: Number.isFinite(marketMaxQty) && marketMaxQty > 0 ? marketMaxQty : maxQty,
+    tickSize,
+    minPrice: Number.isFinite(minPrice) ? minPrice : 0,
+    maxPrice: Number.isFinite(maxPrice) && maxPrice > 0 ? maxPrice : 1e9,
+    minNotional: Number.isFinite(minNotional) && minNotional > 0 ? minNotional : 5,
+    qtyPrecision: Number.isInteger(inst?.quantityPrecision) ? inst.quantityPrecision : stepDecimals(qtyStep),
+    pricePrecision: Number.isInteger(inst?.pricePrecision) ? inst.pricePrecision : stepDecimals(tickSize),
+  };
+}
+
+export function mapWorkingType(trigger?: string): "MARK_PRICE" | "CONTRACT_PRICE" {
+  const t = String(trigger || "").trim().toUpperCase();
+  if (t === "MARKPRICE" || t === "MARK_PRICE") return "MARK_PRICE";
+  return "CONTRACT_PRICE";
+}
+
+export function normalizeBinanceOrderStatus(rawStatus: string): string {
+  const s = String(rawStatus || "").toUpperCase();
+  if (s === "NEW") return "New";
+  if (s === "PARTIALLY_FILLED") return "PartiallyFilled";
+  if (s === "FILLED") return "Filled";
+  if (s === "CANCELED" || s === "CANCELLED") return "Cancelled";
+  if (s === "REJECTED") return "Rejected";
+  if (s === "EXPIRED" || s === "EXPIRED_IN_MATCH") return "Expired";
+  return rawStatus || "Unknown";
+}
+
+export function mapOrderTypeToDisplay(rawType: string): string {
+  const t = String(rawType || "").toUpperCase();
+  if (t === "LIMIT") return "Limit";
+  if (t === "MARKET") return "Market";
+  if (t === "STOP_MARKET") return "StopMarket";
+  if (t === "TAKE_PROFIT_MARKET") return "TakeProfitMarket";
+  return rawType;
+}
+
+export function generateClientOrderId(prefix = "cb"): string {
+  const cleanPrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12) || "cb";
+  const rand = crypto.randomBytes(6).toString("hex");
+  const ts = Date.now().toString(36);
+  return `${cleanPrefix}_${ts}_${rand}`.slice(0, 36);
+}
+
+export function buildBinanceOrderParams(
+  order: OrderRequest,
+  filters?: InstrumentFilters,
+  dualSide = false
+): {
+  params: Record<string, string>;
+  clientOrderId: string;
+  formattedQty: string;
+  formattedPrice?: string;
+  formattedStopPrice?: string;
+} {
+  const symbol = String(order.symbol || "").trim().toUpperCase();
+  if (!symbol) throw new BinanceValidationError("Order symbol is required");
+  if (order.side !== "Buy" && order.side !== "Sell") {
+    throw new BinanceValidationError(`Invalid order side: ${order.side}`);
+  }
+
+  const binanceSide = order.side === "Buy" ? "BUY" : "SELL";
+  const typeMap: Record<OrderRequest["orderType"], string> = {
+    Market: "MARKET",
+    Limit: "LIMIT",
+    StopMarket: "STOP_MARKET",
+    TakeProfitMarket: "TAKE_PROFIT_MARKET",
+  };
+  const binanceType = typeMap[order.orderType];
+  if (!binanceType) throw new BinanceValidationError(`Unsupported orderType: ${order.orderType}`);
+
+  const f = filters || parseInstrumentFilters({});
+  const clientOrderId = (order.clientOrderId || generateClientOrderId("cb")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36);
+  const isClosePos = Boolean(order.closePosition) && (binanceType === "STOP_MARKET" || binanceType === "TAKE_PROFIT_MARKET");
+
+  const params: Record<string, string> = {
+    symbol,
+    side: binanceSide,
+    type: binanceType,
+    newClientOrderId: clientOrderId,
+  };
+
+  if (dualSide && order.positionSide && order.positionSide !== "BOTH") {
+    params.positionSide = order.positionSide;
+  }
+
+  let formattedQty = "0";
+  if (!isClosePos) {
+    const rawQty = Number(order.qty);
+    if (!Number.isFinite(rawQty) || rawQty <= 0) {
+      throw new BinanceValidationError(`Order quantity must be > 0 (got ${order.qty})`);
+    }
+    const useMarketLot = binanceType === "MARKET";
+    const step = useMarketLot ? f.marketQtyStep : f.qtyStep;
+    const minQ = useMarketLot ? f.marketMinQty : f.minQty;
+    const maxQ = useMarketLot ? f.marketMaxQty : f.maxQty;
+    formattedQty = formatStep(rawQty, step, "floor");
+    const qNum = Number(formattedQty);
+    if (!Number.isFinite(qNum) || qNum < minQ) {
+      throw new BinanceValidationError(
+        `${symbol} quantity ${formattedQty} is below minQty ${minQ} (step ${step})`
+      );
+    }
+    if (qNum > maxQ) {
+      throw new BinanceValidationError(`${symbol} quantity ${formattedQty} exceeds maxQty ${maxQ}`);
+    }
+    params.quantity = formattedQty;
+  } else {
+    // Binance Futures closePosition=true requires omitting quantity & reduceOnly
+    params.closePosition = "true";
+  }
+
+  // In One-Way mode Binance accepts reduceOnly; in Hedge Mode positionSide handles reduction
+  if (order.reduceOnly && !isClosePos && !dualSide) {
+    params.reduceOnly = "true";
+  }
+
+  let formattedPrice: string | undefined;
+  if (binanceType === "LIMIT") {
+    const rawPx = Number(order.price);
+    if (!Number.isFinite(rawPx) || rawPx <= 0) {
+      throw new BinanceValidationError(`${symbol} LIMIT order requires valid price > 0`);
+    }
+    formattedPrice = formatStep(rawPx, f.tickSize, "nearest");
+    const pNum = Number(formattedPrice);
+    if (f.minPrice > 0 && pNum < f.minPrice) {
+      throw new BinanceValidationError(`${symbol} price ${formattedPrice} < minPrice ${f.minPrice}`);
+    }
+    if (f.maxPrice > 0 && pNum > f.maxPrice) {
+      throw new BinanceValidationError(`${symbol} price ${formattedPrice} > maxPrice ${f.maxPrice}`);
+    }
+    params.price = formattedPrice;
+    const tifRaw = String(order.timeInForce || "GTC").trim();
+    const tif = tifRaw.toLowerCase() === "postonly" ? "GTX" : tifRaw.toUpperCase();
+    if (!["GTC", "IOC", "FOK", "GTX"].includes(tif)) {
+      throw new BinanceValidationError(`Unsupported timeInForce: ${order.timeInForce}`);
+    }
+    params.timeInForce = tif;
+  }
+
+  let formattedStopPrice: string | undefined;
+  if (binanceType === "STOP_MARKET" || binanceType === "TAKE_PROFIT_MARKET") {
+    const rawStop = Number(order.stopPrice);
+    if (!Number.isFinite(rawStop) || rawStop <= 0) {
+      throw new BinanceValidationError(`${symbol} ${binanceType} requires valid stopPrice > 0`);
+    }
+    formattedStopPrice = formatStep(rawStop, f.tickSize, "nearest");
+    const sNum = Number(formattedStopPrice);
+    if (f.minPrice > 0 && sNum < f.minPrice) {
+      throw new BinanceValidationError(`${symbol} stopPrice ${formattedStopPrice} < minPrice ${f.minPrice}`);
+    }
+    if (f.maxPrice > 0 && sNum > f.maxPrice) {
+      throw new BinanceValidationError(`${symbol} stopPrice ${formattedStopPrice} > maxPrice ${f.maxPrice}`);
+    }
+    params.stopPrice = formattedStopPrice;
+    params.workingType = mapWorkingType(order.workingType);
+    params.priceProtect = "TRUE";
+  }
+
+  if (!order.reduceOnly && !isClosePos && (binanceType === "MARKET" || binanceType === "LIMIT")) {
+    const pxCheck = formattedPrice ? Number(formattedPrice) : Number(order.refPrice || 0);
+    const qNum = Number(formattedQty);
+    if (pxCheck > 0 && qNum * pxCheck < f.minNotional) {
+      throw new BinanceValidationError(
+        `${symbol} notional ${(qNum * pxCheck).toFixed(2)} USDT is below minNotional ${f.minNotional} USDT`
+      );
+    }
+  }
+
+  if (binanceType === "MARKET" || binanceType === "LIMIT") {
+    params.newOrderRespType = "RESULT";
+  }
+
+  return { params, clientOrderId, formattedQty, formattedPrice, formattedStopPrice };
+}
+
+export function normalizeBinanceOrder(o: any): NormalizedOrder {
+  const rawType = String(o.type || o.origType || "");
+  const rawStatus = String(o.status || "");
+  return {
+    order_id: String(o.orderId ?? o.order_id ?? ""),
+    orderId: String(o.orderId ?? o.order_id ?? ""),
+    client_order_id: String(o.clientOrderId ?? o.origClientOrderId ?? ""),
+    symbol: String(o.symbol || ""),
+    side: o.side === "BUY" || o.side === "Buy" ? "Buy" : "Sell",
+    order_type: mapOrderTypeToDisplay(rawType),
+    raw_type: rawType,
+    qty: Number(o.origQty ?? o.qty ?? 0),
+    executed_qty: Number(o.executedQty ?? o.cumExecQty ?? 0),
+    price: Number(o.price ?? 0),
+    avg_price: Number(o.avgPrice ?? 0),
+    stop_price: o.stopPrice != null && Number(o.stopPrice) > 0 ? Number(o.stopPrice) : null,
+    reduce_only: Boolean(o.reduceOnly),
+    close_position: Boolean(o.closePosition),
+    time_in_force: String(o.timeInForce || ""),
+    working_type: String(o.workingType || ""),
+    status: normalizeBinanceOrderStatus(rawStatus),
+    raw_status: rawStatus,
+    update_time: Number(o.updateTime ?? o.time ?? Date.now()),
+  };
+}
+
+export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] = []): NormalizedPosition[] {
+  const slMap = new Map<string, NormalizedOrder>();
+  const tpMap = new Map<string, NormalizedOrder>();
+  for (const ord of openOrders) {
+    if (ord.raw_type === "STOP_MARKET" || ord.raw_type === "STOP" || ord.order_type === "StopMarket") {
+      if (!slMap.has(ord.symbol)) slMap.set(ord.symbol, ord);
+    } else if (ord.raw_type === "TAKE_PROFIT_MARKET" || ord.raw_type === "TAKE_PROFIT" || ord.order_type === "TakeProfitMarket") {
+      if (!tpMap.has(ord.symbol)) tpMap.set(ord.symbol, ord);
+    }
+  }
+
+  return (raw || [])
+    .filter((p: any) => Math.abs(Number(p.positionAmt || 0)) > 0)
+    .map((p: any) => {
+      const amt = Number(p.positionAmt || 0);
+      const side: "long" | "short" = amt > 0 ? "long" : "short";
+      const entry = Number(p.entryPrice || 0);
+      const mark = Number(p.markPrice || entry || 0);
+      const size = Math.abs(amt);
+      const slOrd = slMap.get(p.symbol);
+      const tpOrd = tpMap.get(p.symbol);
+      return {
+        symbol: String(p.symbol),
+        side,
+        apiSide: amt > 0 ? "Buy" : "Sell",
+        positionSide: (p.positionSide === "LONG" || p.positionSide === "SHORT" ? p.positionSide : "BOTH") as "BOTH" | "LONG" | "SHORT",
+        size,
+        notional: Math.abs(Number(p.notional || size * mark)),
+        entry_price: entry,
+        mark_price: mark,
+        leverage: Number(p.leverage || 1),
+        unrealised_pnl: Number(p.unRealizedProfit || 0),
+        liquidation_price: Number(p.liquidationPrice || 0),
+        stop_loss: slOrd?.stop_price ?? null,
+        take_profit: tpOrd?.stop_price ?? null,
+        sl_order_id: slOrd?.order_id ?? null,
+        tp_order_id: tpOrd?.order_id ?? null,
+      };
+    });
+}
+
+export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
+  const byOrder = new Map<
+    string,
+    {
+      symbol: string;
+      order_id: string;
+      qty: number;
+      quote: number;
+      pnl: number;
+      fee: number;
+      fills: number;
+      firstTime: number;
+      lastTime: number;
+    }
+  >();
+
+  for (const t of userTrades || []) {
+    const realized = Number(t.realizedPnl || 0);
+    const fee = Math.abs(Number(t.commission || 0));
+    const qty = Number(t.qty || 0);
+    const px = Number(t.price || 0);
+    const ts = Number(t.time || 0);
+    const oid = String(t.orderId || "");
+    if (!oid) continue;
+    // Skip pure opening fills (realizedPnl === 0) unless already grouped with a closing fill
+    if (realized === 0 && !byOrder.has(oid)) continue;
+
+    const cur = byOrder.get(oid) || {
+      symbol: String(t.symbol || ""),
+      order_id: oid,
+      qty: 0,
+      quote: 0,
+      pnl: 0,
+      fee: 0,
+      fills: 0,
+      firstTime: ts,
+      lastTime: ts,
+    };
+    cur.qty += qty;
+    cur.quote += qty * px;
+    cur.pnl += realized;
+    cur.fee += String(t.commissionAsset || "USDT").toUpperCase() === "USDT" ? fee : 0;
+    cur.fills += 1;
+    cur.firstTime = Math.min(cur.firstTime, ts);
+    cur.lastTime = Math.max(cur.lastTime, ts);
+    byOrder.set(oid, cur);
+  }
+
+  return Array.from(byOrder.values())
+    .map((g) => ({
+      symbol: g.symbol,
+      order_id: g.order_id,
+      exit_price: g.qty > 0 ? g.quote / g.qty : 0,
+      exec_qty: g.qty,
+      closed_pnl: g.pnl,
+      open_fee: 0,
+      close_fee: g.fee,
+      fill_count: g.fills,
+      created_at: g.firstTime,
+      updated_ms: g.lastTime,
+    }))
+    .sort((a, b) => b.updated_ms - a.updated_ms);
+}
+
+export class BinancePrivateClient {
+  private timeOffsetMs = 0;
+  private dualSidePosition: boolean | null = null;
+  private fetchImpl: typeof fetch;
+  private onDiagnostic?: (source: string, message: string, level?: "info" | "warn" | "error") => void;
+
+  constructor(
+    private apiKey: string,
+    private apiSecret: string,
+    private venueSpec: { private_rest: string; name?: string },
+    opts: {
+      fetchImpl?: typeof fetch;
+      onDiagnostic?: (source: string, message: string, level?: "info" | "warn" | "error") => void;
+    } = {}
+  ) {
+    this.fetchImpl = opts.fetchImpl || fetch;
+    this.onDiagnostic = opts.onDiagnostic;
+  }
+
+  private sign(queryStr: string): string {
+    return crypto.createHmac("sha256", this.apiSecret).update(queryStr).digest("hex");
+  }
+
+  async syncServerTime(): Promise<number> {
+    try {
+      const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/time`, {
+        signal: AbortSignal.timeout(8_000),
+      });
+      const data: any = await res.json();
+      if (res.ok && Number.isFinite(Number(data?.serverTime))) {
+        this.timeOffsetMs = Number(data.serverTime) - Date.now();
+      }
+    } catch {
+      // ignore clock sync errors
+    }
+    return this.timeOffsetMs;
+  }
+
+  private async request(method: string, path: string, params: Record<string, any> = {}, allowTimeRetry = true): Promise<any> {
+    const ts = Date.now() + this.timeOffsetMs;
+    const queryObj: Record<string, any> = { recvWindow: 5000, ...params, timestamp: ts };
+    const queryStr = Object.entries(queryObj)
+      .filter(([, v]) => v !== undefined && v !== null && v !== "")
+      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+      .join("&");
+    const signature = this.sign(queryStr);
+    const fullQuery = `${queryStr}&signature=${signature}`;
+    const url = `${this.venueSpec.private_rest}${path}${method === "GET" || method === "DELETE" ? `?${fullQuery}` : ""}`;
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method,
+        headers: {
+          "X-MBX-APIKEY": this.apiKey,
+          ...(method === "POST" || method === "PUT" ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+        },
+        ...(method === "POST" || method === "PUT" ? { body: fullQuery } : {}),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const isTimeout = err?.name === "TimeoutError" || /abort|timeout|ECONNRESET|ETIMEDOUT|network/i.test(msg);
+      throw new BinanceError(isTimeout ? -1007 : -1, msg, { retryable: isTimeout, path });
+    }
+
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = { msg: `Non-JSON HTTP ${res.status}` };
+    }
+
+    if (!res.ok) {
+      const code = Number(data?.code || res.status || -1);
+      const msg = String(data?.msg || JSON.stringify(data));
+      if (code === -1021 && allowTimeRetry) {
+        await this.syncServerTime();
+        return this.request(method, path, params, false);
+      }
+      const retryable = res.status >= 500 || res.status === 429 || code === -1001 || code === -1003 || code === -1007;
+      throw new BinanceError(code, msg, { httpStatus: res.status, retryable, path });
+    }
+    return data;
+  }
+
+  async getDualSidePosition(forceRefresh = false): Promise<boolean> {
+    if (this.dualSidePosition !== null && !forceRefresh) return this.dualSidePosition;
+    try {
+      const res = await this.request("GET", "/fapi/v1/positionSide/dual");
+      this.dualSidePosition = Boolean(res?.dualSidePosition);
+    } catch {
+      this.dualSidePosition = false;
+    }
+    return this.dualSidePosition;
+  }
+
+  async getWalletBalance(): Promise<{ total: number; available: number; equity: number; unrealized_pnl: number; currency: string }> {
+    const acc = await this.request("GET", "/fapi/v2/account");
+    const walletBal = Number(acc.totalWalletBalance ?? 0);
+    const marginBal = Number(acc.totalMarginBalance ?? walletBal);
+    const available = Number(acc.availableBalance ?? 0);
+    const unrealized = Number(acc.totalUnrealizedProfit ?? 0);
+    return {
+      total: walletBal,
+      available,
+      equity: marginBal || walletBal + unrealized,
+      unrealized_pnl: unrealized,
+      currency: "USDT",
+    };
+  }
+
+  async getPositions(includeOrders = true): Promise<NormalizedPosition[]> {
+    const [positions, openOrders] = await Promise.all([
+      this.request("GET", "/fapi/v2/positionRisk"),
+      includeOrders ? this.getOpenOrders().catch(() => []) : Promise.resolve([]),
+    ]);
+    return normalizePositionRisk(positions || [], openOrders);
+  }
+
+  async getOpenOrders(symbol?: string): Promise<NormalizedOrder[]> {
+    const params = symbol ? { symbol: symbol.toUpperCase() } : {};
+    const orders = await this.request("GET", "/fapi/v1/openOrders", params);
+    return (orders || []).map(normalizeBinanceOrder);
+  }
+
+  async getOrder(symbol: string, query: { orderId?: string; clientOrderId?: string }): Promise<NormalizedOrder | null> {
+    const params: Record<string, string> = { symbol: symbol.toUpperCase() };
+    if (query.orderId) params.orderId = String(query.orderId);
+    if (query.clientOrderId) params.origClientOrderId = String(query.clientOrderId);
+    try {
+      const res = await this.request("GET", "/fapi/v1/order", params);
+      return normalizeBinanceOrder(res);
+    } catch (err: any) {
+      if (err instanceof BinanceError && (err.code === -2013 || err.httpStatus === 400)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async getClosedPnl(symbol?: string, limit = 100): Promise<ClosedPnlRow[]> {
+    const params: Record<string, any> = { limit: Math.min(1000, Math.max(10, limit)) };
+    if (symbol) params.symbol = symbol.toUpperCase();
+    const res = await this.request("GET", "/fapi/v1/userTrades", params);
+    return aggregateClosedPnl(res || []);
+  }
+
+  async setLeverage(symbol: string, leverage: number): Promise<any> {
+    const lev = Math.max(1, Math.min(125, Math.trunc(Number(leverage))));
+    if (!Number.isFinite(lev) || lev < 1) {
+      throw new BinanceValidationError(`Invalid leverage ${leverage}`);
+    }
+    try {
+      return await this.request("POST", "/fapi/v1/leverage", { symbol: symbol.toUpperCase(), leverage: lev });
+    } catch (err: any) {
+      // -4028: Leverage not modified (only safe if leverage already equals target)
+      if (err instanceof BinanceError && err.code === -4028) {
+        return { leverage: lev, symbol, unchanged: true };
+      }
+      this.onDiagnostic?.("binance_leverage", `${symbol} leverage ${lev}x failed: ${err?.message || err}`, "error");
+      throw err;
+    }
+  }
+
+  async placeOrder(order: OrderRequest, filters?: InstrumentFilters): Promise<NormalizedOrder> {
+    const dualSide = await this.getDualSidePosition();
+    let positionSide = order.positionSide;
+    if (dualSide && !positionSide) {
+      const isClosing = Boolean(order.reduceOnly || order.closePosition);
+      positionSide = isClosing
+        ? order.side === "Buy" ? "SHORT" : "LONG"
+        : order.side === "Buy" ? "LONG" : "SHORT";
+    }
+
+    const { params, clientOrderId } = buildBinanceOrderParams({ ...order, positionSide }, filters, dualSide);
+
+    try {
+      const res = await this.request("POST", "/fapi/v1/order", params);
+      return normalizeBinanceOrder(res);
+    } catch (err: any) {
+      // Idempotent recovery: if request timed out or returned 5xx, check exchange by clientOrderId BEFORE retrying!
+      if (err instanceof BinanceError && err.retryable) {
+        this.onDiagnostic?.("binance_order_uncertain", `Uncertain order ${params.symbol} (${clientOrderId}), reconciling before retry`, "warn");
+        const existing = await this.getOrder(params.symbol, { clientOrderId }).catch(() => null);
+        if (existing) {
+          return existing;
+        }
+        // Not found on exchange -> safe to retry once with the exact same clientOrderId
+        const retryRes = await this.request("POST", "/fapi/v1/order", params);
+        return normalizeBinanceOrder(retryRes);
+      }
+      this.onDiagnostic?.("binance_order_error", `${params.symbol} ${params.side} ${params.type} failed: ${err?.message || err}`, "error");
+      throw err;
+    }
+  }
+
+  async cancelOrder(symbol: string, orderId: string): Promise<NormalizedOrder | null> {
+    try {
+      const res = await this.request("DELETE", "/fapi/v1/order", { symbol: symbol.toUpperCase(), orderId: String(orderId) });
+      return normalizeBinanceOrder(res);
+    } catch (err: any) {
+      if (err instanceof BinanceError && err.code === -2011) {
+        // Unknown order sent (may already be filled or cancelled) — query to inspect final state
+        return await this.getOrder(symbol, { orderId }).catch(() => null);
+      }
+      throw err;
+    }
+  }
+
+  async cancelAll(symbol?: string): Promise<{ cancelledSymbols: string[] }> {
+    if (symbol) {
+      await this.request("DELETE", "/fapi/v1/allOpenOrders", { symbol: symbol.toUpperCase() });
+      return { cancelledSymbols: [symbol.toUpperCase()] };
+    }
+    const open = await this.getOpenOrders();
+    const syms = Array.from(new Set(open.map((o) => o.symbol)));
+    const cancelledSymbols: string[] = [];
+    const errors: string[] = [];
+    for (const s of syms) {
+      try {
+        await this.request("DELETE", "/fapi/v1/allOpenOrders", { symbol: s });
+        cancelledSymbols.push(s);
+      } catch (err: any) {
+        errors.push(`${s}: ${err?.message || err}`);
+      }
+    }
+    if (errors.length) {
+      throw new BinanceError(-1, `cancelAll partial failure: ${errors.join("; ")}`, { path: "/fapi/v1/allOpenOrders" });
+    }
+    return { cancelledSymbols };
+  }
+
+  async placeProtectiveOrders(opts: {
+    symbol: string;
+    positionSide: "long" | "short";
+    stopLoss?: number | string | null;
+    takeProfit?: number | string | null;
+    workingType?: string;
+    filters?: InstrumentFilters;
+    clientPrefix?: string;
+  }): Promise<{ slOrder: NormalizedOrder | null; tpOrder: NormalizedOrder | null; verified: boolean }> {
+    const symbol = opts.symbol.toUpperCase();
+    const exitSide: "Buy" | "Sell" = opts.positionSide === "long" ? "Sell" : "Buy";
+    const hedgePosSide: "LONG" | "SHORT" = opts.positionSide === "long" ? "LONG" : "SHORT";
+    const prefix = opts.clientPrefix || "cb_prot";
+    const workingType = opts.workingType || "LastPrice";
+
+    let slOrder: NormalizedOrder | null = null;
+    let tpOrder: NormalizedOrder | null = null;
+
+    if (opts.stopLoss != null && Number(opts.stopLoss) > 0) {
+      slOrder = await this.placeOrder(
+        {
+          symbol,
+          side: exitSide,
+          orderType: "StopMarket",
+          stopPrice: opts.stopLoss,
+          closePosition: true,
+          workingType,
+          positionSide: hedgePosSide,
+          clientOrderId: generateClientOrderId(`${prefix}_sl`),
+        },
+        opts.filters
+      );
+    }
+
+    if (opts.takeProfit != null && Number(opts.takeProfit) > 0) {
+      tpOrder = await this.placeOrder(
+        {
+          symbol,
+          side: exitSide,
+          orderType: "TakeProfitMarket",
+          stopPrice: opts.takeProfit,
+          closePosition: true,
+          workingType,
+          positionSide: hedgePosSide,
+          clientOrderId: generateClientOrderId(`${prefix}_tp`),
+        },
+        opts.filters
+      );
+    }
+
+    // Verify protective orders actually exist in openOrders
+    const open = await this.getOpenOrders(symbol);
+    const hasSl = !slOrder || open.some((o) => o.order_id === slOrder!.order_id || o.raw_type === "STOP_MARKET");
+    const hasTp = !tpOrder || open.some((o) => o.order_id === tpOrder!.order_id || o.raw_type === "TAKE_PROFIT_MARKET");
+    return { slOrder, tpOrder, verified: hasSl && hasTp };
+  }
+
+  async setTradingStop(params: {
+    symbol: string;
+    stopLoss?: string | number;
+    takeProfit?: string | number;
+    slTriggerBy?: string;
+    tpTriggerBy?: string;
+    filters?: InstrumentFilters;
+  }): Promise<{ slOrder: NormalizedOrder | null; tpOrder: NormalizedOrder | null; verified: boolean }> {
+    const symbol = params.symbol.toUpperCase();
+    const positions = await this.getPositions(true);
+    const pos = positions.find((p) => p.symbol === symbol);
+    if (!pos || pos.size <= 0) {
+      throw new BinanceError(-2026, `Cannot set SL/TP: no open position on ${symbol}`, { path: "/fapi/v1/order" });
+    }
+
+    const open = await this.getOpenOrders(symbol);
+    const wantSl = params.stopLoss != null && Number(params.stopLoss) > 0;
+    const wantTp = params.takeProfit != null && Number(params.takeProfit) > 0;
+    if (!wantSl && !wantTp) {
+      throw new BinanceValidationError("setTradingStop requires stopLoss and/or takeProfit");
+    }
+
+    // Cancel existing protective orders of the type(s) being replaced
+    for (const o of open) {
+      const isSl = o.raw_type === "STOP_MARKET" || o.raw_type === "STOP";
+      const isTp = o.raw_type === "TAKE_PROFIT_MARKET" || o.raw_type === "TAKE_PROFIT";
+      if ((wantSl && isSl) || (wantTp && isTp)) {
+        await this.cancelOrder(symbol, o.order_id);
+      }
+    }
+
+    const res = await this.placeProtectiveOrders({
+      symbol,
+      positionSide: pos.side,
+      stopLoss: wantSl ? params.stopLoss : null,
+      takeProfit: wantTp ? params.takeProfit : null,
+      workingType: params.slTriggerBy || params.tpTriggerBy || "LastPrice",
+      filters: params.filters,
+      clientPrefix: "cb_mod",
+    });
+
+    if (!res.verified) {
+      throw new BinanceError(-1, `Protective order placement could not be verified in openOrders for ${symbol}`, {
+        path: "/fapi/v1/openOrders",
+      });
+    }
+    return res;
+  }
+
+  async closePositionMarket(
+    symbol: string,
+    filters?: InstrumentFilters,
+    clientOrderId?: string
+  ): Promise<{ closed: boolean; order: NormalizedOrder | null; remainingSize: number; prevPosition: NormalizedPosition | null }> {
+    const upper = symbol.toUpperCase();
+    const positions = await this.getPositions(false);
+    const pos = positions.find((p) => p.symbol === upper) || null;
+    if (!pos || pos.size <= 0) {
+      return { closed: false, order: null, remainingSize: 0, prevPosition: null };
+    }
+
+    const closeSide: "Buy" | "Sell" = pos.side === "long" ? "Sell" : "Buy";
+    const order = await this.placeOrder(
+      {
+        symbol: upper,
+        side: closeSide,
+        orderType: "Market",
+        qty: pos.size,
+        reduceOnly: true,
+        positionSide: pos.positionSide,
+        clientOrderId: clientOrderId || generateClientOrderId("cb_cls"),
+      },
+      filters
+    );
+
+    // Cancel leftover SL/TP orders on the symbol once closing order executes
+    await this.cancelAll(upper).catch((err) => {
+      this.onDiagnostic?.("binance_cleanup", `Post-close cancelAll(${upper}) failed: ${err?.message || err}`, "warn");
+    });
+
+    const after = await this.getPositions(false);
+    const rem = after.find((p) => p.symbol === upper)?.size ?? 0;
+    return {
+      closed: rem <= 0,
+      order,
+      remainingSize: rem,
+      prevPosition: pos,
+    };
+  }
+}
+
+export interface PrivateStreamHealth {
+  connected: boolean;
+  listenKeyActive: boolean;
+  lastMsgTs: number | null;
+  lastRenewTs: number | null;
+  reconnectAttempts: number;
+  lastError: string | null;
+}
+
+export class BinancePrivateStream {
+  private ws: WebSocket | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private renewTimer: ReturnType<typeof setInterval> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private listenKey = "";
+  private stopped = false;
+  private generation = 0;
+  private reconnectAttempts = 0;
+  private lastMsgTs: number | null = null;
+  private lastRenewTs: number | null = null;
+  private lastError: string | null = null;
+  private connected = false;
+  private fetchImpl: typeof fetch;
+  private wsFactory: (url: string) => WebSocket;
+  private renewIntervalMs: number;
+  private pingIntervalMs: number;
+  private staleTimeoutMs: number;
+  private baseBackoffMs: number;
+  private maxBackoffMs: number;
+
+  constructor(
+    private apiKey: string,
+    _apiSecret: string,
+    private venueSpec: { private_rest: string; private_ws: string },
+    private cb: {
+      onStatus: (connected: boolean, err?: string, health?: PrivateStreamHealth) => void;
+      onWallet: (rows: any[]) => void;
+      onExecution: (rows: any[]) => void;
+      onOrder?: (rows: any[]) => void;
+      onPosition?: (rows: any[]) => void;
+      onDiagnostic?: (source: string, msg: string, level?: "info" | "warn" | "error") => void;
+    },
+    opts: {
+      fetchImpl?: typeof fetch;
+      wsFactory?: (url: string) => WebSocket;
+      renewIntervalMs?: number;
+      pingIntervalMs?: number;
+      staleTimeoutMs?: number;
+      baseBackoffMs?: number;
+      maxBackoffMs?: number;
+    } = {}
+  ) {
+    this.fetchImpl = opts.fetchImpl || fetch;
+    this.wsFactory = opts.wsFactory || ((url: string) => new WebSocket(url));
+    this.renewIntervalMs = opts.renewIntervalMs ?? 25 * 60_000; // renew every 25m (Binance expires at 60m)
+    this.pingIntervalMs = opts.pingIntervalMs ?? 30_000;
+    this.staleTimeoutMs = opts.staleTimeoutMs ?? 90_000;
+    this.baseBackoffMs = opts.baseBackoffMs ?? 1_000;
+    this.maxBackoffMs = opts.maxBackoffMs ?? 30_000;
+  }
+
+  getHealth(): PrivateStreamHealth {
+    return {
+      connected: this.connected,
+      listenKeyActive: Boolean(this.listenKey),
+      lastMsgTs: this.lastMsgTs,
+      lastRenewTs: this.lastRenewTs,
+      reconnectAttempts: this.reconnectAttempts,
+      lastError: this.lastError,
+    };
+  }
+
+  private clearTimers() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.renewTimer) {
+      clearInterval(this.renewTimer);
+      this.renewTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private cleanupSocket() {
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try {
+        old.removeAllListeners();
+        old.terminate?.();
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async renewListenKey(): Promise<boolean> {
+    if (this.stopped || !this.listenKey) return false;
+    try {
+      const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
+        method: "PUT",
+        headers: { "X-MBX-APIKEY": this.apiKey },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        let msg = `listenKey renewal HTTP ${res.status}`;
+        try {
+          const d: any = await res.json();
+          if (d?.msg) msg = `${d.code ?? res.status} ${d.msg}`;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      this.lastRenewTs = Date.now() / 1000;
+      return true;
+    } catch (err: any) {
+      const msg = redactSecrets(String(err?.message || err));
+      this.lastError = msg;
+      this.cb.onDiagnostic?.("private_ws_renew", `Listen-key renewal failed: ${msg}`, "error");
+      this.triggerReconnect(`Listen-key renewal failed: ${msg}`);
+      return false;
+    }
+  }
+
+  private scheduleReconnect(reason?: string) {
+    if (this.stopped) return;
+    if (this.reconnectTimer) return;
+    const exp = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** this.reconnectAttempts);
+    const jitter = Math.floor(Math.random() * Math.min(500, Math.max(50, exp * 0.2)));
+    const delay = exp + jitter;
+    this.reconnectAttempts++;
+    const gen = this.generation;
+    if (reason) {
+      this.lastError = reason;
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped && this.generation === gen) {
+        void this.connectOnce(gen);
+      }
+    }, delay);
+  }
+
+  private triggerReconnect(reason: string) {
+    if (this.stopped) return;
+    this.connected = false;
+    this.cleanupSocket();
+    if (this.renewTimer) {
+      clearInterval(this.renewTimer);
+      this.renewTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.cb.onStatus(false, reason, this.getHealth());
+    this.scheduleReconnect(reason);
+  }
+
+  async start(): Promise<void> {
+    this.stopped = false;
+    this.generation++;
+    this.reconnectAttempts = 0;
+    this.clearTimers();
+    this.cleanupSocket();
+    await this.connectOnce(this.generation);
+  }
+
+  private async connectOnce(gen: number): Promise<void> {
+    if (this.stopped || gen !== this.generation) return;
+    try {
+      const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
+        method: "POST",
+        headers: { "X-MBX-APIKEY": this.apiKey },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data: any = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.listenKey) {
+        const msg = redactSecrets(String(data?.msg || `HTTP ${res.status} obtaining listenKey`));
+        throw new Error(msg);
+      }
+      if (this.stopped || gen !== this.generation) return;
+
+      this.listenKey = String(data.listenKey);
+      this.lastRenewTs = Date.now() / 1000;
+      const wsUrl = `${this.venueSpec.private_ws}/${this.listenKey}`;
+      const ws = this.wsFactory(wsUrl);
+      this.ws = ws;
+
+      ws.on("open", () => {
+        if (this.stopped || gen !== this.generation) {
+          try { ws.close(); } catch {}
+          return;
+        }
+        this.connected = true;
+        this.reconnectAttempts = 0;
+        this.lastError = null;
+        this.lastMsgTs = Date.now() / 1000;
+        this.cb.onStatus(true, undefined, this.getHealth());
+
+        this.renewTimer = setInterval(() => {
+          if (!this.stopped && gen === this.generation) {
+            void this.renewListenKey();
+          }
+        }, this.renewIntervalMs);
+
+        this.pingTimer = setInterval(() => {
+          if (this.stopped || gen !== this.generation) return;
+          const nowSec = Date.now() / 1000;
+          if (this.lastMsgTs && nowSec - this.lastMsgTs > this.staleTimeoutMs / 1000) {
+            this.cb.onDiagnostic?.("private_ws_stale", "Private stream heartbeat timed out; reconnecting", "warn");
+            this.triggerReconnect("Private stream heartbeat timeout");
+            return;
+          }
+          try {
+            if (typeof ws.ping === "function" && ws.readyState === WebSocket.OPEN) {
+              ws.ping();
+            }
+          } catch {
+            // ignore ping error; close handler handles reconnect
+          }
+        }, this.pingIntervalMs);
+      });
+
+      ws.on("pong", () => {
+        if (gen === this.generation) this.lastMsgTs = Date.now() / 1000;
+      });
+
+      ws.on("message", (buf: WebSocket.RawData) => {
+        if (this.stopped || gen !== this.generation) return;
+        this.lastMsgTs = Date.now() / 1000;
+        try {
+          const msg = JSON.parse(buf.toString());
+          if (msg.e === "listenKeyExpired") {
+            this.listenKey = "";
+            this.cb.onDiagnostic?.("private_ws_expired", "Binance listenKey expired; renewing and reconnecting", "warn");
+            this.triggerReconnect("Listen-key expired");
+            return;
+          }
+
+          if (msg.e === "ACCOUNT_UPDATE") {
+            const balances: any[] = msg.a?.B || [];
+            const usdt = balances.find((b) => String(b.a || "").toUpperCase() === "USDT") || balances[0];
+            const posList: any[] = msg.a?.P || [];
+            const totalUpnl = posList.reduce((acc, p) => acc + Number(p.up || 0), 0);
+            if (usdt) {
+              const wb = Number(usdt.wb || 0);
+              const cw = Number(usdt.cw ?? wb);
+              this.cb.onWallet([
+                {
+                  totalEquity: wb + totalUpnl,
+                  totalAvailableBalance: cw,
+                  totalPerpUPL: totalUpnl,
+                  coin: [{ coin: String(usdt.a || "USDT"), equity: wb + totalUpnl, availableToWithdraw: cw, unrealisedPnl: totalUpnl }],
+                },
+              ]);
+            }
+            if (posList.length && this.cb.onPosition) {
+              this.cb.onPosition(
+                posList.map((p) => {
+                  const pa = Number(p.pa || 0);
+                  return {
+                    symbol: String(p.s || ""),
+                    side: pa > 0 ? "long" : pa < 0 ? "short" : "flat",
+                    size: Math.abs(pa),
+                    entry_price: Number(p.ep || 0),
+                    unrealised_pnl: Number(p.up || 0),
+                    positionSide: p.ps || "BOTH",
+                  };
+                })
+              );
+            }
+          } else if (msg.e === "ORDER_TRADE_UPDATE") {
+            const o = msg.o;
+            if (o) {
+              const status = normalizeBinanceOrderStatus(String(o.X || ""));
+              const execRow = {
+                symbol: String(o.s || ""),
+                orderId: String(o.i || ""),
+                clientOrderId: String(o.c || ""),
+                side: o.S === "BUY" ? "Buy" : "Sell",
+                orderType: mapOrderTypeToDisplay(String(o.o || "")),
+                status,
+                lastQty: Number(o.l || 0),
+                lastPrice: Number(o.L || 0),
+                execQty: Number(o.z || 0),
+                execPrice: Number(o.ap || o.L || 0),
+                execFee: Math.abs(Number(o.n || 0)),
+                feeAsset: String(o.N || "USDT"),
+                realizedPnl: Number(o.rp || 0),
+                closedSize: Number(o.rp || 0) !== 0 || o.R ? Number(o.l || 0) : 0,
+                reduceOnly: Boolean(o.R),
+                execType: String(o.x || ""),
+              };
+              if (Number(o.l || 0) > 0 || Number(o.z || 0) > 0) {
+                this.cb.onExecution([execRow]);
+              }
+              if (this.cb.onOrder) {
+                this.cb.onOrder([
+                  {
+                    symbol: String(o.s || ""),
+                    orderId: String(o.i || ""),
+                    clientOrderId: String(o.c || ""),
+                    orderStatus: status,
+                    rawStatus: String(o.X || ""),
+                    cumExecQty: Number(o.z || 0),
+                    origQty: Number(o.q || 0),
+                    avgPrice: Number(o.ap || 0),
+                    rejectReason: String(o.r || ""),
+                  },
+                ]);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed ws frame
+        }
+      });
+
+      ws.on("close", (code: number, reasonBuf: Buffer) => {
+        if (this.stopped || gen !== this.generation) return;
+        const rsn = reasonBuf?.toString() || `code ${code}`;
+        this.connected = false;
+        if (this.renewTimer) {
+          clearInterval(this.renewTimer);
+          this.renewTimer = null;
+        }
+        if (this.pingTimer) {
+          clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
+        this.ws = null;
+        this.cb.onStatus(false, `Private WS closed (${rsn})`, this.getHealth());
+        this.scheduleReconnect(`Private WS closed (${rsn})`);
+      });
+
+      ws.on("error", (err: Error) => {
+        if (this.stopped || gen !== this.generation) return;
+        const msg = redactSecrets(String(err?.message || err));
+        this.lastError = msg;
+        this.cb.onDiagnostic?.("private_ws_error", msg, "error");
+        this.cb.onStatus(false, msg, this.getHealth());
+      });
+    } catch (err: any) {
+      if (this.stopped || gen !== this.generation) return;
+      const msg = redactSecrets(String(err?.message || err));
+      this.connected = false;
+      this.lastError = msg;
+      this.cb.onDiagnostic?.("private_ws_connect", msg, "error");
+      this.cb.onStatus(false, msg, this.getHealth());
+      this.scheduleReconnect(msg);
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.generation++;
+    this.connected = false;
+    this.clearTimers();
+    this.cleanupSocket();
+    const keyToDelete = this.listenKey;
+    this.listenKey = "";
+    if (keyToDelete) {
+      void this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
+        method: "DELETE",
+        headers: { "X-MBX-APIKEY": this.apiKey },
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
+    }
+    this.cb.onStatus(false, undefined, this.getHealth());
+  }
+}

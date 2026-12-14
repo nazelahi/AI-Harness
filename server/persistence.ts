@@ -1,0 +1,224 @@
+import fs from "node:fs";
+import path from "node:path";
+import { syncSnapshotToDb } from "./db.ts";
+
+export interface PersistedEngineState {
+  version: 1;
+  saved_at: number;
+  day_key?: string;
+  halted_reason?: string | null;
+  next_id: {
+    run: number;
+    dec: number;
+    trade: number;
+    event: number;
+    reading: number;
+  };
+  current_run_id: number | null;
+  runs: any[];
+  decisions: any[];
+  trades: any[];
+  events: any[];
+  news_forecasts: any[];
+  readings: [string, any[]][];
+  calibrator: {
+    weights: Record<string, { model: number; base: number }>;
+    fitted_at: number | null;
+    overrides: Record<string, boolean>;
+    report: Record<string, any>;
+  };
+}
+
+export interface PersistenceDiagnostics {
+  last_save_at: number | null;
+  last_save_ok: boolean;
+  last_save_error: string | null;
+  save_failures: number;
+  recovered_from_backup: boolean;
+  corrupt_backup_path: string | null;
+  last_load_error: string | null;
+}
+
+export function validatePersistedState(parsed: unknown): parsed is PersistedEngineState {
+  if (!parsed || typeof parsed !== "object") return false;
+  const p = parsed as Record<string, any>;
+  if (p.version !== 1) return false;
+  if (!p.next_id || typeof p.next_id !== "object") return false;
+  const idKeys = ["run", "dec", "trade", "event", "reading"];
+  for (const k of idKeys) {
+    if (typeof p.next_id[k] !== "number" || !Number.isFinite(p.next_id[k]) || p.next_id[k] < 1) {
+      return false;
+    }
+  }
+  if (!Array.isArray(p.runs) || !Array.isArray(p.decisions) || !Array.isArray(p.trades) || !Array.isArray(p.events)) {
+    return false;
+  }
+  if (!Array.isArray(p.news_forecasts) || !Array.isArray(p.readings)) return false;
+  if (!p.calibrator || typeof p.calibrator !== "object" || !p.calibrator.weights || typeof p.calibrator.weights !== "object") {
+    return false;
+  }
+  return true;
+}
+
+export class StatePersistence {
+  readonly dir: string;
+  readonly filePath: string;
+  readonly backupPath: string;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private dirty = false;
+  private getSnapshot: (() => PersistedEngineState) | null = null;
+  private onDiagnostic?: (msg: string, level: "warn" | "error") => void;
+  diagnostics: PersistenceDiagnostics = {
+    last_save_at: null,
+    last_save_ok: true,
+    last_save_error: null,
+    save_failures: 0,
+    recovered_from_backup: false,
+    corrupt_backup_path: null,
+    last_load_error: null,
+  };
+
+  constructor(
+    baseDir = path.resolve(process.cwd(), ".data"),
+    fileName = "harness-state.json",
+    onDiagnostic?: (msg: string, level: "warn" | "error") => void
+  ) {
+    this.dir = baseDir;
+    this.filePath = path.join(baseDir, fileName);
+    this.backupPath = `${this.filePath}.bak`;
+    this.onDiagnostic = onDiagnostic;
+  }
+
+  bind(snapshotFn: () => PersistedEngineState, onDiagnostic?: (msg: string, level: "warn" | "error") => void) {
+    this.getSnapshot = snapshotFn;
+    if (onDiagnostic) this.onDiagnostic = onDiagnostic;
+  }
+
+  private tryReadAndValidate(targetPath: string): { state: PersistedEngineState | null; error: string | null } {
+    try {
+      if (!fs.existsSync(targetPath)) return { state: null, error: null };
+      const raw = fs.readFileSync(targetPath, "utf-8");
+      if (!raw.trim()) return { state: null, error: "empty state file" };
+      const parsed = JSON.parse(raw);
+      if (!validatePersistedState(parsed)) {
+        return { state: null, error: "schema validation failed" };
+      }
+      return { state: parsed, error: null };
+    } catch (err: any) {
+      return { state: null, error: String(err?.message || err) };
+    }
+  }
+
+  load(): PersistedEngineState | null {
+    this.diagnostics.recovered_from_backup = false;
+    this.diagnostics.corrupt_backup_path = null;
+    this.diagnostics.last_load_error = null;
+
+    if (!fs.existsSync(this.filePath)) {
+      const bak = this.tryReadAndValidate(this.backupPath);
+      if (bak.state) {
+        this.diagnostics.recovered_from_backup = true;
+        return bak.state;
+      }
+      return null;
+    }
+
+    const primary = this.tryReadAndValidate(this.filePath);
+    if (primary.state) return primary.state;
+
+    // Primary file exists but is corrupted or invalid schema -> preserve for forensics and recover from .bak
+    this.diagnostics.last_load_error = primary.error || "corrupted state file";
+    try {
+      const corruptPath = `${this.filePath}.corrupt.${Date.now()}`;
+      fs.copyFileSync(this.filePath, corruptPath);
+      this.diagnostics.corrupt_backup_path = corruptPath;
+    } catch {
+      // ignore forensic copy failure
+    }
+
+    const bak = this.tryReadAndValidate(this.backupPath);
+    if (bak.state) {
+      this.diagnostics.recovered_from_backup = true;
+      return bak.state;
+    }
+    return null;
+  }
+
+  scheduleSave(delayMs = 1500) {
+    this.dirty = true;
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.flushNow();
+    }, delayMs);
+  }
+
+  flushNow(): boolean {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.getSnapshot) return false;
+    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      const snap = this.getSnapshot();
+      const serialized = JSON.stringify(snap);
+
+      // Backup existing valid primary state before replacing
+      if (fs.existsSync(this.filePath)) {
+        const cur = this.tryReadAndValidate(this.filePath);
+        if (cur.state) {
+          const bakTmp = `${this.backupPath}.tmp.${process.pid}`;
+          fs.copyFileSync(this.filePath, bakTmp);
+          fs.chmodSync(bakTmp, 0o600);
+          fs.renameSync(bakTmp, this.backupPath);
+        }
+      }
+
+      const fd = fs.openSync(tmp, "w", 0o600);
+      try {
+        fs.writeFileSync(fd, serialized, "utf-8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, this.filePath);
+      syncSnapshotToDb(snap);
+      this.dirty = false;
+      this.diagnostics.last_save_at = Date.now() / 1000;
+      this.diagnostics.last_save_ok = true;
+      this.diagnostics.last_save_error = null;
+      return true;
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      this.diagnostics.last_save_ok = false;
+      this.diagnostics.last_save_error = msg;
+      this.diagnostics.save_failures += 1;
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {}
+      this.onDiagnostic?.(`State save failed: ${msg}`, "error");
+      return false;
+    }
+  }
+
+  clear(): void {
+    this.dirty = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    for (const p of [this.filePath, this.backupPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  isDirty(): boolean {
+    return this.dirty;
+  }
+}

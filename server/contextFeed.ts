@@ -1,0 +1,185 @@
+import crypto from "node:crypto";
+import { MarketStore } from "./store.ts";
+
+const RSS_FEEDS: Record<string, string> = {
+  CoinDesk: "https://www.coindesk.com/arc/outboundfeeds/rss/",
+  Cointelegraph: "https://cointelegraph.com/rss",
+  Decrypt: "https://decrypt.co/feed",
+};
+
+const MACRO_TICKERS: Record<string, string> = {
+  SPX_fut: "ES=F",
+  NDX_fut: "NQ=F",
+  DXY: "DX-Y.NYB",
+  Gold: "GC=F",
+  US10Y: "^TNX",
+  VIX: "^VIX",
+};
+
+const SYMBOL_KEYWORDS: Record<string, string[]> = {
+  BTCUSDT: ["bitcoin", "btc"],
+  ETHUSDT: ["ethereum", "ether", "eth"],
+  SOLUSDT: ["solana", "sol"],
+  XRPUSDT: ["xrp", "ripple"],
+  DOGEUSDT: ["dogecoin", "doge"],
+  BNBUSDT: ["bnb", "binance"],
+  ADAUSDT: ["cardano", "ada"],
+  HYPEUSDT: ["hyperliquid", "hype"],
+  XAUUSDT: ["gold", "xau"],
+};
+
+const MARKET_WIDE = ["crypto", "sec", "fed", "etf", "stablecoin", "tariff", "inflation", "cpi", "rate cut", "liquidat"];
+const UA = { "User-Agent": "Mozilla/5.0 (compatible; ai-harness/0.1)" };
+
+function stripHtml(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractTag(block: string, tag: string): string {
+  const re = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i");
+  const m = block.match(re);
+  return m ? m[1] : "";
+}
+
+function matchSymbols(title: string, summary: string, symbols: string[]): { hits: string[]; marketWide: boolean } {
+  const text = ` ${title} ${summary} `.toLowerCase();
+  const hits: string[] = [];
+  for (const s of symbols) {
+    const kws = SYMBOL_KEYWORDS[s] || [s.replace(/USDT$/i, "").toLowerCase()];
+    for (const kw of kws) {
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${escaped}\\b`, "i").test(text)) {
+        hits.push(s);
+        break;
+      }
+    }
+  }
+  const marketWide = MARKET_WIDE.some((kw) => text.includes(kw));
+  return { hits, marketWide };
+}
+
+export class ContextFeed {
+  store: MarketStore;
+  private seen = new Set<string>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  onNews: ((item: any) => void | Promise<void>)[] = [];
+
+  constructor(store: MarketStore) {
+    this.store = store;
+  }
+
+  async fearGreed(): Promise<void> {
+    try {
+      const r = await fetch("https://api.alternative.me/fng/?limit=8", { headers: UA, signal: AbortSignal.timeout(15_000) });
+      const data: any = await r.json();
+      const rows = data?.data || [];
+      if (rows.length) {
+        this.store.context.fear_greed = {
+          value: Number(rows[0].value),
+          label: rows[0].value_classification,
+          week_ago: Number(rows[rows.length - 1].value),
+        };
+      }
+    } catch (err: any) {
+      this.store.recordError("fear_greed", String(err?.message || err));
+    }
+  }
+
+  async macro(): Promise<void> {
+    const out: Record<string, any> = {};
+    await Promise.all(
+      Object.entries(MACRO_TICKERS).map(async ([name, ticker]) => {
+        try {
+          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?range=5d&interval=1h`;
+          const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
+          const data: any = await r.json();
+          const closes: number[] = (data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close || []).filter(
+            (c: any) => typeof c === "number" && Number.isFinite(c)
+          );
+          if (closes.length >= 2) {
+            const last = closes[closes.length - 1];
+            const d1 = closes.length >= 8 ? closes[closes.length - 8] : closes[0];
+            out[name] = { last: Math.round(last * 1000) / 1000, chg_8h_pct: Math.round(100 * (last / d1 - 1) * 1000) / 1000 };
+          }
+        } catch (err: any) {
+          this.store.recordError(`macro:${name}`, String(err?.message || err));
+        }
+      })
+    );
+    if (Object.keys(out).length) this.store.context.macro = out;
+  }
+
+  async news(fireCallbacks = false): Promise<void> {
+    const fresh: any[] = [];
+    await Promise.all(
+      Object.entries(RSS_FEEDS).map(async ([source, url]) => {
+        try {
+          const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
+          const xml = await r.text();
+          const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
+          for (const rawItem of items.slice(0, 35)) {
+            const title = stripHtml(extractTag(rawItem, "title"));
+            const link = stripHtml(extractTag(rawItem, "link"));
+            const summary = stripHtml(extractTag(rawItem, "description")).slice(0, 600);
+            const pub = stripHtml(extractTag(rawItem, "pubDate"));
+            const parsedMs = pub ? Date.parse(pub) : NaN;
+            const publishedTs = Number.isFinite(parsedMs) ? parsedMs / 1000 : null;
+            const nid = crypto.createHash("sha1").update(`${source}|${link || title}`).digest("hex").slice(0, 16);
+            if (!title || this.seen.has(nid)) continue;
+            this.seen.add(nid);
+            const { hits, marketWide } = matchSymbols(title, summary, this.store.symbols);
+            fresh.push({
+              id: nid,
+              source,
+              title,
+              summary,
+              link,
+              published_at: publishedTs ? new Date(publishedTs * 1000).toISOString() : null,
+              published_ts: publishedTs,
+              first_seen_ts: Date.now() / 1000,
+              symbols: hits,
+              market_wide: marketWide,
+            });
+          }
+        } catch (err: any) {
+          this.store.recordError(`news:${source}`, String(err?.message || err));
+        }
+      })
+    );
+    if (fresh.length) {
+      const combined = [...fresh, ...this.store.context.news];
+      combined.sort((a, b) => (b.published_ts || b.first_seen_ts) - (a.published_ts || a.first_seen_ts));
+      this.store.context.news = combined.slice(0, 150);
+      if (fireCallbacks) {
+        for (const item of fresh) {
+          for (const cb of this.onNews) Promise.resolve(cb(item)).catch(() => {});
+        }
+      }
+    }
+  }
+
+  async start(): Promise<void> {
+    await Promise.all([this.fearGreed(), this.macro(), this.news(false)]);
+    let tick = 0;
+    this.timer = setInterval(async () => {
+      tick++;
+      await this.news(true);
+      if (tick % 10 === 0) {
+        await Promise.all([this.fearGreed(), this.macro()]);
+      }
+    }, 90_000);
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+}

@@ -1,0 +1,107 @@
+import { app, BrowserWindow, shell } from "electron";
+import http from "node:http";
+import path from "node:path";
+import { createApp, attachWebSocket } from "../server/app.ts";
+import { Settings } from "../server/config.ts";
+import { closeDb } from "../server/db.ts";
+import { Engine } from "../server/engine.ts";
+
+let mainWindow: BrowserWindow | null = null;
+let server: http.Server | null = null;
+let engine: Engine | null = null;
+let serverUrl = "";
+
+app.setName("AI Herness");
+
+async function startBackend(): Promise<string> {
+  process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
+  if (app.isPackaged) {
+    process.env.NODE_ENV = "production";
+    process.chdir(app.getAppPath());
+  }
+
+  const settings = new Settings();
+  engine = new Engine(settings);
+  await engine.start();
+
+  const isProd = app.isPackaged || process.env.NODE_ENV === "production";
+  const { app: expressApp, auth } = createApp(engine, { serveFrontend: isProd });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    expressApp.use(vite.middlewares);
+  }
+
+  server = http.createServer(expressApp);
+  attachWebSocket(server, engine, auth);
+
+  await new Promise<void>((resolve, reject) => {
+    server!.once("error", reject);
+    server!.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 3000;
+  return `http://127.0.0.1:${port}`;
+}
+
+function createWindow(url: string) {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 700,
+    title: "AI Herness",
+    titleBarStyle: "hiddenInset",
+    trafficLightPosition: { x: 14, y: 16 },
+    backgroundColor: "#0a0a0c",
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      zoomFactor: 0.8,
+    },
+  });
+
+  mainWindow.loadURL(url);
+
+  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    shell.openExternal(targetUrl);
+    return { action: "deny" };
+  });
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(async () => {
+  try {
+    serverUrl = await startBackend();
+    createWindow(serverUrl);
+  } catch (err) {
+    console.error("Failed to start AI Herness:", err);
+    app.quit();
+  }
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0 && serverUrl) {
+      createWindow(serverUrl);
+    }
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
+
+app.on("before-quit", () => {
+  engine?.stop();
+  server?.close();
+  closeDb();
+});

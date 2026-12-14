@@ -1,0 +1,331 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { NextFunction, Request, Response } from "express";
+import { redactSecrets } from "./secrets.ts";
+
+export interface AuthFileData {
+  version: 1;
+  salt: string;
+  hash: string;
+  claimed_at: number;
+}
+
+export interface AuthStatus {
+  local: boolean;
+  authenticated: boolean;
+  requires_auth: boolean;
+  mode: "env_token" | "claimed" | "unclaimed";
+  claimed: boolean;
+}
+
+export interface SessionPayload {
+  sub: string;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+const TOKEN_TTL_SEC = 12 * 3600;
+
+export function isLoopbackAddress(addr: string | undefined | null): boolean {
+  if (!addr) return false;
+  const raw = addr.trim().toLowerCase();
+  return raw === "127.0.0.1" || raw === "::1" || raw === "::ffff:127.0.0.1";
+}
+
+function isLoopbackHostHeader(host: string | undefined | null): boolean {
+  if (!host) return false;
+  const h = host.trim().toLowerCase().replace(/:\d+$/, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+}
+
+/**
+ * Only treats a connection as local direct localhost access if the TCP peer
+ * is loopback AND there are no reverse-proxy forwarding headers AND Host is loopback.
+ * That guarantees proxied external traffic (even hitting 127.0.0.1 locally via nginx)
+ * is still treated as remote and requires authentication.
+ */
+export function isLocalDirectRequest(req: {
+  socket?: { remoteAddress?: string | null };
+  headers?: Record<string, string | string[] | undefined>;
+}): boolean {
+  const ip = req.socket?.remoteAddress;
+  if (!isLoopbackAddress(ip)) return false;
+  const h = req.headers || {};
+  if (h["x-forwarded-for"] || h["x-forwarded-host"] || h["x-forwarded-proto"] || h["forwarded"]) {
+    return false;
+  }
+  const host = Array.isArray(h.host) ? h.host[0] : h.host;
+  return isLoopbackHostHeader(host);
+}
+
+export function clientIpOf(req: Request): string {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim();
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+export class RateLimiter {
+  private hits = new Map<string, number[]>();
+
+  constructor(private windowMs: number, private maxHits: number) {}
+
+  check(key: string, nowMs = Date.now()): { allowed: boolean; remaining: number; retryAfterSec: number } {
+    const cutoff = nowMs - this.windowMs;
+    const arr = (this.hits.get(key) || []).filter((t) => t > cutoff);
+    if (arr.length >= this.maxHits) {
+      const oldest = arr[0] || nowMs;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+      this.hits.set(key, arr);
+      return { allowed: false, remaining: 0, retryAfterSec };
+    }
+    arr.push(nowMs);
+    this.hits.set(key, arr);
+    if (this.hits.size > 2000) {
+      for (const [k, tsList] of this.hits.entries()) {
+        if (!tsList.length || tsList[tsList.length - 1] <= cutoff) {
+          this.hits.delete(k);
+        }
+      }
+    }
+    return { allowed: true, remaining: Math.max(0, this.maxHits - arr.length), retryAfterSec: 0 };
+  }
+}
+
+export class AuthManager {
+  private authFilePath: string;
+  private signingSecret: string;
+  private revokedJtis = new Set<string>();
+  private claimedRecord: AuthFileData | null = null;
+
+  constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
+    this.authFilePath = opts.authFilePath || path.resolve(process.cwd(), ".data", "auth.json");
+    this.signingSecret =
+      opts.signingSecret ||
+      process.env.CALIBRAIN_SESSION_SECRET?.trim() ||
+      process.env.CALIBRAIN_ACCESS_TOKEN?.trim() ||
+      crypto.randomBytes(32).toString("hex");
+    this.loadClaimed();
+  }
+
+  private get envAccessToken(): string {
+    return (process.env.CALIBRAIN_ACCESS_TOKEN || "").trim();
+  }
+
+  private loadClaimed(): void {
+    try {
+      if (!fs.existsSync(this.authFilePath)) {
+        this.claimedRecord = null;
+        return;
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.authFilePath, "utf8")) as AuthFileData;
+      if (parsed && parsed.salt && parsed.hash) {
+        this.claimedRecord = parsed;
+      }
+    } catch {
+      this.claimedRecord = null;
+    }
+  }
+
+  private saveClaimed(record: AuthFileData): void {
+    const dir = path.dirname(this.authFilePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${this.authFilePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, this.authFilePath);
+    try {
+      fs.chmodSync(this.authFilePath, 0o600);
+    } catch {
+      // ignore chmod failures on unsupported filesystems
+    }
+    this.claimedRecord = record;
+  }
+
+  private hashPasscode(passcode: string, saltHex: string): string {
+    return crypto.scryptSync(passcode, Buffer.from(saltHex, "hex"), 64).toString("hex");
+  }
+
+  getMode(): "env_token" | "claimed" | "unclaimed" {
+    if (this.envAccessToken) return "env_token";
+    if (this.claimedRecord) return "claimed";
+    return "unclaimed";
+  }
+
+  issueSessionToken(sub = "operator"): { token: string; expiresAt: number } {
+    const now = Math.floor(Date.now() / 1000);
+    const payload: SessionPayload = {
+      sub,
+      jti: crypto.randomBytes(16).toString("hex"),
+      iat: now,
+      exp: now + TOKEN_TTL_SEC,
+    };
+    const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const sig = crypto.createHmac("sha256", this.signingSecret).update(body).digest("base64url");
+    return { token: `cb1.${body}.${sig}`, expiresAt: payload.exp };
+  }
+
+  verifyToken(rawToken: string | undefined | null): SessionPayload | null {
+    const token = (rawToken || "").trim();
+    if (!token) return null;
+
+    if (this.envAccessToken && timingSafeEqualStr(token, this.envAccessToken)) {
+      const now = Math.floor(Date.now() / 1000);
+      return { sub: "env_operator", jti: "env", iat: now, exp: now + TOKEN_TTL_SEC };
+    }
+
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "cb1") return null;
+    const [, body, sig] = parts;
+    const expectedSig = crypto.createHmac("sha256", this.signingSecret).update(body).digest("base64url");
+    if (!timingSafeEqualStr(sig, expectedSig)) return null;
+
+    try {
+      const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as SessionPayload;
+      if (!payload || !payload.jti || typeof payload.exp !== "number") return null;
+      if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
+      if (this.revokedJtis.has(payload.jti)) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+
+  revokeToken(rawToken: string | undefined | null): void {
+    const payload = this.verifyToken(rawToken);
+    if (payload?.jti && payload.jti !== "env") {
+      this.revokedJtis.add(payload.jti);
+      if (this.revokedJtis.size > 2000) {
+        this.revokedJtis.clear();
+      }
+    }
+  }
+
+  extractBearer(req: { headers?: Record<string, string | string[] | undefined>; url?: string }): string | null {
+    const auth = req.headers?.authorization;
+    const headerVal = Array.isArray(auth) ? auth[0] : auth;
+    if (headerVal && /^Bearer\s+/i.test(headerVal)) {
+      return headerVal.replace(/^Bearer\s+/i, "").trim();
+    }
+    const xTok = req.headers?.["x-calibrain-token"];
+    if (typeof xTok === "string" && xTok.trim()) return xTok.trim();
+    if (req.url && req.url.includes("token=")) {
+      try {
+        const parsed = new URL(req.url, "http://127.0.0.1");
+        const qTok = parsed.searchParams.get("token");
+        if (qTok) return qTok.trim();
+      } catch {
+        // ignore URL parse error
+      }
+    }
+    return null;
+  }
+
+  isAuthenticatedRequest(req: {
+    socket?: { remoteAddress?: string | null };
+    headers?: Record<string, string | string[] | undefined>;
+    url?: string;
+  }): boolean {
+    if (isLocalDirectRequest(req)) return true;
+    const tok = this.extractBearer(req);
+    return this.verifyToken(tok) !== null;
+  }
+
+  getStatus(req: {
+    socket?: { remoteAddress?: string | null };
+    headers?: Record<string, string | string[] | undefined>;
+    url?: string;
+  }): AuthStatus {
+    const local = isLocalDirectRequest(req);
+    const mode = this.getMode();
+    const authenticated = local ? true : this.verifyToken(this.extractBearer(req)) !== null;
+    return {
+      local,
+      authenticated,
+      requires_auth: !local,
+      mode,
+      claimed: mode !== "unclaimed",
+    };
+  }
+
+  claim(passcode: string): { token: string; expiresAt: number } {
+    if (this.envAccessToken) {
+      throw new Error("Operator passcode is already managed by CALIBRAIN_ACCESS_TOKEN");
+    }
+    if (this.claimedRecord) {
+      throw new Error("Operator access is already claimed; sign in with your passcode");
+    }
+    const clean = (passcode || "").trim();
+    if (clean.length < 8) {
+      throw new Error("Passcode must be at least 8 characters");
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = this.hashPasscode(clean, salt);
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000 });
+    return this.issueSessionToken("operator");
+  }
+
+  login(passcode: string): { token: string; expiresAt: number } {
+    const clean = (passcode || "").trim();
+    if (!clean) throw new Error("Passcode is required");
+    if (this.envAccessToken) {
+      if (!timingSafeEqualStr(clean, this.envAccessToken)) {
+        throw new Error("Invalid operator access token");
+      }
+      return this.issueSessionToken("env_operator");
+    }
+    if (!this.claimedRecord) {
+      throw new Error("Operator passcode has not been configured yet");
+    }
+    const computed = this.hashPasscode(clean, this.claimedRecord.salt);
+    if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
+      throw new Error("Invalid passcode");
+    }
+    return this.issueSessionToken("operator");
+  }
+}
+
+export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-XSS-Protection", "0");
+  if (req.path.startsWith("/api/") || req.path === "/stream") {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  next();
+}
+
+export function csrfProtectionMiddleware(req: Request, res: Response, next: NextFunction) {
+  const m = req.method.toUpperCase();
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") return next();
+
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (secFetchSite === "cross-site") {
+    return res.status(403).json({ error: "Cross-site state-changing requests are blocked" });
+  }
+
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && origin.trim() && origin !== "null") {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const rawFwd = req.headers["x-forwarded-host"];
+      const expectedHost = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd || req.headers.host || "").split(",")[0].trim().toLowerCase();
+      if (expectedHost && originHost !== expectedHost) {
+        return res.status(403).json({ error: `CSRF origin mismatch (${redactSecrets(originHost)})` });
+      }
+    } catch {
+      return res.status(403).json({ error: "Invalid Origin header" });
+    }
+  }
+
+  next();
+}

@@ -1,0 +1,236 @@
+export const TIMEFRAMES = ["1", "5", "15", "60", "240"] as const;
+export type Timeframe = (typeof TIMEFRAMES)[number];
+
+export interface Bar {
+  t: number; // ms (bar open time)
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  turnover: number;
+  closed: boolean;
+}
+
+export function barAsDict(b: Bar) {
+  return {
+    time: Math.floor(b.t / 1000),
+    open: b.o,
+    high: b.h,
+    low: b.l,
+    close: b.c,
+    volume: b.v,
+    closed: b.closed,
+  };
+}
+
+export interface TradePrint {
+  ts: number;
+  side: "Buy" | "Sell";
+  qty: number;
+  price: number;
+  notional: number;
+}
+
+export class SymbolState {
+  symbol: string;
+  bars: Record<string, Bar[]>;
+  ticker: Record<string, any> = {};
+  testnet_ticker: Record<string, any> = {};
+  bidMap = new Map<number, number>();
+  askMap = new Map<number, number>();
+  bids: [number, number][] = [];
+  asks: [number, number][] = [];
+  book_ts = 0;
+  ticker_ts = 0;
+  testnet_ticker_ts = 0;
+  derivs_ts = 0;
+  missing_candle_gaps: Record<string, number> = {};
+  trades: TradePrint[] = [];
+  liquidations: [number, string, number][] = []; // [ts_ms, side, notional]
+  large_trades: [number, string, number, number, number][] = []; // [ts_ms, side, qty, price, notional]
+  oi_history: [number, number][] = [];
+  ls_ratio: [number, number, number][] = [];
+  funding_history: [number, number][] = [];
+  instrument: Record<string, any> = {};
+  last_update = 0;
+
+  constructor(symbol: string) {
+    this.symbol = symbol;
+    this.bars = Object.fromEntries(TIMEFRAMES.map((tf) => [tf, []]));
+  }
+
+  closedBars(tf: string): Bar[] {
+    return (this.bars[tf] || []).filter((b) => b.closed);
+  }
+
+  closes(tf: string): number[] {
+    return this.closedBars(tf).map((b) => b.c);
+  }
+
+  upsertBar(tf: string, incoming: Bar): { accepted: boolean; closedNewly: boolean; gapDetected: boolean; staleIgnored: boolean } {
+    if (
+      !Number.isFinite(incoming.t) ||
+      incoming.t <= 0 ||
+      !Number.isFinite(incoming.o) ||
+      !Number.isFinite(incoming.h) ||
+      !Number.isFinite(incoming.l) ||
+      !Number.isFinite(incoming.c) ||
+      !Number.isFinite(incoming.v) ||
+      incoming.o <= 0 ||
+      incoming.c <= 0 ||
+      incoming.h < incoming.l
+    ) {
+      return { accepted: false, closedNewly: false, gapDetected: false, staleIgnored: false };
+    }
+
+    const bars = this.bars[tf] || (this.bars[tf] = []);
+    const tfMs = Math.max(60_000, (Number(tf) || 1) * 60_000);
+    const idx = bars.findIndex((b) => b.t === incoming.t);
+
+    if (idx >= 0) {
+      const existing = bars[idx];
+      // Never overwrite an already-closed candle with an unclosed/stale update
+      if (existing.closed && !incoming.closed) {
+        return { accepted: false, closedNewly: false, gapDetected: false, staleIgnored: true };
+      }
+      // If already closed and another closed update matches, only keep if values actually differ cleanly; do NOT re-fire closedNewly
+      const closedNewly = !existing.closed && incoming.closed;
+      bars[idx] = { ...incoming, closed: existing.closed || incoming.closed };
+      this.last_update = Date.now() / 1000;
+      return { accepted: true, closedNewly, gapDetected: false, staleIgnored: false };
+    }
+
+    // Check if incoming bar is older than existing closed bars
+    const last = bars[bars.length - 1];
+    if (last && incoming.t < last.t) {
+      // Ignore out-of-order stale frame behind already-closed bar unless inserting missing historical gap
+      if (bars.some((b) => b.t > incoming.t && b.closed) && !incoming.closed) {
+        return { accepted: false, closedNewly: false, gapDetected: false, staleIgnored: true };
+      }
+      bars.push(incoming);
+      bars.sort((a, b) => a.t - b.t);
+      if (bars.length > 1000) bars.splice(0, bars.length - 1000);
+      this.last_update = Date.now() / 1000;
+      return { accepted: true, closedNewly: false, gapDetected: false, staleIgnored: false };
+    }
+
+    let gapDetected = false;
+    if (last && incoming.t - last.t > tfMs * 1.5) {
+      gapDetected = true;
+      this.missing_candle_gaps[tf] = (this.missing_candle_gaps[tf] || 0) + 1;
+    }
+
+    bars.push(incoming);
+    if (bars.length > 1000) bars.splice(0, bars.length - 1000);
+    this.last_update = Date.now() / 1000;
+    return { accepted: true, closedNewly: incoming.closed, gapDetected, staleIgnored: false };
+  }
+
+  freshnessSummary(nowSec = Date.now() / 1000) {
+    return {
+      ticker_age_s: this.ticker_ts > 0 ? Math.round((nowSec - this.ticker_ts) * 10) / 10 : null,
+      book_age_s: this.book_ts > 0 ? Math.round((nowSec - this.book_ts) * 10) / 10 : null,
+      derivs_age_s: this.derivs_ts > 0 ? Math.round((nowSec - this.derivs_ts) * 10) / 10 : null,
+      testnet_age_s: this.testnet_ticker_ts > 0 ? Math.round((nowSec - this.testnet_ticker_ts) * 10) / 10 : null,
+      derivs_fresh: this.derivs_ts > 0 && nowSec - this.derivs_ts <= 120,
+    };
+  }
+
+  addTrade(ts: number, side: "Buy" | "Sell", qty: number, price: number, largeThr: number): void {
+    if (!Number.isFinite(ts) || !Number.isFinite(qty) || !Number.isFinite(price) || qty <= 0 || price <= 0) return;
+    const notional = qty * price;
+    this.trades.push({ ts, side, qty, price, notional });
+    if (this.trades.length > 6000) this.trades.splice(0, this.trades.length - 6000);
+    if (notional >= largeThr) {
+      this.large_trades.push([ts, side, qty, price, notional]);
+      if (this.large_trades.length > 200) this.large_trades.splice(0, this.large_trades.length - 200);
+    }
+    this.last_update = Date.now() / 1000;
+  }
+
+  flowWindow(minutes: number) {
+    const cutoff = Date.now() - minutes * 60_000;
+    let buy = 0;
+    let sell = 0;
+    let count = 0;
+    for (let i = this.trades.length - 1; i >= 0; i--) {
+      const tr = this.trades[i];
+      if (tr.ts < cutoff) break;
+      count++;
+      if (tr.side === "Buy") buy += tr.notional;
+      else sell += tr.notional;
+    }
+    const total = buy + sell;
+    return {
+      buy_usd: Math.round(buy),
+      sell_usd: Math.round(sell),
+      cvd_usd: Math.round(buy - sell),
+      imbalance: total > 0 ? Math.round(((buy - sell) / total) * 10000) / 10000 : 0,
+      trades: count,
+    };
+  }
+
+  liqWindow(minutes: number) {
+    const cutoff = Date.now() - minutes * 60_000;
+    let longLiq = 0;
+    let shortLiq = 0;
+    let count = 0;
+    for (let i = this.liquidations.length - 1; i >= 0; i--) {
+      const [ts, side, notional] = this.liquidations[i];
+      if (ts < cutoff) break;
+      count++;
+      if (side === "Buy") longLiq += notional;
+      else shortLiq += notional;
+    }
+    return {
+      long_liq_usd: Math.round(longLiq),
+      short_liq_usd: Math.round(shortLiq),
+      total_usd: Math.round(longLiq + shortLiq),
+      count,
+    };
+  }
+}
+
+export class MarketStore {
+  symbols: string[];
+  state: Record<string, SymbolState> = {};
+  ws_connected = false;
+  ws_messages = 0;
+  ws_last_msg = 0;
+  data_errors: { ts: number; source: string; msg: string }[] = [];
+  context: {
+    news: any[];
+    macro: Record<string, any>;
+    fear_greed: any;
+    universe: any[];
+    universe_map: any[];
+    universe_all: any[];
+    universe_ts: number | null;
+  } = {
+    news: [],
+    macro: {},
+    fear_greed: null,
+    universe: [],
+    universe_map: [],
+    universe_all: [],
+    universe_ts: null,
+  };
+
+  constructor(symbols: string[]) {
+    this.symbols = [...symbols];
+    for (const s of symbols) {
+      this.state[s] = new SymbolState(s);
+    }
+  }
+
+  get(symbol: string): SymbolState {
+    if (!this.state[symbol]) this.state[symbol] = new SymbolState(symbol);
+    return this.state[symbol];
+  }
+
+  recordError(source: string, msg: string): void {
+    this.data_errors.push({ ts: Date.now() / 1000, source, msg: msg.slice(0, 240) });
+    if (this.data_errors.length > 80) this.data_errors.splice(0, this.data_errors.length - 80);
+  }
+}

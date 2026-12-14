@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import WebSocket from "ws";
+import { createApp, attachWebSocket } from "../server/app.ts";
+import { AuthManager, RateLimiter, isLocalDirectRequest } from "../server/auth.ts";
+import { Settings } from "../server/config.ts";
+import { Engine } from "../server/engine.ts";
+import { redactSecrets } from "../server/secrets.ts";
+
+async function startTestServer(opts: { envToken?: string; liveVenue?: boolean } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-sec-"));
+  const s = new Settings();
+  s.symbols = ["BTCUSDT"];
+  s.venue = opts.liveVenue ? "binance" : "binance-testnet";
+  s.binance_keys = {
+    binance: ["live_key_12345678", "live_secret_abcdef12"],
+    "binance-testnet": ["test_key_12345678", "test_secret_abcdef12"],
+  };
+  process.env.GEMINI_API_KEY = "AIzaSyMockSecretGeminiKey987654321";
+
+  const eng = new Engine(s, { persistenceDir: dir });
+  eng.privateClient = {
+    closePositionMarket: async () => ({ closed: true, remainingSize: 0, order: null, prevPosition: null }),
+    getPositions: async () => [],
+    getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 0, currency: "USDT" }),
+    getOpenOrders: async () => [],
+    getClosedPnl: async () => [],
+    cancelAll: async () => ({ cancelledSymbols: [] }),
+  } as any;
+
+  if (opts.envToken !== undefined) {
+    process.env.CALIBRAIN_ACCESS_TOKEN = opts.envToken;
+  } else {
+    delete process.env.CALIBRAIN_ACCESS_TOKEN;
+  }
+
+  const auth = new AuthManager({ authFilePath: path.join(dir, "auth.json"), signingSecret: "test-signing-secret-xyz" });
+  const { app } = createApp(eng, { auth });
+  const server = http.createServer(app);
+  const wss = attachWebSocket(server, eng, auth);
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    eng,
+    auth,
+    baseUrl,
+    port: addr.port,
+    close: async () => {
+      delete process.env.CALIBRAIN_ACCESS_TOKEN;
+      wss.close();
+      await new Promise<void>((r) => server.close(() => r()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("isLocalDirectRequest distinguishes direct loopback from forwarded proxy traffic", () => {
+  assert.equal(isLocalDirectRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:3000" } }), true);
+  assert.equal(
+    isLocalDirectRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:3000", "x-forwarded-for": "203.0.113.10" } }),
+    false
+  );
+  assert.equal(
+    isLocalDirectRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "app.example.com" } }),
+    false
+  );
+  assert.equal(isLocalDirectRequest({ socket: { remoteAddress: "10.0.0.5" }, headers: { host: "127.0.0.1:3000" } }), false);
+});
+
+test("Remote auth lifecycle (/api/auth/claim -> /login -> Bearer -> /logout -> WS 4401) and secret masking", async () => {
+  const srv = await startTestServer();
+  try {
+    const fwdHeaders = { "x-forwarded-for": "198.51.100.7", "x-forwarded-host": "preview.example.test", host: "preview.example.test" };
+
+    // 1. Remote auth status shows requires_auth=true
+    const statusRes = await fetch(`${srv.baseUrl}/api/auth/status`, { headers: fwdHeaders });
+    const statusJson: any = await statusRes.json();
+    assert.equal(statusJson.local, false);
+    assert.equal(statusJson.requires_auth, true);
+    assert.equal(statusJson.authenticated, false);
+
+    // 2. Unauthenticated protected endpoints fail 401
+    const unauthOv = await fetch(`${srv.baseUrl}/api/overview`, { headers: fwdHeaders });
+    assert.equal(unauthOv.status, 401);
+
+    // 3. Unauthenticated WS rejected with close code 4401
+    const wsCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, { headers: fwdHeaders });
+      ws.on("close", (code) => resolve(code));
+    });
+    assert.equal(wsCode, 4401);
+
+    // 4. Claim initial operator passcode (>=8 chars)
+    const claimRes = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "super-secure-pass-99" }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson: any = await claimRes.json();
+    assert.ok(claimJson.token?.startsWith("cb1."));
+
+    // Second claim must fail
+    const reClaim = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "another-pass-99" }),
+    });
+    assert.equal(reClaim.status, 400);
+
+    // 5. Login with passcode
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "super-secure-pass-99" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginJson: any = await loginRes.json();
+    const token = loginJson.token;
+
+    // 6. Authenticated /api/keys masks all secrets & hints only
+    const keysRes = await fetch(`${srv.baseUrl}/api/keys`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${token}` },
+    });
+    assert.equal(keysRes.status, 200);
+    const keysText = await keysRes.text();
+    assert.equal(keysText.includes("live_key_12345678"), false);
+    assert.equal(keysText.includes("test_secret_abcdef12"), false);
+    assert.equal(keysText.includes("AIzaSyMockSecretGeminiKey987654321"), false);
+    const keysJson = JSON.parse(keysText);
+    assert.equal(keysJson.binance.api_key.hint, "…5678");
+
+    // 7. Authenticated WS succeeds
+    const wsOk = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws?token=${encodeURIComponent(token)}`, { headers: fwdHeaders });
+      ws.on("open", () => {
+        ws.close();
+        resolve(true);
+      });
+      ws.on("close", (code) => {
+        if (code === 4401) resolve(false);
+      });
+    });
+    assert.equal(wsOk, true);
+
+    // 8. Logout revokes Bearer token
+    await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { ...fwdHeaders, Authorization: `Bearer ${token}` },
+    });
+    const afterLogout = await fetch(`${srv.baseUrl}/api/overview`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${token}` },
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("CSRF protection, rate limiting, secret redaction, and live Futures typed confirmation", async () => {
+  const srv = await startTestServer({ envToken: "env-operator-secret", liveVenue: true });
+  try {
+    const authHeaders = {
+      "x-forwarded-for": "198.51.100.8",
+      "x-forwarded-host": "app.calibrain.test",
+      host: "app.calibrain.test",
+      Authorization: "Bearer env-operator-secret",
+      "content-type": "application/json",
+    };
+
+    // 1. CSRF blocks cross-site & mismatched Origin
+    const crossSite = await fetch(`${srv.baseUrl}/api/trading`, {
+      method: "POST",
+      headers: { ...authHeaders, "sec-fetch-site": "cross-site" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(crossSite.status, 403);
+
+    const badOrigin = await fetch(`${srv.baseUrl}/api/trading`, {
+      method: "POST",
+      headers: { ...authHeaders, origin: "https://evil.attacker.example" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // 2. Live Binance Futures requires confirm_live=true + confirmation_phrase="ENABLE LIVE FUTURES"
+    const missingPhrase = await fetch(`${srv.baseUrl}/api/trading`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: true, confirm_live: true, confirmation_phrase: "WRONG" }),
+    });
+    assert.equal(missingPhrase.status, 400);
+    assert.equal(srv.eng.s.trading_enabled, false);
+
+    // Remote /api/kill & /api/close require confirm_live=true
+    const killNoConfirm = await fetch(`${srv.baseUrl}/api/kill`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(killNoConfirm.status, 400);
+
+    const enableLive = await fetch(`${srv.baseUrl}/api/trading`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: true, confirm_live: true, confirmation_phrase: "ENABLE LIVE FUTURES" }),
+    });
+    assert.equal(enableLive.status, 200);
+    assert.equal(srv.eng.s.trading_enabled, true);
+
+    // 3. Rate limiter triggers 429
+    const limiter = new RateLimiter(60_000, 3);
+    assert.equal(limiter.check("ip1", 1000).allowed, true);
+    assert.equal(limiter.check("ip1", 1001).allowed, true);
+    assert.equal(limiter.check("ip1", 1002).allowed, true);
+    const blocked = limiter.check("ip1", 1003);
+    assert.equal(blocked.allowed, false);
+    assert.ok(blocked.retryAfterSec >= 1);
+
+    // 4. redactSecrets scrubs API keys, signatures, Bearer tokens, and Gemini keys
+    const dirty = "Failed POST https://fapi.binance.com?signature=deadbeef1234 Bearer cb1.abc.def AIzaSyMockSecretGeminiKey987654321";
+    const clean = redactSecrets(dirty);
+    assert.equal(clean.includes("deadbeef1234"), false);
+    assert.equal(clean.includes("cb1.abc.def"), false);
+    assert.equal(clean.includes("AIzaSyMockSecretGeminiKey987654321"), false);
+  } finally {
+    await srv.close();
+  }
+});

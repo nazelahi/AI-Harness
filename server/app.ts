@@ -1,0 +1,957 @@
+import type http from "node:http";
+import path from "node:path";
+import express, { type NextFunction, type Request, type Response } from "express";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  AuthManager,
+  RateLimiter,
+  clientIpOf,
+  csrfProtectionMiddleware,
+  isLocalDirectRequest,
+  securityHeadersMiddleware,
+} from "./auth.ts";
+import { BinanceError, BinancePrivateClient } from "./binancePrivate.ts";
+import { MAX_SYMBOLS, universeCandidates, validateSymbols } from "./binancePublic.ts";
+import { Settings, TF_PROFILES, VENUES, keyHint, saveEnv } from "./config.ts";
+import { Engine } from "./engine.ts";
+import { redactSecrets } from "./secrets.ts";
+import { TIMEFRAMES, barAsDict } from "./store.ts";
+
+const PUSH_MS = 100;
+const SYMBOL_RE = /^[A-Z0-9]{4,24}$/;
+
+export interface CreateAppOptions {
+  auth?: AuthManager;
+  serveFrontend?: boolean;
+}
+
+export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
+  const auth = opts.auth || new AuthManager();
+  const app = express();
+
+  const authLimiter = new RateLimiter(60_000, 12);
+  const controlLimiter = new RateLimiter(60_000, 40);
+  const modelLimiter = new RateLimiter(60_000, 20);
+
+  app.disable("x-powered-by");
+  app.use(securityHeadersMiddleware);
+  app.use(express.json({ limit: "1mb" }));
+  app.use(csrfProtectionMiddleware);
+
+  const requireRateLimit = (limiter: RateLimiter, group: string) => (req: Request, res: Response, next: NextFunction) => {
+    const key = `${group}:${clientIpOf(req)}`;
+    const chk = limiter.check(key);
+    if (!chk.allowed) {
+      res.setHeader("Retry-After", String(chk.retryAfterSec));
+      engine.recordDiagnostic("security", "warn", `Rate limit exceeded on ${group} from ${clientIpOf(req)}`);
+      return res.status(429).json({ error: `Rate limit exceeded; retry in ${chk.retryAfterSec}s` });
+    }
+    next();
+  };
+
+  const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+    if (auth.isAuthenticatedRequest(req)) return next();
+    return res.status(401).json({
+      error: "Authentication required for remote access",
+      auth_required: true,
+      mode: auth.getMode(),
+    });
+  };
+
+  const auditSecurity = (req: Request, severity: "info" | "warn" | "critical", msg: string, symbol: string | null = null) => {
+    const ip = clientIpOf(req);
+    engine.recordDiagnostic("security", severity, `[${ip}] ${msg}`, symbol);
+  };
+
+  // ------------------------------------------------------------------ public health & auth routes
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, app: "calibrain-harness", pid: process.pid });
+  });
+
+  app.get("/api/auth/status", (req, res) => {
+    res.json(auth.getStatus(req));
+  });
+
+  app.post("/api/auth/claim", requireRateLimit(authLimiter, "auth_claim"), (req, res) => {
+    try {
+      const passcode = String(req.body?.passcode || "");
+      const session = auth.claim(passcode);
+      auditSecurity(req, "warn", "Operator passcode claimed via bootstrap route");
+      return res.json({ ok: true, ...session, mode: auth.getMode() });
+    } catch (err: any) {
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/auth/login", requireRateLimit(authLimiter, "auth_login"), (req, res) => {
+    try {
+      const passcode = String(req.body?.passcode || "");
+      const session = auth.login(passcode);
+      auditSecurity(req, "info", "Operator authenticated via login");
+      return res.json({ ok: true, ...session, mode: auth.getMode() });
+    } catch (err: any) {
+      auditSecurity(req, "warn", "Failed operator login attempt");
+      return res.status(401).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    const tok = auth.extractBearer(req);
+    if (tok) auth.revokeToken(tok);
+    auditSecurity(req, "info", "Operator signed out");
+    return res.json({ ok: true });
+  });
+
+  // Protect all remaining /api/* endpoints and /stream for remote access
+  app.use("/api", requireAuth);
+
+  // ------------------------------------------------------------------ diagnostics & overview
+  app.get("/api/diagnostics", (_req, res) => {
+    const store = engine.store;
+    const freshness: Record<string, any> = {};
+    for (const sym of engine.s.symbols) {
+      const st = store.state[sym];
+      if (st) {
+        freshness[sym] = {
+          ...st.freshnessSummary(),
+          gaps: st.missing_candle_gaps,
+        };
+      }
+    }
+    res.json({
+      diagnostics: engine.diagnostics.slice(0, 200),
+      persistence: engine.persistence.diagnostics,
+      private_stream: engine.privateStreamHealth,
+      sync_error: engine.syncError,
+      halted_reason: engine.haltedReason,
+      reconciliation_pending: engine.reconciliationPending,
+      freshness,
+    });
+  });
+
+  app.get("/api/overview", (_req, res) => {
+    const s = engine.s;
+    const st = engine.store;
+    const labelledTotal = engine.decisions.filter((d) => d.label_json != null).length;
+    const freshness: Record<string, any> = {};
+    for (const sym of s.symbols) {
+      const symState = st.state[sym];
+      if (symState) {
+        freshness[sym] = {
+          ...symState.freshnessSummary(),
+          gaps: symState.missing_candle_gaps,
+        };
+      }
+    }
+    res.json({
+      settings: s.publicView(),
+      run: engine.run,
+      uptime_s: Date.now() / 1000 - engine.started_at,
+      data: {
+        ws_connected: st.ws_connected,
+        ws_messages: st.ws_messages,
+        ws_last_msg_age_s: st.ws_last_msg ? Date.now() / 1000 - st.ws_last_msg : null,
+        errors: st.data_errors.slice(-15),
+        fear_greed: st.context.fear_greed,
+        macro: st.context.macro,
+        freshness,
+      },
+      kairos: {
+        provider: engine.kairos.provider,
+        label: engine.kairos.spec.label,
+        model_id: engine.kairos.model,
+        configured: engine.kairos.configured,
+        requests_last_hour: engine.budget.used(),
+        budget_per_hour: engine.budget.perHour,
+        news_requests_last_hour: engine.newsBudget.used(),
+        last_error: engine.last_decision_error,
+        probe_rate: engine.probe_rate,
+        inflight: Array.from(engine.inflight).sort(),
+      },
+      account: engine.accountState,
+      executor_error: engine.syncError || (engine.accountState ? null : `no Binance ${s.venue} keys configured`),
+      diagnostics: engine.diagnostics.slice(0, 30),
+      persistence: engine.persistence.diagnostics,
+      labelled_total: labelledTotal,
+    });
+  });
+
+  // ------------------------------------------------------------------ market & monitor
+  app.get("/api/market/:symbol", (req, res) => {
+    const sym = String(req.params.symbol || "").toUpperCase();
+    const st = engine.store.state[sym];
+    if (!st) return res.status(404).json({ error: "unknown symbol" });
+    let tf = String(req.query.tf || engine.s.decision_tf);
+    if (!(TIMEFRAMES as readonly string[]).includes(tf)) tf = engine.s.decision_tf;
+
+    const bars = (st.bars[tf] || []).slice(-300).map(barAsDict);
+    if (!engine.latest_state[sym]) engine.updatePreview(sym);
+    const preview = engine.latest_state[sym] || null;
+    const news = engine.store.context.news
+      .filter((n) => (n.symbols || []).includes(sym) || n.market_wide)
+      .slice(0, 20);
+
+    return res.json({
+      symbol: sym,
+      tf,
+      bars,
+      ticker: st.ticker,
+      testnet_ticker: st.testnet_ticker,
+      freshness: st.freshnessSummary(),
+      gaps: st.missing_candle_gaps,
+      book: {
+        bids: st.bids.slice(0, 15),
+        asks: st.asks.slice(0, 15),
+        age_s: st.book_ts ? Date.now() / 1000 - st.book_ts : null,
+      },
+      flow: {
+        "5m": st.flowWindow(5),
+        "15m": st.flowWindow(15),
+        "60m": st.flowWindow(60),
+      },
+      liquidations: {
+        "15m": st.liqWindow(15),
+        "60m": st.liqWindow(60),
+        recent: st.liquidations.slice(-20),
+      },
+      oi_history: st.oi_history.slice(-96),
+      ls_ratio: st.ls_ratio.slice(-48),
+      funding_history: st.funding_history.slice(-21),
+      instrument: st.instrument,
+      state_preview: preview,
+      news,
+    });
+  });
+
+  app.get("/api/monitor", (_req, res) => {
+    const s = engine.s;
+    const latestBySym = new Map<string, any>();
+    for (const d of engine.decisions) {
+      if (!d.probe && !latestBySym.has(d.symbol)) {
+        latestBySym.set(d.symbol, d);
+      }
+    }
+    const rows: any[] = [];
+    const tape: any[] = [];
+    const now = Date.now() / 1000;
+
+    for (const sym of s.symbols) {
+      const st = engine.store.get(sym);
+      const t = st.ticker;
+      const last = t.lastPrice ?? null;
+      const tn = st.testnet_ticker?.lastPrice ?? null;
+      const d = latestBySym.get(sym);
+      const fresh = st.freshnessSummary(now);
+      const totalGaps = Object.values(st.missing_candle_gaps).reduce((a, b) => a + b, 0);
+      rows.push({
+        symbol: sym,
+        last,
+        mark: t.markPrice ?? null,
+        index: t.indexPrice ?? null,
+        bid: t.bid1Price ?? null,
+        ask: t.ask1Price ?? null,
+        pct24h: t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null,
+        high24h: t.highPrice24h ?? null,
+        low24h: t.lowPrice24h ?? null,
+        turnover24h: t.turnover24h != null ? Number(t.turnover24h) : null,
+        oi_value: t.openInterestValue != null ? Number(t.openInterestValue) : null,
+        funding: t.fundingRate != null ? Number(t.fundingRate) : null,
+        next_funding_ms: t.nextFundingTime != null ? Number(t.nextFundingTime) : null,
+        testnet_last: tn,
+        divergence_bp: tn && last ? Math.round(10000 * (Number(tn) / Number(last) - 1) * 10) / 10 : null,
+        spark: st.closes("15").slice(-96),
+        age_s: st.last_update ? Math.round((now - st.last_update) * 10) / 10 : null,
+        ticker_age_s: fresh.ticker_age_s,
+        derivs_fresh: fresh.derivs_fresh,
+        derivs_age_s: fresh.derivs_age_s,
+        gaps: totalGaps,
+        decision: d
+          ? {
+              ts: d.ts,
+              action: d.action,
+              error: d.error_kind,
+              ev_long: d.decision_json?.ev_long_r ?? null,
+              ev_short: d.decision_json?.ev_short_r ?? null,
+            }
+          : null,
+      });
+
+      for (const [tsMs, side, notional] of st.liquidations.slice(-40)) {
+        tape.push({
+          ts: tsMs / 1000,
+          symbol: sym,
+          kind: "LIQ",
+          side: side === "Buy" ? "LONG" : "SHORT",
+          notional,
+        });
+      }
+      for (const [tsMs, side, qty, px, notional] of st.large_trades.slice(-40)) {
+        tape.push({
+          ts: tsMs / 1000,
+          symbol: sym,
+          kind: "BLOCK",
+          side: side === "Buy" ? "BUY" : "SELL",
+          notional,
+          price: px,
+          qty,
+        });
+      }
+    }
+
+    tape.sort((a, b) => b.ts - a.ts);
+    const ctx = engine.store.context;
+    res.json({
+      rows,
+      tape: tape.slice(0, 80),
+      universe: ctx.universe,
+      universe_ts: ctx.universe_ts,
+      news: ctx.news.slice(0, 40),
+      macro: ctx.macro,
+      fear_greed: ctx.fear_greed,
+      server_ts: now,
+    });
+  });
+
+  app.get("/api/perf", (_req, res) => {
+    const out: Record<string, [number, number][]> = {};
+    for (const sym of engine.s.symbols) {
+      const bars = engine.store.get(sym).closedBars("5").slice(-288);
+      if (bars.length) {
+        const byT = new Map<number, number>();
+        for (const b of bars) {
+          const tSec = Math.floor(b.t / 1000);
+          if (Number.isFinite(tSec) && Number.isFinite(b.c)) byT.set(tSec, b.c);
+        }
+        const sorted = Array.from(byT.entries()).sort((a, b) => a[0] - b[0]);
+        if (sorted.length) out[sym] = sorted;
+      }
+    }
+    const vals = Object.values(out);
+    if (!vals.length) return res.json({});
+    const start = Math.max(...vals.map((v) => v[0][0]));
+    const result: Record<string, [number, number][]> = {};
+    for (const [sym, pts] of Object.entries(out)) {
+      const filtered = pts.filter((p) => p[0] >= start);
+      if (!filtered.length) continue;
+      const base = filtered[0][1];
+      if (!base) continue;
+      result[sym] = filtered.map(([t, c]) => [t, Math.round(100 * (c / base - 1) * 10000) / 10000]);
+    }
+    return res.json(result);
+  });
+
+  app.get("/api/market-map", (req, res) => {
+    const rawN = Number(req.query.n ?? 200);
+    const n = Number.isFinite(rawN) ? Math.max(0, Math.min(Math.trunc(rawN), 2000)) : 200;
+    const ctx = engine.store.context;
+    const uni = ctx.universe_map.length ? ctx.universe_map : ctx.universe;
+    res.json({ universe: n ? uni.slice(0, n) : uni, total: uni.length, ts: ctx.universe_ts });
+  });
+
+  // ------------------------------------------------------------------ decisions, trades, runs, eval
+  app.get("/api/decisions", (req, res) => {
+    const sym = req.query.symbol ? String(req.query.symbol).toUpperCase() : null;
+    const rawLim = Number(req.query.limit || 100);
+    const limit = Number.isFinite(rawLim) ? Math.max(1, Math.min(Math.trunc(rawLim), 1000)) : 100;
+    const list = engine.decisions
+      .filter((d) => !d.probe && (!sym || d.symbol === sym))
+      .slice(0, limit)
+      .map((d) => engine.decisionView(d));
+    res.json(list);
+  });
+
+  app.get("/api/decision/:id", (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "invalid decision id" });
+    const d = engine.decisions.find((x) => x.id === id);
+    if (!d) return res.status(404).json({ error: "not found" });
+    const probes = engine.decisions.filter((x) => x.probe_of === id);
+    res.json({ ...d, probes });
+  });
+
+  app.get("/api/trades", (req, res) => {
+    const runId = req.query.run ? Number(req.query.run) : null;
+    if (req.query.run && !Number.isFinite(runId)) return res.status(400).json({ error: "invalid run id" });
+    const list = engine.trades.filter((t) => !runId || t.run_id === runId).slice(0, 1000);
+    res.json(list);
+  });
+
+  app.get("/api/runs", (_req, res) => {
+    res.json(engine.runsList());
+  });
+
+  app.post("/api/runs/start", requireRateLimit(controlLimiter, "runs_start"), (req, res) => {
+    const open = engine.trades.some((t) => t.status === "open" || t.status === "opening");
+    if (open) {
+      return res.status(409).json({ error: "close the open bot trades first (KILL, or wait for their exits) so each run's P&L stays its own" });
+    }
+    const name = String(req.body?.name || "").trim().slice(0, 80) || `Run ${engine.runs.length + 1}`;
+    const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 500) : null;
+    const run = engine.createRun(name, notes);
+    auditSecurity(req, "info", `Started new run "${run.name}" (#${run.id})`);
+    engine.emit("event", engine.recordEvent("warn", "run", `started ${run.name}`));
+    engine.emit("settings", {});
+    return res.json(run);
+  });
+
+  app.get("/api/news", (_req, res) => {
+    res.json({ headlines: engine.store.context.news.slice(0, 60), forecasts: engine.newsForecasts });
+  });
+
+  app.post("/api/news/analyze", requireRateLimit(modelLimiter, "news_analyze"), async (_req, res) => {
+    if (!engine.kairos.configured) return res.status(400).json({ error: `${engine.s.model_spec.keyEnv} is not set` });
+    try {
+      const analyzed = await engine.analyzeLatestNews(6);
+      return res.json({ ok: true, analyzed, headlines: engine.store.context.news.slice(0, 60), forecasts: engine.newsForecasts });
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.get("/api/events", (_req, res) => {
+    res.json(engine.events.slice(0, 200));
+  });
+
+  app.get("/api/metrics", (req, res) => {
+    const hours = req.query.hours ? Number(req.query.hours) : null;
+    const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
+    res.json(
+      engine.computeMetrics({
+        symbol: req.query.symbol ? String(req.query.symbol).toUpperCase() : null,
+        sinceTs,
+        tf: req.query.tf ? String(req.query.tf) : null,
+        qset: req.query.qset ? String(req.query.qset) : null,
+        runId: req.query.run ? Number(req.query.run) : null,
+        model: req.query.model ? String(req.query.model) : null,
+      })
+    );
+  });
+
+  app.get("/api/validation", (req, res) => {
+    res.json(
+      engine.computeValidation({
+        runId: req.query.run ? Number(req.query.run) : null,
+        model: req.query.model ? String(req.query.model) : null,
+        tf: req.query.tf ? String(req.query.tf) : null,
+      })
+    );
+  });
+
+  app.get("/api/readings", (req, res) => {
+    const sym = String(req.query.symbol || "").toUpperCase();
+    if (!sym || !SYMBOL_RE.test(sym)) return res.status(400).json({ error: "valid symbol is required" });
+    const rawLim = Number(req.query.limit || 300);
+    const limit = Number.isFinite(rawLim) ? Math.max(10, Math.min(Math.trunc(rawLim), 1000)) : 300;
+    return res.json(engine.readings(sym, limit));
+  });
+
+  app.post("/api/readings/backfill", requireRateLimit(modelLimiter, "backfill"), (req, res) => {
+    const sym = String(req.body?.symbol || "").toUpperCase();
+    if (!SYMBOL_RE.test(sym)) return res.status(400).json({ error: "valid symbol is required" });
+    const out = engine.startBackfill(sym, req.body?.bars);
+    res.status(out.ok ? 200 : 400).json(out);
+  });
+
+  app.get("/api/report", (req, res) => {
+    const md = engine.renderReport(
+      req.query.model ? String(req.query.model) : null,
+      req.query.run ? Number(req.query.run) : null
+    );
+    res.type("text/markdown").send(md);
+  });
+
+  // ------------------------------------------------------------------ controls, strategy, config, keys, universe
+  app.post("/api/trading", requireRateLimit(controlLimiter, "trading"), (req, res) => {
+    if (typeof req.body?.enabled !== "boolean") {
+      return res.status(400).json({ error: "enabled (boolean) is required" });
+    }
+    const enabled = req.body.enabled;
+    if (enabled && !engine.privateClient) {
+      return res.status(400).json({ error: `no Binance ${engine.s.venue} keys configured` });
+    }
+    if (enabled && engine.reconciliationPending) {
+      return res.status(409).json({ error: "Startup exchange reconciliation is still pending; verify positions before enabling automation" });
+    }
+    if (enabled && engine.s.venue === "binance") {
+      const phrase = String(req.body?.confirmation_phrase || "").trim().toUpperCase();
+      const confirmed = Boolean(req.body?.confirm_live) && phrase === "ENABLE LIVE FUTURES";
+      if (!confirmed) {
+        return res.status(400).json({
+          error: "Enabling LIVE Binance Futures requires explicit confirmation (confirm_live=true and confirmation_phrase='ENABLE LIVE FUTURES')",
+          live_confirmation_required: true,
+        });
+      }
+    }
+    if (enabled && engine.haltedReason) {
+      if (!req.body?.clear_halt) {
+        return res.status(409).json({ error: `halted: ${engine.haltedReason}. Send clear_halt=true to resume.` });
+      }
+      engine.haltedReason = null;
+      auditSecurity(req, "warn", "Trading halt cleared and automation resumed");
+    }
+    engine.s.trading_enabled = enabled;
+    auditSecurity(req, enabled ? "warn" : "info", `${engine.s.venue} automation ${enabled ? "ENABLED" : "PAUSED"}`);
+    engine.emit("event", engine.recordEvent("warn", "trading_toggled", `${engine.s.venue} trading ${enabled ? "ENABLED" : "disabled"} from dashboard`));
+    engine.emit("settings", {});
+    return res.json({ trading_enabled: engine.s.trading_enabled, halted_reason: engine.haltedReason });
+  });
+
+  app.post("/api/close", requireRateLimit(controlLimiter, "close"), async (req, res) => {
+    if (!engine.privateClient) return res.status(400).json({ error: `no Binance ${engine.s.venue} keys configured` });
+    const symbol = String(req.body?.symbol || "").trim().toUpperCase();
+    if (!SYMBOL_RE.test(symbol)) return res.status(400).json({ error: "valid symbol is required" });
+    if (engine.s.venue === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
+      return res.status(400).json({
+        error: "Remote live position closure requires confirm_live=true",
+        live_confirmation_required: true,
+      });
+    }
+    try {
+      const ok = await engine.closePosition(symbol, "manual");
+      auditSecurity(req, "warn", `Manual close requested for ${symbol} (closed=${ok})`, symbol);
+      return res.json({ closed: ok });
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/kill", requireRateLimit(controlLimiter, "kill"), async (req, res) => {
+    if (engine.s.venue === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
+      return res.status(400).json({
+        error: "Remote live KILL switch requires confirm_live=true",
+        live_confirmation_required: true,
+      });
+    }
+    await engine.killAll("dashboard kill switch");
+    auditSecurity(req, "critical", `Emergency kill switch activated on ${engine.s.venue}`);
+    res.json({ killed: true, trading_enabled: engine.s.trading_enabled, halted_reason: engine.haltedReason });
+  });
+
+  app.post("/api/decide", requireRateLimit(modelLimiter, "decide"), async (req, res) => {
+    const sym = String(req.body?.symbol || "").trim().toUpperCase();
+    if (!SYMBOL_RE.test(sym) || !engine.store.state[sym]) return res.status(404).json({ error: "unknown symbol" });
+    if (!engine.kairos.configured) return res.status(400).json({ error: `${engine.s.model_spec.keyEnv} is not set` });
+    try {
+      const row = await engine.decide(sym, Boolean(req.body?.probe), { manual: true });
+      return res.json(row ? engine.decisionView(row) : { skipped: true });
+    } catch (err: any) {
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/decision-tf", requireRateLimit(controlLimiter, "decision_tf"), (req, res) => {
+    const tf = String(req.body?.tf || "");
+    if (!(tf in TF_PROFILES)) {
+      return res.status(400).json({ error: `timeframe must be one of ${Object.keys(TF_PROFILES).join(", ")} (minutes)` });
+    }
+    const updates = engine.s.applyTfProfile(tf);
+    const need = engine.s.requiredRph(tf, engine.probe_rate);
+    if (req.body?.raise_budget && need > engine.s.kairos_max_requests_per_hour) {
+      engine.s.kairos_max_requests_per_hour = need;
+      engine.budget.perHour = need;
+      updates.CTB_KAIROS_MAX_RPH = String(need);
+    }
+    saveEnv(updates);
+    engine.fitCalibrator();
+    const p = TF_PROFILES[tf];
+    auditSecurity(req, "info", `Decision timeframe switched to ${p.label}`);
+    engine.emit("event", engine.recordEvent("warn", "decision_tf", `trading timeframe switched to ${p.label}`));
+    engine.emit("settings", { decision_tf: tf });
+    return res.json(engine.s.publicView());
+  });
+
+  app.post("/api/settings", requireRateLimit(controlLimiter, "settings"), (req, res) => {
+    const s = engine.s;
+    const body = req.body || {};
+    const allowed = [
+      "min_edge_r",
+      "min_setup_quality",
+      "risk_per_trade_pct",
+      "allow_short",
+      "max_positions",
+      "exploration_mode",
+      "explore_min_lean_r",
+      "explore_risk_pct",
+    ];
+    try {
+      const cfgSubset: Record<string, any> = {};
+      for (const k of allowed) {
+        if (k in body && k !== "exploration_mode") cfgSubset[k] = body[k];
+      }
+      const parsed = s.parseConfig(cfgSubset);
+      for (const [k, v] of Object.entries(parsed)) (s as any)[k] = v;
+      if ("exploration_mode" in body) s.exploration_mode = Boolean(body.exploration_mode);
+      if ("probe_rate" in body) engine.probe_rate = Math.max(0, Math.min(Number(body.probe_rate) || 0, 0.5));
+      saveEnv({
+        ...s.configEnv(parsed),
+        ...("exploration_mode" in body ? { CTB_EXPLORATION: s.exploration_mode ? "1" : "0" } : {}),
+      });
+      auditSecurity(req, "info", `Settings updated (${Object.keys(body).filter((k) => allowed.includes(k) || k === "probe_rate").join(", ")})`);
+      engine.emit("event", engine.recordEvent("info", "settings", "settings updated"));
+      engine.emit("settings", {});
+      return res.json(s.publicView());
+    } catch (err: any) {
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.get("/api/strategy", (_req, res) => {
+    const entryFee = engine.s.entry_mode === "maker" ? engine.s.maker_fee_bp : engine.s.taker_fee_bp;
+    const entrySlip = engine.s.entry_mode === "maker" ? 0 : engine.s.slippage_bp;
+    const entryCost = entryFee + entrySlip;
+    res.json({
+      strategy: engine.s.strategyView(),
+      choices: {},
+      costs: {
+        entry_mode: engine.s.entry_mode,
+        target_bp: Math.round((entryCost + engine.s.maker_fee_bp) * 100) / 100,
+        stop_bp: Math.round((entryCost + engine.s.taker_fee_bp + engine.s.stop_slip_bp) * 100) / 100,
+        time_bp: Math.round((entryCost + engine.s.taker_fee_bp + engine.s.time_exit_slip_bp) * 100) / 100,
+      },
+    });
+  });
+
+  app.post("/api/strategy", requireRateLimit(controlLimiter, "strategy"), async (req, res) => {
+    try {
+      const out = await engine.setStrategy(req.body || {});
+      if (!out.unchanged) {
+        auditSecurity(req, "warn", `Strategy changed (${Object.keys(out.changed).join(", ")})`);
+      }
+      return res.json(out);
+    } catch (err: any) {
+      return res.status(409).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.get("/api/config", (_req, res) => {
+    res.json(engine.s.configView());
+  });
+
+  app.post("/api/config", requireRateLimit(controlLimiter, "config"), async (req, res) => {
+    const s = engine.s;
+    try {
+      const ch = s.parseConfig(req.body || {});
+      if (!Object.keys(ch).length) return res.json({ ...s.configView(), unchanged: true });
+      if ("venue" in ch) {
+        const target = ch.venue as "binance" | "binance-testnet";
+        if (engine.trades.some((t) => t.status === "open" || t.status === "opening")) {
+          return res.status(409).json({ error: `the bot has open trades on ${s.venue}; close them before switching venue` });
+        }
+        const [k, sec] = s.binance_keys[target];
+        if (!k || !sec) {
+          return res.status(409).json({ error: `no Binance ${target} keys saved yet; add them in KEYS first` });
+        }
+        if (target === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
+          return res.status(400).json({
+            error: "Switching remotely to LIVE Binance Futures requires confirm_live=true",
+            live_confirmation_required: true,
+          });
+        }
+      }
+      for (const [k, v] of Object.entries(ch)) (s as any)[k] = v;
+      saveEnv(s.configEnv(ch));
+      if ("kairos_max_requests_per_hour" in ch) engine.budget.perHour = ch.kairos_max_requests_per_hour;
+      if ("kairos_news_max_per_hour" in ch) engine.newsBudget.perHour = ch.kairos_news_max_per_hour;
+      if ("venue" in ch) {
+        s.trading_enabled = false;
+        engine.haltedReason = null;
+        engine.reconciliationPending = false;
+        engine.feed.venueRest = s.venue_spec.public_rest;
+        for (const st of Object.values(engine.store.state)) {
+          st.testnet_ticker = {};
+        }
+        const [k, sec] = s.binance_keys[s.venue];
+        engine.stopPrivateStream();
+        engine.privateClient =
+          k && sec
+            ? new BinancePrivateClient(k, sec, s.venue_spec, {
+                onDiagnostic: (source, msg, level = "error") => {
+                  engine.recordDiagnostic("exchange", level === "error" ? "error" : level === "warn" ? "warn" : "info", `${source}: ${msg}`);
+                },
+              })
+            : null;
+        await engine.syncAccount();
+        if (engine.privateClient) engine.startPrivateStream();
+        void Promise.all(s.symbols.map((sym) => engine.feed.pollDerivs(sym).catch(() => {})));
+        engine.createRun(`Run ${engine.runs.length + 1} · ${s.venue_spec.label}`, `Switched venue to ${s.venue_spec.label}`);
+        auditSecurity(req, "warn", `Switched execution venue to ${s.venue_spec.label}`);
+        engine.emit("event", engine.recordEvent("warn", "venue", `switched venue to ${s.venue_spec.label}`));
+        engine.emit("settings", { venue: s.venue });
+        return res.json({ ...s.configView(), venue_switched: true, restarting: false });
+      }
+      auditSecurity(req, "info", `Config updated (${Object.keys(ch).join(", ")})`);
+      engine.emit("event", engine.recordEvent("info", "settings", `settings updated from CONFIG`));
+      engine.emit("settings", {});
+      return res.json(s.configView());
+    } catch (err: any) {
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.get("/api/keys", (_req, res) => {
+    const s = engine.s;
+    const binanceVenues: Record<string, any> = {};
+    for (const [v, vs] of Object.entries(VENUES)) {
+      const pair = s.binance_keys[v as "binance" | "binance-testnet"];
+      binanceVenues[v] = {
+        label: vs.label,
+        keys_url: vs.keys_url,
+        active: v === s.venue,
+        api_key: keyHint(pair[0]),
+        api_secret: keyHint(pair[1]),
+      };
+    }
+    const activeInfo = {
+      api_key: keyHint(s.binance_api_key),
+      api_secret: keyHint(s.binance_api_secret),
+      connected: Boolean(engine.privateClient && !engine.syncError),
+      error: engine.syncError,
+      venue: s.venue,
+    };
+    res.json({
+      storage: "vault",
+      gemini: {
+        ...keyHint(s.getModelApiKey("gemini")),
+        model_id: s.getModelId("gemini"),
+        managed_by_env: true,
+      },
+      active_model: s.model_provider,
+      binance: activeInfo,
+      binance_venues: binanceVenues,
+      // Legacy aliases preserved for backward compatibility (masked only, zero secrets)
+      bybit: activeInfo,
+      bybit_venues: binanceVenues,
+    });
+  });
+
+  app.post(["/api/keys/binance", "/api/keys/bybit"], requireRateLimit(controlLimiter, "keys_binance"), async (req, res) => {
+    const key = String(req.body?.api_key || "").trim();
+    const secret = String(req.body?.api_secret || "").trim();
+    const venue = String(req.body?.venue || engine.s.venue).trim().toLowerCase() as "binance" | "binance-testnet";
+    if (!(venue in VENUES)) return res.status(400).json({ error: "invalid venue" });
+    if (!key || !secret) return res.status(400).json({ error: "both API key and secret are required" });
+    if (key.length < 8 || secret.length < 8 || key.length > 256 || secret.length > 256 || /\s/.test(key) || /\s/.test(secret)) {
+      return res.status(400).json({ error: "invalid API key or secret format" });
+    }
+    try {
+      const out = await engine.setBinanceKeys(key, secret, venue);
+      auditSecurity(req, "warn", `Saved Binance ${venue} API credentials (key hint ${keyHint(key).hint})`);
+      return res.json(out);
+    } catch (err: any) {
+      auditSecurity(req, "warn", `Rejected Binance ${venue} API key update`);
+      if (err instanceof BinanceError) {
+        return res.status(400).json({ error: redactSecrets(`Binance rejected the keys: ${err.code} ${err.message}`) });
+      }
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/keys/gemini", requireRateLimit(controlLimiter, "keys_gemini"), async (req, res) => {
+    const key = String(req.body?.api_key || "").trim();
+    if (!key || key.length < 10 || key.length > 256 || /\s/.test(key)) {
+      return res.status(400).json({ error: "valid Gemini API key is required" });
+    }
+    try {
+      const out = await engine.setGeminiKey(key);
+      auditSecurity(req, "warn", "Saved and verified Gemini API credential");
+      return res.json(out);
+    } catch (err: any) {
+      auditSecurity(req, "warn", "Failed Gemini API key validation");
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/keys/gemini/test", requireRateLimit(modelLimiter, "gemini_test"), async (_req, res) => {
+    res.json(await engine.testModel("gemini"));
+  });
+
+  app.post("/api/model", requireRateLimit(controlLimiter, "model"), async (req, res) => {
+    try {
+      const provider = String(req.body?.provider || "").trim().toLowerCase();
+      const out = await engine.setModel(provider);
+      auditSecurity(req, "info", `Switched model provider to ${provider}`);
+      return res.json(out);
+    } catch (err: any) {
+      return res.status(409).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.get("/api/universe", async (_req, res) => {
+    const s = engine.s;
+    const cands = await universeCandidates(engine.store.context.universe_all, s.symbols, s.max_notional_usdt, s.venue_spec.public_rest);
+    const perSym = s.requiredRph(undefined, engine.probe_rate) / Math.max(1, s.symbols.length);
+    res.json({
+      selected: s.symbols,
+      candidates: cands,
+      max_symbols: MAX_SYMBOLS,
+      budget_per_hour: s.kairos_max_requests_per_hour,
+      rph_per_symbol: Math.round(perSym * 100) / 100,
+      decision_tf: s.decision_tf,
+      thin_depth_usd: s.max_notional_usdt,
+      max_entry_slip_bp: s.max_entry_slip_bp,
+    });
+  });
+
+  app.post("/api/symbols", requireRateLimit(controlLimiter, "symbols"), async (req, res) => {
+    const s = engine.s;
+    if (!Array.isArray(req.body?.symbols)) {
+      return res.status(400).json({ error: "symbols array is required" });
+    }
+    const syms: string[] = Array.from(
+      new Set(req.body.symbols.map((x: any) => String(x).trim().toUpperCase()).filter(Boolean))
+    );
+    if (!syms.length) return res.status(400).json({ error: "at least one symbol is required" });
+    const badFormat = syms.find((sym) => !SYMBOL_RE.test(sym));
+    if (badFormat) return res.status(400).json({ error: `invalid symbol format: ${badFormat}` });
+
+    const errs = await validateSymbols(syms, s.venue_spec.public_rest);
+    if (errs.length) return res.status(400).json({ error: errs.join("; ") });
+    const dropped = s.symbols.filter((x) => !syms.includes(x));
+    const openSym = dropped.find((sym) => engine.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening")));
+    if (openSym) {
+      return res.status(409).json({ error: `${openSym} has an open bot trade; close it before removing it from the universe` });
+    }
+    const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (1 + 3 * engine.probe_rate));
+    const updates: Record<string, string> = { CTB_SYMBOLS: syms.join(",") };
+    if (need > s.kairos_max_requests_per_hour) {
+      if (!req.body?.raise_budget) {
+        return res.status(409).json({
+          error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour; cap is ${s.kairos_max_requests_per_hour}.`,
+          need,
+        });
+      }
+      s.kairos_max_requests_per_hour = need;
+      engine.budget.perHour = need;
+      updates.CTB_KAIROS_MAX_RPH = String(need);
+    }
+    saveEnv(updates);
+    for (const sym of dropped) {
+      delete engine.store.state[sym];
+      delete engine.latest_state[sym];
+      engine.inflight.delete(sym);
+    }
+    s.symbols = syms;
+    engine.store.symbols = [...syms];
+    for (const sym of syms) engine.store.get(sym);
+    engine.feed.stop();
+    await engine.feed.warmup();
+    engine.feed.start();
+    auditSecurity(req, "info", `Universe updated to ${syms.join(", ")}`);
+    engine.emit("event", engine.recordEvent("warn", "symbols", `universe updated to ${syms.join(", ")}`));
+    engine.emit("settings", { symbols: syms });
+    return res.json({ ok: true, symbols: syms, need_rph: need, restarting: false });
+  });
+
+  app.get("/stream", requireAuth, (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    const sub = (payload: string) => res.write(`data: ${payload}\n\n`);
+    engine.subscribers.add(sub);
+    const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
+    req.on("close", () => {
+      clearInterval(ping);
+      engine.subscribers.delete(sub);
+    });
+  });
+
+  if (opts.serveFrontend) {
+    const distDir = path.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  }
+
+  return { app, auth };
+}
+
+export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthManager) {
+  const wss = new WebSocketServer({ server, path: "/ws" });
+
+  wss.on("connection", (ws: WebSocket, req) => {
+    if (!auth.isAuthenticatedRequest(req)) {
+      engine.recordDiagnostic("security", "warn", `Rejected unauthenticated /ws connection`);
+      ws.close(4401, "Unauthorized");
+      return;
+    }
+
+    const watch = { symbol: engine.s.symbols[0] || "BTCUSDT", tf: engine.s.decision_tf || "5" };
+    const lastSent = new Map<string, string>();
+
+    const sub = (payload: string) => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+    };
+    engine.subscribers.add(sub);
+
+    ws.on("message", (raw) => {
+      try {
+        const m = JSON.parse(raw.toString());
+        if (m?.op === "watch") {
+          if (m.symbol && engine.s.symbols.includes(m.symbol)) watch.symbol = m.symbol;
+          if (m.tf && (TIMEFRAMES as readonly string[]).includes(m.tf)) watch.tf = m.tf;
+        }
+      } catch {
+        // ignore invalid client frames
+      }
+    });
+
+    const timer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const ticks: Record<string, any> = {};
+      for (const sym of engine.s.symbols) {
+        const st = engine.store.get(sym);
+        const t = st.ticker;
+        const tn = st.testnet_ticker;
+        const row = {
+          last: t.lastPrice ?? null,
+          mark: t.markPrice ?? null,
+          bid: t.bid1Price ?? null,
+          ask: t.ask1Price ?? null,
+          testnet_last: tn?.lastPrice ?? null,
+          pct24h: t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null,
+        };
+        const sig = JSON.stringify(row);
+        if (lastSent.get(sym) !== sig) {
+          lastSent.set(sym, sig);
+          ticks[sym] = row;
+        }
+      }
+
+      if (!engine.s.symbols.includes(watch.symbol)) {
+        watch.symbol = engine.s.symbols[0] || "BTCUSDT";
+        lastSent.delete("_book");
+        lastSent.delete("_bar");
+      }
+      const st = engine.store.get(watch.symbol);
+      const bookData = { symbol: watch.symbol, bids: st.bids.slice(0, 15), asks: st.asks.slice(0, 15) };
+      const bookSig = JSON.stringify(bookData);
+      const bars = st.bars[watch.tf] || [];
+      const lastBar = bars.length ? barAsDict(bars[bars.length - 1]) : null;
+      const barPayload = lastBar ? { symbol: watch.symbol, tf: watch.tf, ...lastBar } : null;
+      const barSig = barPayload ? JSON.stringify(barPayload) : "";
+
+      const out: Record<string, any> = {};
+      if (Object.keys(ticks).length) out.ticks = ticks;
+      if (lastSent.get("_book") !== bookSig) {
+        lastSent.set("_book", bookSig);
+        out.book = bookData;
+      }
+      if (barPayload && lastSent.get("_bar") !== barSig) {
+        lastSent.set("_bar", barSig);
+        out.bar = barPayload;
+      }
+      if (Object.keys(out).length) {
+        out.ts = Date.now() / 1000;
+        ws.send(JSON.stringify({ kind: "market", data: out }));
+      }
+    }, PUSH_MS);
+
+    ws.on("close", () => {
+      clearInterval(timer);
+      engine.subscribers.delete(sub);
+    });
+  });
+
+  return wss;
+}

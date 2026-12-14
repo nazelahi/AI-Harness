@@ -1,0 +1,6 @@
+{
+  "name": "Calibrain Harness",
+  "description": "A forward-testing harness for trading with fast classification models on live perpetual markets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
