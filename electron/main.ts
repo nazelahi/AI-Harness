@@ -78,9 +78,23 @@ function createWindow(url: string) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
       zoomFactor: 0.8,
     },
   });
+
+  // The renderer may only ever display the local harness origin. Deny in-window
+  // navigation elsewhere, webview attachment, and every web permission request.
+  const allowedOrigin = new URL(url).origin;
+  mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
+    try {
+      if (new URL(targetUrl).origin !== allowedOrigin) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
+  });
+  mainWindow.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
 
   const syncFullscreenClass = (fs: boolean) => {
     mainWindow?.webContents

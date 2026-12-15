@@ -793,6 +793,14 @@ export class BinancePublicFeed {
     } else if (data.e === "aggTrade") {
       const sym = String(data.s || "");
       if (!sym) return;
+      // Dedup by aggregate trade id: WS reconnects and REST-fallback overlap can
+      // otherwise double-count the same print in flow/CVD windows.
+      const aggId = Number(data.a);
+      if (Number.isFinite(aggId)) {
+        const lastId = this.lastAggId.get(sym) ?? 0;
+        if (aggId <= lastId) return;
+        this.lastAggId.set(sym, aggId);
+      }
       const st = this.store.get(sym);
       const ts = Number(data.T || data.E || Date.now());
       const px = Number(data.p);

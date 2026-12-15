@@ -307,15 +307,10 @@ export class AuthManager {
         }
       }
     }
-    if (req.url && req.url.includes("token=")) {
-      try {
-        const parsed = new URL(req.url, "http://127.0.0.1");
-        const qTok = parsed.searchParams.get("token");
-        if (qTok) return qTok.trim();
-      } catch {
-        // ignore URL parse error
-      }
-    }
+    // Intentionally no ?token= query-string auth: tokens in URLs leak into
+    // browser history, proxy/access logs and Referer headers. Bearer header,
+    // X-Calibrain-Token header and the WS cbauth.* subprotocol are the only
+    // accepted transports.
     return null;
   }
 

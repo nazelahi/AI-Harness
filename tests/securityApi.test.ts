@@ -169,7 +169,7 @@ test("Remote auth lifecycle (/api/auth/claim -> /login -> Bearer -> /logout -> W
 
     // 7. Authenticated WS succeeds
     const wsOk = await new Promise<boolean>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws?token=${encodeURIComponent(token)}`, { headers: fwdHeaders });
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, { headers: { ...fwdHeaders, Authorization: `Bearer ${token}` } });
       ws.on("open", () => {
         ws.close();
         resolve(true);
@@ -508,3 +508,30 @@ test("POST /api/close validates side/position_side and POST /api/kill refuses ki
   }
 });
 
+
+test("Session tokens are rejected in URL query strings and unknown /api routes return JSON 404", async () => {
+  const srv = await startTestServer({ envToken: "url-token-secret" });
+  try {
+    const fwdHeaders = { "x-forwarded-for": "198.51.100.90", "x-forwarded-host": "url.example.test", host: "url.example.test" };
+
+    // ?token= in the URL must NOT authenticate (prevents token leakage via URLs/logs)
+    const viaQuery = await fetch(`${srv.baseUrl}/api/overview?token=${encodeURIComponent("url-token-secret")}`, { headers: fwdHeaders });
+    assert.equal(viaQuery.status, 401);
+
+    // The same token via the Authorization header still works
+    const viaHeader = await fetch(`${srv.baseUrl}/api/overview`, {
+      headers: { ...fwdHeaders, Authorization: "Bearer url-token-secret" },
+    });
+    assert.equal(viaHeader.status, 200);
+
+    // Unknown API routes return JSON 404, not the SPA fallback
+    const missing = await fetch(`${srv.baseUrl}/api/does-not-exist`, {
+      headers: { ...fwdHeaders, Authorization: "Bearer url-token-secret" },
+    });
+    assert.equal(missing.status, 404);
+    const missingJson: any = await missing.json();
+    assert.equal(missingJson.error, "unknown API route");
+  } finally {
+    await srv.close();
+  }
+});

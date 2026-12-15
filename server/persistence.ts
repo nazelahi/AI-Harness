@@ -62,6 +62,7 @@ export interface PersistedEngineState {
     report: Record<string, any>;
   };
   emergency_failures?: any[];
+  diagnostics?: any[];
   risk_state?: PersistedRiskState;
 }
 
@@ -76,10 +77,12 @@ export interface PersistenceDiagnostics {
   last_load_error: string | null;
 }
 
+export const STATE_VERSION = 1;
+
 export function validatePersistedState(parsed: unknown): parsed is PersistedEngineState {
   if (!parsed || typeof parsed !== "object") return false;
   const p = parsed as Record<string, any>;
-  if (p.version !== 1) return false;
+  if (p.version !== STATE_VERSION) return false;
   if (!p.next_id || typeof p.next_id !== "object") return false;
   const idKeys = ["run", "dec", "trade", "event", "reading"];
   for (const k of idKeys) {
@@ -97,12 +100,36 @@ export function validatePersistedState(parsed: unknown): parsed is PersistedEngi
   return true;
 }
 
+/**
+ * Backward-compatible state migration. Only versions <= STATE_VERSION are
+ * readable; newer files are rejected (the caller preserves them for forensics
+ * and falls back to .bak / SQLite). v1 is current — future versions get an
+ * explicit upgrader appended here, never a silent downgrade.
+ */
+export function migratePersistedState(parsed: unknown): PersistedEngineState | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const raw = parsed as Record<string, any>;
+  const v = Number(raw.version);
+  if (!Number.isFinite(v) || v < 1 || v > STATE_VERSION) return null;
+  const out: Record<string, any> = { ...raw, version: STATE_VERSION };
+  out.runs ??= [];
+  out.decisions ??= [];
+  out.trades ??= [];
+  out.events ??= [];
+  out.news_forecasts ??= [];
+  out.readings ??= [];
+  out.emergency_failures ??= [];
+  out.diagnostics ??= [];
+  return validatePersistedState(out) ? (out as PersistedEngineState) : null;
+}
+
 export class StatePersistence {
   readonly dir: string;
   readonly filePath: string;
   readonly backupPath: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
+  private lastDbSyncError: string | null = null;
   private getSnapshot: (() => PersistedEngineState) | null = null;
   private onDiagnostic?: (msg: string, level: "warn" | "error") => void;
   diagnostics: PersistenceDiagnostics = {
@@ -138,10 +165,11 @@ export class StatePersistence {
       const raw = fs.readFileSync(targetPath, "utf-8");
       if (!raw.trim()) return { state: null, error: "empty state file" };
       const parsed = JSON.parse(raw);
-      if (!validatePersistedState(parsed)) {
+      const migrated = migratePersistedState(parsed);
+      if (!migrated) {
         return { state: null, error: "schema validation failed" };
       }
-      return { state: parsed, error: null };
+      return { state: migrated, error: null };
     } catch (err: any) {
       return { state: null, error: String(err?.message || err) };
     }
@@ -152,7 +180,7 @@ export class StatePersistence {
       const raw = readKvFromDb("engine_state");
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return validatePersistedState(parsed) ? parsed : null;
+      return migratePersistedState(parsed);
     } catch {
       return null;
     }
@@ -245,8 +273,13 @@ export class StatePersistence {
       fs.renameSync(tmp, this.filePath);
       try {
         syncSnapshotToDb(snap);
+        this.lastDbSyncError = null;
       } catch (dbErr: any) {
-        this.onDiagnostic?.(`SQLite snapshot sync failed: ${String(dbErr?.message || dbErr)}`, "warn");
+        const msg = String(dbErr?.message || dbErr).slice(0, 200);
+        if (msg !== this.lastDbSyncError) {
+          this.lastDbSyncError = msg;
+          this.onDiagnostic?.(`SQLite snapshot sync failed: ${msg}`, "warn");
+        }
       }
       this.dirty = false;
       this.diagnostics.last_save_at = Date.now() / 1000;
@@ -265,6 +298,15 @@ export class StatePersistence {
       this.onDiagnostic?.(`State save failed: ${msg}`, "error");
       return false;
     }
+  }
+
+  /** Write a timestamped forensic backup copy of the current valid state file. */
+  backupCopy(): string | null {
+    const primary = this.tryReadAndValidate(this.filePath);
+    if (!primary.state || !fs.existsSync(this.filePath)) return null;
+    const dest = `${this.filePath}.backup.${Date.now()}`;
+    fs.copyFileSync(this.filePath, dest);
+    return dest;
   }
 
   clear(): void {

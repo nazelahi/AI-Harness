@@ -3,6 +3,8 @@
 import { api, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
+
+const CHART_TFS = new Set(["1", "5", "15", "60", "240"]);
 import { notifyEvent, notifySignal, notifyTrade } from "./notifications";
 
 export async function loadOverview() {
@@ -19,7 +21,7 @@ export async function loadOverview() {
       apiError: null,
       symbol: nextSym,
       mkt: s.mkt && s.mkt.symbol === nextSym ? s.mkt : null,
-      tf: s.ov ? s.tf : String(ov.settings.decision_tf_minutes),
+      tf: s.ov ? s.tf : CHART_TFS.has(String(ov.settings.decision_tf_minutes)) ? String(ov.settings.decision_tf_minutes) : s.tf,
     }));
     if (prevSym && nextSym && prevSym !== nextSym) {
       sendWatch();

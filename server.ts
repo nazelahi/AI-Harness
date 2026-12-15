@@ -3,6 +3,7 @@ import http from "node:http";
 import { createApp, attachWebSocket } from "./server/app.ts";
 import { Settings } from "./server/config.ts";
 import { Engine } from "./server/engine.ts";
+import { closeDb } from "./server/db.ts";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.BIND_HOST?.trim() || "127.0.0.1";
@@ -33,7 +34,10 @@ async function main() {
 
   const shutdown = () => {
     engine.stop();
-    server.close(() => process.exit(0));
+    server.close(() => {
+      closeDb();
+      process.exit(0);
+    });
     setTimeout(() => process.exit(0), 2000).unref();
   };
   process.once("SIGINT", shutdown);

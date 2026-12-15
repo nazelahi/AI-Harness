@@ -92,13 +92,13 @@ export class SymbolState {
 
     if (idx >= 0) {
       const existing = bars[idx];
-      // Never overwrite an already-closed candle with an unclosed/stale update
-      if (existing.closed && !incoming.closed) {
+      // Closed candles are final: never overwrite them with unclosed ticks or
+      // conflicting re-writes, so historical inputs stay deterministic.
+      if (existing.closed) {
         return { accepted: false, closedNewly: false, gapDetected: false, staleIgnored: true };
       }
-      // If already closed and another closed update matches, only keep if values actually differ cleanly; do NOT re-fire closedNewly
-      const closedNewly = !existing.closed && incoming.closed;
-      bars[idx] = { ...incoming, closed: existing.closed || incoming.closed };
+      const closedNewly = incoming.closed;
+      bars[idx] = { ...incoming, closed: incoming.closed };
       this.last_update = Date.now() / 1000;
       return { accepted: true, closedNewly, gapDetected: false, staleIgnored: false };
     }
@@ -191,9 +191,11 @@ export class SymbolState {
         }
       }
     } else {
-      for (let i = this.trades.length - 1; i >= 0; i--) {
-        const tr = this.trades[i];
-        if (tr.ts < cutoff) break;
+      // trades are appended in arrival order, which is not guaranteed to be
+      // time-sorted (REST fallback can append older prints after newer ones),
+      // so scan the whole buffer instead of breaking on the first old print.
+      for (const tr of this.trades) {
+        if (tr.ts < cutoff) continue;
         count++;
         if (tr.side === "Buy") buy += tr.notional;
         else sell += tr.notional;
@@ -214,9 +216,8 @@ export class SymbolState {
     let longLiq = 0;
     let shortLiq = 0;
     let count = 0;
-    for (let i = this.liquidations.length - 1; i >= 0; i--) {
-      const [ts, side, notional] = this.liquidations[i];
-      if (ts < cutoff) break;
+    for (const [ts, side, notional] of this.liquidations) {
+      if (ts < cutoff) continue;
       count++;
       if (side === "Buy") longLiq += notional;
       else shortLiq += notional;

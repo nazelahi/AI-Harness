@@ -1065,6 +1065,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     });
   });
 
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "unknown API route" });
+  });
+
   if (opts.serveFrontend) {
     const distDir = opts.distDir || path.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));

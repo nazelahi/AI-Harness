@@ -15,6 +15,7 @@ import { BinancePublicFeed } from "./binancePublic.ts";
 import { MODELS, STRATEGY_CHOICES, STRATEGY_ENV_MAP, Settings, binanceKeyEnvNames, saveEnv, type VenueName } from "./config.ts";
 import { appleIntelligenceAvailable, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { ContextFeed } from "./contextFeed.ts";
+import { checkDatabaseIntegrity, getDbHealth } from "./db.ts";
 import {
   StatePersistence,
   type PersistedEngineState,
@@ -510,6 +511,20 @@ export class Engine {
       );
     }
 
+    const dbHealth = getDbHealth();
+    if (!dbHealth.available) {
+      this.recordDiagnostic(
+        "persistence",
+        "warn",
+        `SQLite persistence unavailable (${dbHealth.error || "unknown error"}) — durable state relies on JSON snapshot only`
+      );
+    } else {
+      const integrity = checkDatabaseIntegrity();
+      if (integrity !== "ok") {
+        this.recordDiagnostic("persistence", "error", `SQLite integrity check failed: ${integrity}`);
+      }
+    }
+
     this.feed.onBarClose.push((sym, tf, bar) => {
       if (tf === this.s.decision_tf) {
         this.updatePreview(sym);
@@ -647,6 +662,7 @@ export class Engine {
       readings: Array.from(this.readingsMap.entries()).map(([k, list]) => [k, list.slice(-1000)]),
       calibrator: this.calibrator,
       emergency_failures: this.emergencyFailures.slice(0, 100),
+      diagnostics: this.diagnostics.slice(0, 300),
       risk_state: {
         ...this.riskState,
         seen_income_ids: this.riskState.seen_income_ids.slice(-2000),
@@ -670,6 +686,13 @@ export class Engine {
       }
       if (Array.isArray(snap.emergency_failures)) {
         this.emergencyFailures = snap.emergency_failures;
+      }
+      if (Array.isArray(snap.diagnostics)) {
+        this.diagnostics = snap.diagnostics
+          .filter((d: any) => d && typeof d === "object" && typeof d.ts === "number")
+          .slice(0, 300);
+        const maxDiagId = this.diagnostics.reduce((m: number, d: any) => Math.max(m, Number(d.id) || 0), 0);
+        this.nextId.diag = Math.max(this.nextId.diag, maxDiagId + 1);
       }
       if (snap.calibrator?.weights) {
         this.calibrator = {
@@ -1220,6 +1243,37 @@ export class Engine {
     }
   }
 
+  /** Merge several per-order closed-PnL rows (multi-order exits) into one synthetic row. */
+  private mergeClosedRows(rows: any[]): any | null {
+    const list = (rows || []).filter((r) => r && Number(r.exec_qty) > 0);
+    if (!list.length) return rows?.length ? rows[0] : null;
+    if (list.length === 1) return list[0];
+    let qty = 0;
+    let quote = 0;
+    let pnl = 0;
+    let fee = 0;
+    let fills = 0;
+    let updated = 0;
+    for (const r of list) {
+      const q = Number(r.exec_qty || 0);
+      qty += q;
+      quote += q * Number(r.exit_price || 0);
+      pnl += Number(r.closed_pnl || 0);
+      fee += Number(r.close_fee || 0);
+      fills += Number(r.fill_count || 0);
+      updated = Math.max(updated, Number(r.updated_ms || 0));
+    }
+    return {
+      ...list[0],
+      closed_pnl: pnl,
+      close_fee: fee,
+      exec_qty: qty,
+      exit_price: qty > 0 ? quote / qty : list[0].exit_price,
+      fill_count: fills || list[0].fill_count,
+      updated_ms: updated,
+    };
+  }
+
   private applyClosedTradeRow(t: TradeRecord, row: any, reasonFallback: string, nowSec: number) {
     const lastPx = Number(this.store.state[t.symbol]?.ticker?.lastPrice || t.entry_price || t.decision_price);
     t.status = "closed";
@@ -1267,14 +1321,16 @@ export class Engine {
     const discrepancies: string[] = [];
     let reconciledAny = false;
 
-    const findMatchingClosedRow = (t: TradeRecord) =>
-      closedRows.find((r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id)) ||
-      closedRows.find(
+    const findMatchingClosedRow = (t: TradeRecord) => {
+      const exact = closedRows.filter((r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id));
+      if (exact.length) return this.mergeClosedRows(exact);
+      return closedRows.find(
         (r: any) =>
           String(r.symbol || "").toUpperCase() === t.symbol &&
           this.positionSideCompatible(t, r) &&
           r.updated_ms >= t.opened_ts * 1000 - 15_000
       );
+    };
 
     for (const t of this.trades) {
       if (t.status !== "open" && t.status !== "opening") continue;
@@ -3625,6 +3681,20 @@ export class Engine {
         if (this.isClosingSide(tr.symbol, tr.side)) continue;
         const st = this.store.state[tr.symbol];
         if (!st) continue;
+
+        // 1. Horizon expiration exit (time-based; does not depend on price freshness)
+        if (tr.horizon_ts && now >= tr.horizon_ts) {
+          await this.managedClose(tr, "time_exit");
+          continue;
+        }
+
+        // Price-triggered exits (break-even ratchet, stop-loss) must never act on
+        // stale market data: a dead feed would otherwise fire stops at phantom prices.
+        const fresh = st.freshnessSummary(now);
+        const tickerFresh = fresh.ticker_age_s != null && fresh.ticker_age_s <= 45;
+        const markFresh = this.s.tpsl_trigger !== "MarkPrice" || fresh.derivs_fresh || tickerFresh;
+        if (!tickerFresh || !markFresh) continue;
+
         const trigPx =
           this.s.tpsl_trigger === "MarkPrice"
             ? Number(st.ticker?.markPrice || st.ticker?.lastPrice || 0)
@@ -3633,12 +3703,6 @@ export class Engine {
 
         // Immediate break-even check on live ticker via unified guarded helper
         await this.maybeMoveBreakEven(tr, trigPx);
-
-        // 1. Horizon expiration exit
-        if (tr.horizon_ts && now >= tr.horizon_ts) {
-          await this.managedClose(tr, "time_exit");
-          continue;
-        }
 
         // 2. Active managed stop-loss watcher with IOC chase
         if (this.s.exit_mode === "managed" && tr.sl_price) {
@@ -3756,8 +3820,11 @@ export class Engine {
       }
       const closedRows = await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => []);
       // Match the exit by order id first; time + side compatibility is fallback.
+      // A managed chase can close through several orders, so merge every row that
+      // belongs to this exit instead of crediting only the first one.
+      const exactRows = closedRows.filter((r: any) => exitOrderIds.includes(String(r.order_id)));
       const row =
-        closedRows.find((r: any) => exitOrderIds.includes(String(r.order_id))) ||
+        (exactRows.length ? this.mergeClosedRows(exactRows) : null) ||
         closedRows.find(
           (r: any) => this.positionSideCompatible(tr, r) && r.updated_ms >= tr.opened_ts * 1000 - 15_000
         );
@@ -3785,7 +3852,7 @@ export class Engine {
 
       this.validationEpoch++;
       this.emit("trade", tr);
-      this.emit("event", this.recordEvent("trade", "trade_close", `Managed exit ${tr.symbol} (${reason}, ${tr.exit_fills} fill${tr.exit_fills > 1 ? "s" : ""}) PnL ${tr.pnl_usdt} USDT`, tr.symbol));
+      this.emit("event", this.recordEvent("trade", "trade_close", `Managed exit ${tr.symbol} (${reason}, ${tr.exit_fills ?? 1} fill${(tr.exit_fills ?? 1) > 1 ? "s" : ""}) PnL ${tr.pnl_usdt} USDT`, tr.symbol));
       this.scheduleSave(true);
       await this.syncAccount();
       return true;
@@ -4164,8 +4231,18 @@ export class Engine {
       if (!st) continue;
       const endTs = d.ts + d.horizon_min * 60;
       const all1m = st.closedBars("1");
-      const bars = all1m.filter((b) => b.t / 1000 >= d.ts && b.t / 1000 <= endTs);
+      // Only 1m bars that CLOSE at or before the horizon end may be used:
+      // a bar opening at endTs still contains ~60s of post-horizon prices.
+      const bars = all1m.filter((b) => b.t / 1000 >= d.ts && b.t + 60_000 <= endTs * 1000);
       if (!bars.length) continue;
+      // Require contiguous coverage from just after the decision to the horizon
+      // end; gaps would silently fabricate "neither"/wrong bracket outcomes.
+      let coverageOk = bars[0].t / 1000 <= d.ts + 61 && bars[bars.length - 1].t + 60_000 >= endTs * 1000 - 120_000;
+      for (let i = 1; coverageOk && i < bars.length; i++) {
+        // 1m bars are exactly 60s apart; anything beyond ~90s means a candle is missing
+        if (bars[i].t - bars[i - 1].t > 90_000) coverageOk = false;
+      }
+      if (!coverageOk) continue;
 
       const entry = d.price;
       const sl = d.sl_bp / 10000;
@@ -4886,7 +4963,7 @@ export class Engine {
         n: pairs.length,
         rps: roundTo(rm, 4),
         rps_climatology: roundTo(rb, 4),
-        rps_uniform: 0.3333,
+        rps_uniform: 0.1905, // exact uniform RPS for K=7 bins: 4/21
         skill_vs_climatology: rb > 0 ? roundTo(1 - rm / rb, 4) : null,
         accuracy_argmax: roundTo(argmaxHits / pairs.length, 3),
         accuracy_majority_baseline: 0.2,
@@ -4995,7 +5072,7 @@ export class Engine {
       const sClosed = closed.filter((t) => t.symbol === sym);
       const sGross = sClosed.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
       const sFees = sClosed.reduce((a, t) => a + (t.fees || 0), 0);
-      const sWins = sClosed.filter((t) => (t.pnl_usdt || 0) > 0).length;
+      const sWins = sClosed.filter((t) => (t.pnl_usdt || 0) - (t.fees || 0) > 0).length;
       const calcSymSkill = (q: "long_bracket" | "short_bracket") => {
         let bm = 0, bb = 0, cnt = 0;
         for (const d of sLab) {
