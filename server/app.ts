@@ -17,6 +17,7 @@ import { Settings, TF_PROFILES, VENUES, keyHint, saveEnv } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
+import { appleIntelligenceAvailable, appleIntelligenceGenerate } from "./appleIntelligence.ts";
 
 const PUSH_MS = 100;
 const SYMBOL_RE = /^[A-Z0-9]{4,24}$/;
@@ -69,6 +70,18 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   // ------------------------------------------------------------------ public health & auth routes
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, app: "calibrain-harness", pid: process.pid });
+  });
+
+  app.get("/api/apple-intelligence/status", (_req, res) => {
+    res.json({ available: appleIntelligenceAvailable(), platform: process.platform });
+  });
+
+  app.post("/api/apple-intelligence/generate", requireRateLimit(modelLimiter, "apple_generate"), async (req, res) => {
+    const prompt = String(req.body?.prompt || "").trim();
+    if (!prompt) return res.status(400).json({ error: "prompt is required" });
+    const result = await appleIntelligenceGenerate(prompt);
+    if (!result.ok) return res.status(502).json(result);
+    return res.json(result);
   });
 
   app.get("/api/auth/status", (req, res) => {
