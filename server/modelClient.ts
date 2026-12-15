@@ -460,28 +460,57 @@ export class ModelClient {
         throw new Error("Apple Intelligence is not available on this Mac");
       }
       const t0 = Date.now();
-      const prompt =
-        "You are a quantitative perpetual-futures probabilistic forecaster. " +
-        "Given a JSON market state snapshot and structured forecasting questions, reply with strict JSON. " +
-        "The top-level object must contain an \"answers\" object keyed by question id. " +
-        "Choice questions need probs summing to 1. Noul questions need p in [0,1]. Score questions need score in [0,4].\n" +
-        JSON.stringify({ state, questions });
+      const required = Object.keys(questions);
+      const buildPrompt = (missing: string[] = []) => {
+        const targetIds = missing.length ? missing : required;
+        return (
+          "You are a quantitative perpetual-futures probabilistic forecaster.\n" +
+          "Return STRICT JSON only. No markdown. No explanation.\n" +
+          `You must answer EVERY question id: ${targetIds.join(", ")}.\n` +
+          "Each answer must be an object with numbers, not strings.\n" +
+          "For choice questions, probs must include all option keys and sum to 1.\n" +
+          "For noul questions, p must be a number in [0,1].\n" +
+          "For score questions, score must be a number in [0,4].\n" +
+          "Do not omit any required id. Do not copy example numbers; compute your own.\n\n" +
+          `Questions:\n${JSON.stringify(questions)}\n\n` +
+          `Market state:\n${JSON.stringify(state)}\n\n` +
+          `Return one JSON object with top-level key "answers" containing all ${targetIds.length} question ids.\n` +
+          (missing.length ? `The previous response was missing or invalid for: ${missing.join(", ")}. Fix those.\n` : "") +
+          "Return now:"
+        );
+      };
+
+      let rawAnswers: any = null;
+      let issues: string[] = [];
+      let attempts = 0;
       try {
-        const result = await appleIntelligenceGenerate(prompt);
-        if (!result.ok || !result.text) {
-          throw new Error(result.error || "Apple Intelligence returned no text");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          attempts = attempt + 1;
+          const result = await appleIntelligenceGenerate(buildPrompt(issues));
+          if (!result.ok || !result.text) {
+            throw new Error(result.error || "Apple Intelligence returned no text");
+          }
+          let parsed: any;
+          try {
+            const rawText = String(result.text).trim();
+            const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+            const jsonText = fenced ? fenced[1].trim() : rawText;
+            parsed = JSON.parse(jsonText);
+          } catch {
+            throw new Error(`Apple Intelligence returned invalid JSON: ${String(result.text).slice(0, 200)}`);
+          }
+          rawAnswers = parsed?.answers || parsed?.results || parsed;
+          const check = parseSystemOneResponse({ answers: rawAnswers }, questions);
+          issues = check.issues;
+          if (issues.length === 0) break;
         }
-        let parsed: any;
-        try {
-          const rawText = String(result.text).trim();
-          const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-          const jsonText = fenced ? fenced[1].trim() : rawText;
-          parsed = JSON.parse(jsonText);
-        } catch {
-          throw new Error(`Apple Intelligence returned invalid JSON: ${String(result.text).slice(0, 200)}`);
+        if (issues.length > 0) {
+          if (this.getApiKey("gemini")) {
+            return this.systemOne(state, questions, "gemini", opts);
+          }
+          throw new Error(`Apple Intelligence returned incomplete answers: ${issues.join("; ")}`);
         }
-        const answers = parsed?.answers || parsed?.results || parsed;
-        return { raw: { answers }, latencyMs: Date.now() - t0, attempts: 1 };
+        return { raw: { answers: rawAnswers }, latencyMs: Date.now() - t0, attempts };
       } catch (err: any) {
         if (this.getApiKey("gemini")) {
           return this.systemOne(state, questions, "gemini", opts);
