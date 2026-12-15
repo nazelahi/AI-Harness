@@ -576,9 +576,19 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (!(tf in TF_PROFILES)) {
       return res.status(400).json({ error: `timeframe must be one of ${Object.keys(TF_PROFILES).join(", ")} (minutes)` });
     }
-    const updates = engine.s.applyTfProfile(tf);
     const need = engine.s.requiredRph(tf, engine.probe_rate);
-    if (req.body?.raise_budget && need > engine.s.kairos_max_requests_per_hour) {
+    const raiseBudget = Boolean(req.body?.raise_budget) && need > engine.s.kairos_max_requests_per_hour;
+    const ceiling = engine.s.model_spec.maxRph;
+    if (raiseBudget && ceiling != null && need > ceiling) {
+      return res.status(409).json({
+        error: `${TF_PROFILES[tf].label} with ${engine.s.symbols.length} symbols needs ~${need} model requests/hour, but ${engine.s.model_spec.label} allows about ${ceiling}/hour. Use a longer timeframe or a paid API key, then set CTB_KAIROS_MAX_RPH yourself.`,
+        need,
+        ceiling,
+      });
+    }
+    const updates = engine.s.applyTfProfile(tf);
+    engine.feed.decisionTf = tf;
+    if (raiseBudget) {
       engine.s.kairos_max_requests_per_hour = need;
       engine.budget.perHour = need;
       updates.CTB_KAIROS_MAX_RPH = String(need);
@@ -899,6 +909,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
           need,
         });
       }
+      const ceiling = s.model_spec.maxRph;
+      if (ceiling != null && need > ceiling) {
+        return res.status(409).json({
+          error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour, but ${s.model_spec.label} allows about ${ceiling}/hour. Choose a longer timeframe, fewer symbols, or a paid API key and set CTB_KAIROS_MAX_RPH yourself.`,
+          need,
+          ceiling,
+        });
+      }
       s.kairos_max_requests_per_hour = need;
       engine.budget.perHour = need;
       updates.CTB_KAIROS_MAX_RPH = String(need);
@@ -963,6 +981,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
     }
 
     const watch = { symbol: engine.s.symbols[0] || "BTCUSDT", tf: engine.s.decision_tf || "5" };
+    engine.feed.watch(watch.symbol, watch.tf);
     const lastSent = new Map<string, string>();
 
     const sub = (payload: string) => {
@@ -976,6 +995,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
         if (m?.op === "watch") {
           if (m.symbol && engine.s.symbols.includes(m.symbol)) watch.symbol = m.symbol;
           if (m.tf && (TIMEFRAMES as readonly string[]).includes(m.tf)) watch.tf = m.tf;
+          engine.feed.watch(watch.symbol, watch.tf);
         }
       } catch {
         // ignore invalid client frames

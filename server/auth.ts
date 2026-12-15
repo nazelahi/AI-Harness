@@ -66,7 +66,10 @@ export function isLocalDirectRequest(req: {
 }
 
 function isTrustedProxyPeer(addr: string | undefined | null): boolean {
-  if (process.env.CALIBRAIN_TRUST_PROXY === "1") return true;
+  // X-Forwarded-For is only honoured when a proxy is explicitly declared, so a
+  // peer on the LAN cannot choose its own rate-limit / lockout key.
+  const trustProxy = (process.env.CALIBRAIN_TRUST_PROXY || process.env.TRUST_PROXY || "").trim();
+  if (trustProxy !== "1") return false;
   if (!addr) return false;
   const raw = addr.trim().toLowerCase().replace(/^::ffff:/, "");
   if (raw === "127.0.0.1" || raw === "::1" || raw === "localhost") return true;

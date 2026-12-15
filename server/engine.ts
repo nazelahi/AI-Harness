@@ -8,7 +8,7 @@ import {
   type PrivateStreamHealth,
 } from "./binancePrivate.ts";
 import { BinancePublicFeed } from "./binancePublic.ts";
-import { MODELS, STRATEGY_CHOICES, STRATEGY_ENV_MAP, Settings, saveEnv, type VenueName } from "./config.ts";
+import { MODELS, STRATEGY_CHOICES, STRATEGY_ENV_MAP, Settings, binanceKeyEnvNames, saveEnv, type VenueName } from "./config.ts";
 import { ContextFeed } from "./contextFeed.ts";
 import { StatePersistence, type PersistedEngineState } from "./persistence.ts";
 import { redactSecrets } from "./secrets.ts";
@@ -106,6 +106,8 @@ export interface TradeRecord {
   sl_price: number | null;
   tp_price: number | null;
   fees: number;
+  /** Fee paid on the entry leg, kept so a later close cannot overwrite it. */
+  entry_fee?: number;
   pnl_usdt: number | null;
   realized_pnl: number | null;
   r_multiple: number | null;
@@ -325,6 +327,7 @@ export class Engine {
     realism_adj_today: number;
     cost_realism: boolean;
     positions: any[];
+    external_positions?: any[];
     open_orders: number;
     last_sync: number | null;
     private_stream: boolean;
@@ -336,6 +339,7 @@ export class Engine {
   syncError: string | null = null;
   haltedReason: string | null = null;
   reconciliationPending = false;
+  externalPositions: any[] = [];
   privateStream: BinancePrivateStream | null = null;
   privateStreamConnected = false;
   privateStreamHealth: PrivateStreamHealth | null = null;
@@ -384,6 +388,7 @@ export class Engine {
         this.recordDiagnostic(cat, sev, `${source}: ${msg}`);
       },
     });
+    this.feed.decisionTf = settings.decision_tf;
     this.context = new ContextFeed(this.store);
     this.kairos = new ModelClient(settings);
     this.budget = new RateBudget(settings.kairos_max_requests_per_hour);
@@ -664,6 +669,7 @@ export class Engine {
             tr.qty = cumQty;
             tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
             tr.fees = roundTo((tr.fees || 0) + fee, 4);
+            tr.entry_fee = tr.fees;
             tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
             if (tr.entry_price && tr.decision_price) {
               tr.entry_slip_bp = roundTo(((tr.side === "long" ? tr.entry_price - tr.decision_price : tr.decision_price - tr.entry_price) / tr.decision_price) * 10000, 2);
@@ -740,6 +746,15 @@ export class Engine {
   }
 
   async start(): Promise<void> {
+    const rateCeiling = this.s.model_spec.maxRph;
+    if (rateCeiling != null && this.s.kairos_max_requests_per_hour > rateCeiling) {
+      this.recordDiagnostic(
+        "model",
+        "warn",
+        `Model budget ${this.s.kairos_max_requests_per_hour}/h is above the ~${rateCeiling}/h that the ${this.s.model_spec.label} free tier can sustain; expect 429 errors unless the key is paid.`
+      );
+    }
+
     this.feed.warmup().then(() => {
       for (const sym of this.s.symbols) this.updatePreview(sym);
       this.recordEvent("info", "warmup", `Warmed up historical bars for ${this.s.symbols.length} symbols`);
@@ -863,11 +878,12 @@ export class Engine {
               t.status = "closed";
               t.closed_ts = closedMatch.updated_ms / 1000;
               t.exit_price = closedMatch.exit_price || t.decision_price;
-              t.fees = roundTo((closedMatch.open_fee || 0) + (closedMatch.close_fee || 0), 4);
+              // Keep the entry fee recorded at open; the exchange row only carries the exit leg.
+              t.fees = roundTo((t.entry_fee ?? t.fees ?? 0) + (closedMatch.close_fee || 0), 4);
               t.exit_fills = closedMatch.fill_count || 1;
               t.pnl_usdt = roundTo(closedMatch.closed_pnl, 4);
               t.realized_pnl = t.pnl_usdt;
-              t.r_multiple = t.risk_usd > 0 ? roundTo(t.pnl_usdt / t.risk_usd, 3) : null;
+              t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
               t.r_mult = t.r_multiple;
               t.close_reason = "exchange";
             } else {
@@ -887,18 +903,25 @@ export class Engine {
 
       if (!livePos || livePos.size <= 0) {
         // Position no longer open on Binance: reconcile from realized closed trades — NEVER reopen
-        const row = closedRows.find((r: any) => r.symbol === t.symbol && r.updated_ms >= t.opened_ts * 1000 - 15_000);
+        const byOrder = (r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id);
+        const row =
+          closedRows.find(byOrder) ||
+          closedRows.find((r: any) => r.symbol === t.symbol && r.updated_ms >= t.opened_ts * 1000 - 15_000);
         const lastPx = Number(this.store.state[t.symbol]?.ticker?.lastPrice || t.entry_price || t.decision_price);
         t.status = "closed";
         t.closed_ts = row?.updated_ms ? row.updated_ms / 1000 : now;
         t.exit_price = row?.exit_price || lastPx;
-        t.fees = row ? roundTo((row.open_fee || 0) + (row.close_fee || 0), 4) : t.fees;
+        t.fees = row ? roundTo((t.entry_fee ?? t.fees ?? 0) + (row.close_fee || 0), 4) : t.fees;
         t.exit_fills = row?.fill_count || 1;
         t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : t.pnl_usdt ?? 0;
         t.realized_pnl = t.pnl_usdt;
-        t.r_multiple = t.risk_usd > 0 ? roundTo(t.pnl_usdt / t.risk_usd, 3) : null;
+        t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
         t.r_mult = t.r_multiple;
-        if (t.tp_price && t.exit_price && Math.abs(t.exit_price - t.tp_price) / t.tp_price < 0.002) {
+        if (row && row.order_id && t.tp_order_id && row.order_id === t.tp_order_id) {
+          t.close_reason = "target";
+        } else if (row && row.order_id && t.sl_order_id && row.order_id === t.sl_order_id) {
+          t.close_reason = "stop";
+        } else if (t.tp_price && t.exit_price && Math.abs(t.exit_price - t.tp_price) / t.tp_price < 0.002) {
           t.close_reason = "target";
         } else if (t.sl_price && t.exit_price && Math.abs(t.exit_price - t.sl_price) / t.sl_price < 0.002) {
           t.close_reason = "stop";
@@ -998,12 +1021,28 @@ export class Engine {
     }
 
     // Detect orphaned exchange positions not tracked by any open/opening local trade
+    this.externalPositions = [];
     for (const pos of positions) {
       const tracked = this.trades.some((t) => t.symbol === pos.symbol && (t.status === "open" || t.status === "opening"));
-      if (!tracked) {
-        const msg = `Orphaned exchange position on ${pos.symbol} (${pos.side} ${pos.size} @ ${pos.entry_price})`;
-        discrepancies.push(msg);
+      if (tracked) continue;
+      const msg = `Exchange position on ${pos.symbol} (${pos.side} ${pos.size} @ ${pos.entry_price}) is not managed by the bot`;
+      this.externalPositions.push({
+        symbol: pos.symbol,
+        side: pos.side,
+        size: pos.size,
+        entry: pos.entry_price,
+        mark: pos.mark_price,
+        upnl: pos.unrealised_pnl,
+      });
+      const hasStop = Boolean(pos.stop_loss);
+      if (!hasStop || this.reconciliationPending) {
+        // No stop of its own, or no local record at startup: halt until it is explained.
+        const critical = `Orphaned exchange position on ${pos.symbol} (${pos.side} ${pos.size} @ ${pos.entry_price})`;
+        discrepancies.push(critical);
         this.recordDiagnostic("reconciliation", "critical", msg, pos.symbol);
+      } else {
+        // Opened by hand and protected by its own stop: show it, never trade or manage it, keep running.
+        this.recordDiagnostic("reconciliation", "warn", `${msg}; it has its own stop and will not be traded or managed`, pos.symbol);
       }
     }
 
@@ -1072,6 +1111,7 @@ export class Engine {
           sl_order_id: p.sl_order_id || null,
           tp_order_id: p.tp_order_id || null,
         })),
+        external_positions: this.externalPositions,
         open_orders: openOrders.length,
         last_sync: Date.now() / 1000,
         private_stream: this.privateStreamConnected,
@@ -1094,8 +1134,10 @@ export class Engine {
     const client = this.makePrivateClient(key, secret, spec);
     const wallet = await client.getWalletBalance();
     this.s.binance_keys[venue] = [key, secret];
-    const kEnv = `BINANCE_${venue.toUpperCase().replace("-", "_")}_API_KEY`;
-    const sEnv = `BINANCE_${venue.toUpperCase().replace("-", "_")}_API_SECRET`;
+    // Names come from config.ts, which is also what Settings reads on restart.
+    const names = binanceKeyEnvNames(venue);
+    const kEnv = names.key;
+    const sEnv = names.secret;
     saveEnv({ [kEnv]: key, [sEnv]: secret });
     const active = venue === this.s.venue;
     if (active) {
@@ -1953,6 +1995,7 @@ export class Engine {
       } else if (!isResting && tr.fees === 0) {
         tr.fees = roundTo(execQty * fillRef * (this.s.taker_fee_bp / 10000), 4);
       }
+      tr.entry_fee = tr.fees;
       tr.entry_slip_bp = roundTo(((dec.action === "long" ? fillRef - dec.price : dec.price - fillRef) / dec.price) * 10000, 2);
       tr.sl_order_id = slOrderId;
       tr.tp_order_id = tpOrderId;
@@ -1970,13 +2013,7 @@ export class Engine {
       this.emit("event", this.recordEvent("trade", "trade_open", `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} (${execQty}) @ ${fillRef}`, dec.symbol));
 
       if (isResting) {
-        const timer = setTimeout(() => {
-          this.makerTimers.delete(tr.id);
-          this.reconcileMakerEntry(tr).catch((err) => {
-            this.recordDiagnostic("order", "error", `Maker reconciliation error for ${tr.symbol}: ${String(err?.message || err)}`, tr.symbol);
-          });
-        }, Math.max(3, this.s.maker_wait_s) * 1000);
-        this.makerTimers.set(tr.id, timer);
+        this.watchMakerFill(tr);
       }
 
       await this.syncAccount();
@@ -1986,6 +2023,38 @@ export class Engine {
       this.recordDiagnostic("order", "error", `${dec.symbol} order failed: ${msg}`, dec.symbol);
       this.emit("event", this.recordEvent("error", "order_error", `${dec.symbol}: ${msg}`, dec.symbol));
     }
+  }
+
+  /**
+   * Wait for a resting maker entry. Poll every second so a fill gets its protective
+   * SL/TP long before the maker_wait_s timeout, instead of staying unprotected.
+   */
+  private watchMakerFill(tr: TradeRecord): void {
+    const deadline = Date.now() + Math.max(3, this.s.maker_wait_s) * 1000;
+    const finish = () => {
+      const timer = this.makerTimers.get(tr.id);
+      if (timer) clearTimeout(timer);
+      this.makerTimers.delete(tr.id);
+      this.reconcileMakerEntry(tr).catch((err) => {
+        this.recordDiagnostic("order", "error", `Maker reconciliation error for ${tr.symbol}: ${String(err?.message || err)}`, tr.symbol);
+      });
+    };
+    const tick = async () => {
+      if (tr.status !== "opening" || !this.privateClient) return;
+      let filled = false;
+      try {
+        const positions = await this.privateClient.getPositions(false);
+        filled = positions.some((p: any) => p.symbol === tr.symbol && p.size > 0);
+      } catch {
+        // network hiccup: try again on the next tick
+      }
+      if (filled || Date.now() >= deadline) {
+        finish();
+        return;
+      }
+      this.makerTimers.set(tr.id, setTimeout(tick, 1000));
+    };
+    this.makerTimers.set(tr.id, setTimeout(tick, 1000));
   }
 
   private async reconcileMakerEntry(tr: TradeRecord) {
@@ -2008,6 +2077,7 @@ export class Engine {
         if (!tr.fees) {
           tr.fees = roundTo(tr.notional * (this.s.maker_fee_bp / 10000), 4);
         }
+        tr.entry_fee = tr.fees;
         tr.entry_wait_ms = this.s.maker_wait_s * 1000;
         tr.reconciled = true;
         if (!livePos.stop_loss || !livePos.take_profit) {
@@ -2064,6 +2134,7 @@ export class Engine {
             tr.fees = roundTo(tr.notional * (this.s.taker_fee_bp / 10000), 4);
             tr.entry_wait_ms = this.s.maker_wait_s * 1000;
             tr.entry_slip_bp = roundTo(((tr.side === "long" ? fillPx - tr.decision_price : tr.decision_price - fillPx) / tr.decision_price) * 10000, 2);
+            tr.entry_fee = tr.fees;
             tr.reconciled = true;
             const prot = await this.privateClient.placeProtectiveOrders({
               symbol: tr.symbol,
@@ -2184,6 +2255,7 @@ export class Engine {
       const filters = this.getInstrumentFilters(tr.symbol);
       let remQty = pos.size;
       let fills = 0;
+      const exitOrderIds: string[] = [];
 
       if (this.s.exit_mode === "managed") {
         const stepBp = Math.max(1, this.s.exit_chase_step_bp);
@@ -2198,7 +2270,7 @@ export class Engine {
           const limitPx = roundStep(closeSide === "Sell" ? basePx * (1 - slip) : basePx * (1 + slip), filters.tickSize, "nearest");
           const qStr = formatStep(remQty, filters.qtyStep, "floor");
           if (Number(qStr) < filters.minQty) break;
-          await this.privateClient
+          const chaseRes = await this.privateClient
             .placeOrder(
               {
                 symbol: tr.symbol,
@@ -2215,7 +2287,9 @@ export class Engine {
             )
             .catch((err) => {
               this.recordDiagnostic("order", "warn", `Managed IOC close attempt on ${tr.symbol} failed: ${String(err?.message || err)}`, tr.symbol);
+              return null;
             });
+          if (chaseRes?.order_id) exitOrderIds.push(chaseRes.order_id);
           fills++;
           await new Promise((r) => setTimeout(r, 250));
           const updated = (await this.privateClient.getPositions(false)).find((p: any) => p.symbol === tr.symbol && p.side === pos.side);
@@ -2226,6 +2300,7 @@ export class Engine {
 
       if (remQty > 0) {
         const clsRes = await this.privateClient.closePositionMarket(tr.symbol, filters, generateClientOrderId(`cb_mk${tr.id}`), pos.side);
+        if (clsRes.order?.order_id) exitOrderIds.push(clsRes.order.order_id);
         fills++;
         remQty = clsRes.remainingSize;
       }
@@ -2249,7 +2324,10 @@ export class Engine {
         }
       }
       const closedRows = await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => []);
-      const row = closedRows.find((r: any) => r.updated_ms >= tr.opened_ts * 1000 - 15_000);
+      // Match the exit by order id first; time is only a fallback (two trades on one symbol overlap in time).
+      const row =
+        closedRows.find((r: any) => exitOrderIds.includes(String(r.order_id))) ||
+        closedRows.find((r: any) => r.updated_ms >= tr.opened_ts * 1000 - 15_000);
 
       const exitPx = row?.exit_price || Number(this.store.state[tr.symbol]?.ticker?.lastPrice || pos.mark_price);
       const refExit = reason === "stop" && tr.sl_price ? tr.sl_price : pos.mark_price || exitPx;
@@ -2264,8 +2342,10 @@ export class Engine {
       }
       tr.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
       tr.realized_pnl = tr.pnl_usdt;
-      tr.fees = row ? roundTo((tr.fees || 0) + (row.close_fee || 0), 4) : roundTo(tr.fees + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-      tr.r_multiple = tr.risk_usd > 0 ? roundTo(tr.pnl_usdt / tr.risk_usd, 3) : null;
+      tr.fees = row
+        ? roundTo((tr.entry_fee ?? 0) + (row.close_fee || 0), 4)
+        : roundTo((tr.entry_fee ?? tr.fees) + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+      tr.r_multiple = tr.risk_usd > 0 ? roundTo((tr.pnl_usdt - tr.fees) / tr.risk_usd, 3) : null;
       tr.r_mult = tr.r_multiple;
 
       this.validationEpoch++;
@@ -2317,8 +2397,10 @@ export class Engine {
         t.exit_price = exitPx;
         t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
         t.realized_pnl = t.pnl_usdt;
-        t.fees = row ? roundTo((t.fees || 0) + (row.close_fee || 0), 4) : roundTo(t.fees + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-        t.r_multiple = t.risk_usd > 0 ? roundTo(t.pnl_usdt / t.risk_usd, 3) : null;
+        t.fees = row
+          ? roundTo((t.entry_fee ?? 0) + (row.close_fee || 0), 4)
+          : roundTo((t.entry_fee ?? t.fees) + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+        t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
         t.r_mult = t.r_multiple;
         t.exit_fills = row?.fill_count || 1;
         t.reconciled = true;
@@ -2509,9 +2591,18 @@ export class Engine {
       const longR = (lb === "target_first" ? rr : lb === "stop_first" ? -1 : (endPx / entry - 1) / sl) - costOf(lb);
       const shortR = (sb === "target_first" ? rr : sb === "stop_first" ? -1 : (1 - endPx / entry) / sl) - costOf(sb);
 
+      // Mean reversion: did the price end closer to the 1h EMA20 than it started?
+      const ema1hPct = Number((d.state_json as any)?.trend_by_timeframe?.["1h"]?.price_vs_ema20_pct);
+      let meanReversion: boolean | null = null;
+      if (Number.isFinite(ema1hPct)) {
+        const emaPx = entry / (1 + ema1hPct / 100);
+        if (emaPx > 0) meanReversion = Math.abs(endPx - emaPx) < Math.abs(entry - emaPx);
+      }
+
       d.label_json = {
         long_bracket: lb,
         short_bracket: sb,
+        mean_reversion: meanReversion,
         long: { outcome: lb },
         short: { outcome: sb },
         direction: endPx > entry,
@@ -2554,7 +2645,7 @@ export class Engine {
     return ind;
   }
 
-  private fitWeightFor(ind: DecisionRecord[], kind: "bracket" | "direction" | "big_move"): { bestW: number; brierModel: number | null; brierBase: number | null; skill: number | null; n: number } {
+  private fitWeightFor(ind: DecisionRecord[], kind: "bracket" | "direction" | "big_move" | "return_distribution"): { bestW: number; brierModel: number | null; brierBase: number | null; skill: number | null; n: number } {
     const brierVec = (vec: number[], k: number) => vec.reduce((s, x, i) => s + (x - (i === k ? 1 : 0)) ** 2, 0);
     const items: { mod: number[]; base: number[]; k: number }[] = [];
     for (const d of ind) {
@@ -2580,6 +2671,13 @@ export class Engine {
         const y = d.label_json?.big_move;
         if (typeof p === "number" && typeof b === "number" && typeof y === "boolean") {
           items.push({ mod: [p, 1 - p], base: [b, 1 - b], k: y ? 0 : 1 });
+        }
+      } else if (kind === "return_distribution") {
+        const p = d.parsed_json?.return_distribution?.probs;
+        const b = d.decision_json?.meta?.base_rates?.return_distribution;
+        const k = d.label_json?.return_bin;
+        if (p && b && typeof k === "number" && k >= 0 && k < RETURN_BIN_IDS.length) {
+          items.push({ mod: RETURN_BIN_IDS.map((id) => p[id] ?? 0), base: RETURN_BIN_IDS.map((id) => b[id] ?? 0), k });
         }
       }
     }
@@ -2618,7 +2716,7 @@ export class Engine {
   fitCalibrator(): void {
     const scope = this.decisions.filter((d) => d.model_provider === this.s.model_provider && d.decision_tf === this.s.decision_tf);
     const ind = this.independentWindows(scope);
-    const groups = ["bracket", "direction", "big_move"] as const;
+    const groups = ["bracket", "direction", "big_move", "return_distribution"] as const;
     let anyFitted = false;
     const report: Record<string, any> = {};
     for (const g of groups) {
@@ -2925,14 +3023,25 @@ export class Engine {
           try {
             const { raw } = await this.callKairosSystemOne(histState, qs);
             const { parsed } = parseSystemOneResponse(raw, qs);
-            const pUp = parsed.direction?.p ?? 0.5;
+            // Use the same mirror averaging as a live decision, so the two are comparable.
+            let used = parsed;
+            if (this.s.symmetrize && this.budget.take()) {
+              try {
+                const { raw: mRaw } = await this.callKairosSystemOne(mirrorState(histState as Record<string, any>), qs);
+                const { parsed: mParsed } = parseSystemOneResponse(mRaw, qs);
+                used = symmetrizeParsed(parsed, mParsed);
+              } catch {
+                // keep the unsymmetrized reading
+              }
+            }
+            const pUp = used.direction?.p ?? 0.5;
             const mids = binMidpointsR(slBp, tpBp);
-            const expMove = parsed.return_distribution?.probs
-              ? RETURN_BIN_IDS.reduce((acc, id, i) => acc + (parsed.return_distribution!.probs![id] ?? 0) * mids[i], 0)
+            const expMove = used.return_distribution?.probs
+              ? RETURN_BIN_IDS.reduce((acc, id, i) => acc + (used.return_distribution!.probs![id] ?? 0) * mids[i], 0)
               : null;
             const reading = this.buildReadingObject(
               symbol, tf, bar.t, bar.t / 1000, bar.c, roundTo(slBp, 1), horizonMin, pUp, expMove,
-              parsed.mean_reversion?.p ?? null, null, parsed.return_distribution?.probs, true
+              used.mean_reversion?.p ?? null, null, used.return_distribution?.probs, true
             );
             // Score realized return from subsequent closed bars if enough future bars already exist
             const endIdx = idx + brk.horizon_bars;
@@ -3003,16 +3112,18 @@ export class Engine {
     const closed = trades.filter((t) => t.status === "closed");
     const pnls = closed.map((t) => t.pnl_usdt || 0);
     const rs = closed.map((t) => t.r_multiple).filter((x): x is number => typeof x === "number");
-    const wins = pnls.filter((p) => p > 0);
-    const losses = pnls.filter((p) => p < 0);
-    const netPnl = pnls.reduce((a, b) => a + b, 0);
-    const fees = closed.reduce((a, t) => a + t.fees, 0);
+    const pnlsNet = closed.map((t) => (t.pnl_usdt || 0) - (t.fees || 0));
+    const wins = pnlsNet.filter((p) => p > 0);
+    const losses = pnlsNet.filter((p) => p < 0);
+    const grossPnl = pnls.reduce((a, b) => a + b, 0);
+    const fees = closed.reduce((a, t) => a + (t.fees || 0), 0);
+    const netPnl = grossPnl - fees;
 
     // Max drawdown + chronological equity curve
     let cum = 0, peak = 0, maxDd = 0;
     const sortedClosed = [...closed].sort((a, b) => (a.closed_ts || a.opened_ts || 0) - (b.closed_ts || b.opened_ts || 0));
     const equityCurve = sortedClosed.map((t) => {
-      const pnl = t.pnl_usdt || 0;
+      const pnl = (t.pnl_usdt || 0) - (t.fees || 0);
       cum += pnl;
       peak = Math.max(peak, cum);
       const dd = peak - cum;
@@ -3041,13 +3152,14 @@ export class Engine {
       const m = t.mode || "strict";
       if (!byMode[m]) byMode[m] = { n: 0, pnl: 0, wins: 0, win_rate: 0 };
       byMode[m].n++;
-      byMode[m].pnl = roundTo(byMode[m].pnl + (t.pnl_usdt || 0), 2);
-      if ((t.pnl_usdt || 0) > 0) byMode[m].wins++;
+      const tNet = (t.pnl_usdt || 0) - (t.fees || 0);
+      byMode[m].pnl = roundTo(byMode[m].pnl + tNet, 2);
+      if (tNet > 0) byMode[m].wins++;
       byMode[m].win_rate = roundTo(byMode[m].wins / byMode[m].n, 3);
       if (!bySide[t.side]) bySide[t.side] = { n: 0, pnl: 0, wins: 0 };
       bySide[t.side].n++;
-      bySide[t.side].pnl = roundTo(bySide[t.side].pnl + (t.pnl_usdt || 0), 2);
-      if ((t.pnl_usdt || 0) > 0) bySide[t.side].wins++;
+      bySide[t.side].pnl = roundTo(bySide[t.side].pnl + tNet, 2);
+      if (tNet > 0) bySide[t.side].wins++;
     }
 
     const entrySlips = trades.map((t) => t.entry_slip_bp).filter((x): x is number => typeof x === "number");
@@ -3106,7 +3218,7 @@ export class Engine {
       const acts: number[] = [];
       for (const d of lab) {
         const p = d.parsed_json?.[q]?.p;
-        const actual = q === "mean_reversion" ? d.label_json?.direction : d.label_json?.[q];
+        const actual = d.label_json?.[q];
         const base = q === "direction" ? d.decision_json?.meta?.base_rates?.direction_up : q === "big_move" ? d.decision_json?.meta?.base_rates?.big_move : 0.5;
         if (typeof p !== "number" || typeof actual !== "boolean") continue;
         const y = actual ? 1 : 0;
@@ -3267,7 +3379,8 @@ export class Engine {
       const sDecs = okDecs.filter((d) => d.symbol === sym);
       const sLab = lab.filter((d) => d.symbol === sym);
       const sClosed = closed.filter((t) => t.symbol === sym);
-      const sPnl = sClosed.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
+      const sGross = sClosed.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
+      const sFees = sClosed.reduce((a, t) => a + (t.fees || 0), 0);
       const sWins = sClosed.filter((t) => (t.pnl_usdt || 0) > 0).length;
       const calcSymSkill = (q: "long_bracket" | "short_bracket") => {
         let bm = 0, bb = 0, cnt = 0;
@@ -3296,7 +3409,8 @@ export class Engine {
         skill_short: calcSymSkill("short_bracket"),
         trades: sClosed.length,
         win_rate: sClosed.length ? roundTo(sWins / sClosed.length, 3) : null,
-        net_pnl_usdt: roundTo(sPnl, 2),
+        gross_pnl_usdt: roundTo(sGross, 2),
+        net_pnl_usdt: roundTo(sGross - sFees, 2),
       };
     });
 
@@ -3329,7 +3443,7 @@ export class Engine {
     }
     if (closed.length > 0) {
       observations.push(
-        `Trading: ${closed.length} closed trade${closed.length === 1 ? "" : "s"} · net ${netPnl >= 0 ? "+" : ""}${roundTo(netPnl, 2)} USDT · win ${Math.round((wins.length / closed.length) * 100)}%.`
+        `Trading: ${closed.length} closed trade${closed.length === 1 ? "" : "s"} · net after fees ${netPnl >= 0 ? "+" : ""}${roundTo(netPnl, 2)} USDT (gross ${roundTo(grossPnl, 2)}, fees ${roundTo(fees, 2)}) · win ${Math.round((wins.length / closed.length) * 100)}%.`
       );
     }
 
@@ -3357,6 +3471,7 @@ export class Engine {
       per_symbol: perSymbolSummary,
       trading: {
         closed: closed.length,
+        gross_pnl_usdt: roundTo(grossPnl, 2),
         net_pnl_usdt: roundTo(netPnl, 2),
         fees_usdt: roundTo(fees, 2),
         win_rate: closed.length ? roundTo(wins.length / closed.length, 3) : null,

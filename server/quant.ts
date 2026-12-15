@@ -11,7 +11,7 @@ export const TF_LABEL: Record<string, string> = {
 
 export const BRACKET_IDS = ["target_first", "stop_first", "neither"];
 export const RETURN_BIN_IDS = ["huge_down", "big_down", "small_down", "flat", "small_up", "big_up", "huge_up"];
-export const REGIME_IDS = ["uptrend", "downtrend", "range", "volatile_chop"];
+export const REGIME_IDS = ["trend_up/normal_vol", "trend_down/normal_vol", "range/low_vol"];
 
 export function normalizeProbs<T extends string>(raw: Record<string, number>, keys: readonly T[]): Record<T, number> {
   const out = {} as Record<T, number>;
@@ -291,21 +291,15 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
 }
 
 export function computeCosts(s: Settings) {
-  if (!s.cost_realism) {
-    return {
-      entry_bp: 0,
-      target_bp: 0,
-      stop_bp: 0,
-      neither_bp: 0,
-      round_trip_bp: 0,
-    };
-  }
+  // Fees are always charged: a zero-cost EV is always too optimistic.
+  // CTB_COST_REALISM=0 only drops the slippage allowances, which are estimates.
+  const slip = s.cost_realism;
   const entryFee = s.entry_mode === "maker" ? s.maker_fee_bp : s.taker_fee_bp;
-  const entrySlip = s.entry_mode === "maker" ? 0 : s.slippage_bp;
+  const entrySlip = s.entry_mode === "maker" ? 0 : slip ? s.slippage_bp : 0;
   const entryCost = entryFee + entrySlip;
   const targetExit = s.maker_fee_bp;
-  const stopExit = s.taker_fee_bp + s.stop_slip_bp;
-  const timeExit = s.taker_fee_bp + s.time_exit_slip_bp;
+  const stopExit = s.taker_fee_bp + (slip ? s.stop_slip_bp : 0);
+  const timeExit = s.taker_fee_bp + (slip ? s.time_exit_slip_bp : 0);
   return {
     entry_bp: Math.round(entryCost * 100) / 100,
     target_bp: Math.round((entryCost + targetExit) * 100) / 100,

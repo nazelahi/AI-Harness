@@ -2,6 +2,25 @@ import crypto from "node:crypto";
 import WebSocket from "ws";
 import { redactSecrets } from "./secrets.ts";
 
+/**
+ * Close a socket without an uncaught 'error' event. A socket that is still
+ * connecting emits 'error' when it is terminated, so keep a no-op listener.
+ */
+function hardClose(ws: WebSocket) {
+  try {
+    ws.removeAllListeners();
+    ws.on("error", () => {});
+    ws.terminate?.();
+  } catch {
+    // ignore
+  }
+  try {
+    ws.close();
+  } catch {
+    // ignore
+  }
+}
+
 export class BinanceError extends Error {
   code: number;
   httpStatus?: number;
@@ -1065,13 +1084,7 @@ export class BinancePrivateStream {
     if (this.ws) {
       const old = this.ws;
       this.ws = null;
-      try {
-        old.removeAllListeners();
-        old.terminate?.();
-        old.close();
-      } catch {
-        // ignore
-      }
+      hardClose(old);
     }
   }
 

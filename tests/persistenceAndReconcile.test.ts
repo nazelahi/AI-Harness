@@ -208,6 +208,9 @@ test("Engine startup reconciliation gates automation, reconciles closed/partial/
 
 test("Engine prevents duplicate bar decisions, skips stale ticker execution, halts on failed killAll, and scores return_distribution validation", async () => {
   const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
   try {
     const s = new Settings();
     s.symbols = ["BTCUSDT"];
@@ -222,6 +225,8 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
     s.require_big_move = false;
 
     const eng = new Engine(s, { persistenceDir: dir });
+    // No random consistency probes: they would add model calls and make the counts flaky.
+    eng.probe_rate = 0;
     const st = eng.store.get("BTCUSDT");
     const t0 = Date.now() - 210 * 300_000;
     for (let i = 0; i < 200; i++) {
@@ -302,6 +307,8 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
     // Test computeMetrics empty spearman null-safety, pending labels ETA, and filtered renderReport
     const dir2 = makeTempDir();
     try {
+      process.env.CALIBRAIN_DATA_DIR = dir2;
+      closeDb();
       const unlabelledEng = new Engine(s, { persistenceDir: dir2 });
       const emptyMetrics = unlabelledEng.computeMetrics({});
       assert.equal(emptyMetrics.edge.spearman_ev_vs_realised_r, null);
@@ -494,9 +501,14 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
       const expectedGrossR = Math.round(((0.5 + valAll.edge_vs_cost.model_side_all_bars.cost_bp / 50 + (0.5 + valAll.edge_vs_cost.model_side_all_bars.cost_bp / 100)) / 2) * 1000) / 1000;
       assert.equal(valAll.edge_vs_cost.model_side_all_bars.gross_edge_r, expectedGrossR);
     } finally {
+      closeDb();
+      process.env.CALIBRAIN_DATA_DIR = dir;
       fs.rmSync(dir2, { recursive: true, force: true });
     }
   } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -535,6 +547,9 @@ test("Settings restores persisted symbols from DB and SecretVault loads encrypte
 
 test("Engine.executeSignal serializes concurrent entries and prevents false orphan halts during provisional opening", async () => {
   const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
   try {
     const s = new Settings();
     s.venue = "binance";
@@ -642,6 +657,9 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
     // Second concurrent entry saw max_positions=1 after serialized mutex wait and did NOT place a second order
     assert.equal(placeCalls, 1);
   } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

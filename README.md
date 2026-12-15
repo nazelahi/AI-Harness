@@ -1,626 +1,222 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/calibrain-harness-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/brand/calibrain-harness-logo-light.svg">
-    <img alt="Calibrain Harness" src="docs/brand/calibrain-harness-logo-light.svg" width="420">
-  </picture>
-</p>
+# AI Harness (Calibrain Harness)
 
-<p align="center">
-  <b>A forward-testing harness for trading with fast classification models: plug a model in, run it on live perpetual markets, and find out honestly whether it has an edge.</b>
-</p>
-
-<p align="center">
-  <a href="https://github.com/zadescoxp/calibrain-harness/releases/latest"><img alt="latest release" src="https://img.shields.io/github/v/release/zadescoxp/calibrain-harness?style=flat-square&color=ff8a1f&label=release"></a>
-  <a href="https://github.com/zadescoxp/calibrain-harness/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/zadescoxp/calibrain-harness/total?style=flat-square&color=3a3a3a"></a>
-  <img alt="platforms: macOS | Windows" src="https://img.shields.io/badge/desktop-macOS%20%7C%20Windows-3a3a3a?style=flat-square">
-  <img alt="venues: Bybit Demo | Testnet" src="https://img.shields.io/badge/venues-Bybit%20Demo%20%7C%20Testnet-3a3a3a?style=flat-square">
-  <img alt="models: Kairos | Jev" src="https://img.shields.io/badge/models-Kairos%20%7C%20Jev-3a3a3a?style=flat-square">
-  <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-3a3a3a?style=flat-square"></a>
-</p>
-
-<p align="center">
-  <a href="https://zadescoxp.github.io/calibrain-harness/"><b>Website</b></a> ·
-  <a href="#download"><b>Download</b></a> ·
-  <a href="#quick-start"><b>Run from source</b></a> ·
-  <a href="#using-the-terminal"><b>Using the terminal</b></a> ·
-  <a href="#how-it-works"><b>How it works</b></a> ·
-  <a href="#evaluation"><b>Evaluation</b></a> ·
-  <a href="#safety"><b>Safety</b></a>
-</p>
+A forward-testing harness for trading with a fast classification model. It asks the model a fixed set of
+answerable questions on each closed bar of Binance USDⓈ-M perpetual futures, turns the answers into
+expected value in code, and trades only what clears the gates. Every answer is scored against what the
+market did, traded or not.
 
 > [!WARNING]
-> **Demo accounts only.** Orders go to **Bybit Demo Trading** or the **Bybit Testnet**; both hosts are
-> hard-coded and there is no real-money venue or switch. The project is under active development, so
-> interfaces and defaults change between releases. Nothing here is financial advice.
+> **Testnet by default. Live trading is possible and is your own risk.**
+> The default venue is the Binance Futures **testnet**. Switching to live Binance Futures, and enabling
+> live automation, both need an explicit confirmation phrase in the UI or the API. Nothing here is
+> financial advice. This is research software.
 
-<p align="center">
-  <a href="docs/media/calibrain-harness-demo.mp4"><img alt="Calibrain Harness terminal demo (click for the full video)" src="docs/media/calibrain-harness-demo.gif" width="880"></a>
-  <br><sub>Live terminal: monitor, Kairos signals, evaluation and news. <a href="docs/media/calibrain-harness-demo.mp4">Watch the full 1-minute video</a>.</sub>
-</p>
+## Stack
 
-## Download
+| Part | What it uses |
+|---|---|
+| Server | Node.js + TypeScript, Express 4, `ws` WebSocket, SSE |
+| UI | React 19, Vite 8, Tailwind v4, `lightweight-charts`, `three` |
+| Market data | Binance USDⓈ-M Futures public REST + WebSocket (`server/binancePublic.ts`) |
+| Orders | Binance Futures signed REST + user data stream (`server/binancePrivate.ts`) |
+| Model | Google Gemini via `@google/genai`, JSON schema output (`server/modelClient.ts`) |
+| Storage | Node built-in SQLite (`node:sqlite`) + a JSON state file + an AES-256-GCM key vault |
+| Desktop | Electron shell (`electron/main.ts`), electron-builder |
 
-The desktop app is the easiest way in: no Python, Node or config files. Install it, open it, and paste your
-keys into **KEYS**.
+## Requirements
 
-<table>
-  <tr>
-    <th align="left">Platform</th>
-    <th align="left">Download</th>
-    <th align="left">Notes</th>
-  </tr>
-  <tr>
-    <td><b>macOS</b> · Apple Silicon (M1–M4)</td>
-    <td><a href="https://github.com/zadescoxp/calibrain-harness/releases/latest/download/Calibrain-Harness-mac-arm64.dmg"><img alt="Download for macOS Apple Silicon" src="https://img.shields.io/badge/Download-.dmg%20(Apple%20Silicon)-ff8a1f?style=for-the-badge&logo=apple&logoColor=white"></a></td>
-    <td>macOS 11 or later</td>
-  </tr>
-  <tr>
-    <td><b>macOS</b> · Intel</td>
-    <td><a href="https://github.com/zadescoxp/calibrain-harness/releases/latest/download/Calibrain-Harness-mac-x64.dmg"><img alt="Download for macOS Intel" src="https://img.shields.io/badge/Download-.dmg%20(Intel)-ff8a1f?style=for-the-badge&logo=apple&logoColor=white"></a></td>
-    <td>macOS 11 or later</td>
-  </tr>
-  <tr>
-    <td><b>Windows</b> · 64-bit</td>
-    <td><a href="https://github.com/zadescoxp/calibrain-harness/releases/latest/download/Calibrain-Harness-win-x64.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-.exe%20installer-ff8a1f?style=for-the-badge&logo=windows&logoColor=white"></a></td>
-    <td>Windows 10 / 11, per-user install, no admin rights</td>
-  </tr>
-</table>
-
-All versions and checksums are on the [releases page](https://github.com/zadescoxp/calibrain-harness/releases). Not sure which Mac you have?
-Apple menu › **About This Mac**: "Chip: Apple M…" means Apple Silicon.
-
-**First launch.** The builds are not code-signed yet, so the OS asks once:
-
-- **macOS:** open the `.dmg` and drag the app to **Applications**. The first time, right-click the app ›
-  **Open** › **Open** (or System Settings › Privacy & Security › **Open Anyway**).
-- **Windows:** if SmartScreen appears, click **More info** › **Run anyway**.
-
-**Then, in the app:**
-
-1. Type **KEYS** (or click it in the command bar) and paste a **Kairos** or **Jev** key, plus your
-   **Bybit Demo Trading** keys (bybit.com › switch to Demo Trading › avatar › API; read + trade, no withdrawals).
-2. Watch the signals in observe-only mode. Switch on **AUTO-TRADE** when you want the bot to place demo orders.
-3. Keys and data stay on your computer, in a private per-user folder (**File › Open Data Folder**). Keys are never
-   logged or shown again; the app only displays their last four characters.
-
-## What it is
-
-Calibrain Harness connects a **high-speed classification model** to perpetual futures and treats every answer
-as a forecast that will be checked. On each closed bar it asks the model a small set of
-**labellable questions** ("which is touched first in the next 2 h: +1.0% or −0.6%?"), turns the
-probabilities into expected value in code, trades the ones that clear the gates on Bybit Demo Trading or Testnet
-(long and short, with protected stops and targets), and then scores **every** prediction against
-what the market actually did, traded or not.
-
-You get two things: a trading bot, and an honest evaluation of the model behind it.
-
-### Supported models
-
-Calibrain Harness is built for any fast classifier that returns calibrated probabilities over a fixed set
-of options. **Kairos** and **Jev** are supported today; switch between them live with **MODEL** in the
-terminal's function-key bar.
-
-| Model | Provider | Model id | Key | Status |
-|---|---|---|---|---|
-| **Kairos** | DMind via [Minara Cloud](https://minara.cloud) | `DMIND/Kairos` | `KAIROS_API_KEY` | Supported (also powers news_return forecasts) |
-| **Jev** | [TypeSafe](https://docs.typesafe.ai) | `jev-1.14.0` (pinned; override with `CTB_JEV_MODEL`) | `TYPESAFE_API_KEY` | Supported |
-| Other System One style models | | | | Add a `ModelSpec` in `ctb/models.py` |
-
-Both are called the same way (`POST /v1/systemone` with a state and typed questions), so the question
-set, validation, calibration, policy and evaluation are shared. What is kept **per model**: every
-decision is stamped with the model that made it, calibration weights are fitted per model (and per
-trading timeframe), EVAL and reports filter by model, and switching models starts a new run (only
-while the bot is flat), so results never mix two models.
-
-## Features
-
-- **Bloomberg-style terminal.** Next.js front end fed by one WebSocket: candles, order book with
-  depth chart and wall detection, market map, liquidation and block tape, derivatives and flow, the
-  model signal with calibrated vs raw expected value, and a decision blotter with the full request
-  and response for every call.
-- **Multiple models.** Kairos and Jev behind one interface, switchable live, evaluated separately.
-- **Labellable question set** with the instrument's own **base rates** in the state, so the model
-  starts from how often each outcome really happens and is measured against that.
-- **Calibration layer.** Decisions blend the model with the base rates; the weight is fitted on
-  labelled outcomes, so a model that adds nothing stops driving trades.
-- **Exact execution accounting on thin testnet books.** IOC-capped entries, resting take-profits,
-  mainnet-confirmed managed stops with capped IOC exits, and P&L, fees and R summed from every
-  Bybit closed-P&L row.
-- **Evaluation built in.** Brier/RPS skill vs climatology and vs the base rates the model was shown,
-  AUC, reliability diagrams, PIT, EV ranking, repeat and mirror consistency probes, execution
-  quality, and per-run results (Run 1, Run 2, …, Overall).
-- **Safety.** Demo and testnet hosts only (Bybit Demo / Testnet), keys only in `.env`, kill switch, daily loss limit, per-trade,
-  portfolio and same-direction risk caps, venue-divergence gate.
+- Node.js 22.6 or later. Node 24 is what this repo was tested on.
+- npm.
+- A Gemini API key, if you want live decisions.
+- Binance Futures API keys, if you want orders (testnet keys for the default venue).
 
 ## Quick start
 
-Requirements: Python 3.12, Node.js 20+ with npm, a Kairos or Jev API key, and Bybit **Demo Trading** (or **Testnet**) API keys.
-Just want to use it? Grab the [desktop app](#download) instead.
-
 ```bash
-git clone https://github.com/zadescoxp/calibrain-harness.git
-cd calibrain-harness
-
-# 1. Python service (data, model calls, execution, API)
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp .env.example .env   # add keys here, or later in the terminal (KEYS)
-
-# 2. Terminal UI (Next.js): build once into web-next/out
-cd web-next && npm ci && npm run build && cd ..
-
-# 3. Start everything
-.venv/bin/python -m ctb.server
+npm install
+cp .env.example .env      # optional: you can also paste keys in the app
+npm run dev               # tsx server.ts, Vite middleware, http://127.0.0.1:3000
 ```
 
-Open http://127.0.0.1:8800. The Python service serves the built UI, the API and the live `/ws`
-socket from that one address; there is no separate Node process to run.
+Open `http://127.0.0.1:3000`. The server serves the API and the UI from one address, and pushes updates
+on `/ws`.
 
-- **Keys.** Kairos keys come from [minara.cloud](https://minara.cloud) and must belong to a
-  Kairos-enabled group. Jev keys come from the [TypeSafe console](https://console.typesafe.ai/keys).
-  Choose the model with `CTB_MODEL_PROVIDER=kairos|jev` or MODEL in the terminal. Bybit testnet keys come from
-  [testnet.bybit.com → API management](https://testnet.bybit.com/app/user/api-management) with
-  Contract → Orders + Positions and **no withdrawal permission**.
-- **Observe-only first.** The bot starts without placing orders. Decisions are made and scored;
-  switch on **AUTO-TRADE** in the command bar to trade on the demo/testnet venue.
-- **Kill switch.** The KILL button, or `touch KILL` in the project folder: closes bot positions,
-  cancels orders and halts.
+Other scripts:
 
-### Working on the UI
-
-| Task | Command | Notes |
-|---|---|---|
-| Rebuild after pulling or editing UI code | `cd web-next && npm run build` | Reload the page; no server restart needed. |
-| Live-reload development | `cd web-next && npm run dev` | Open http://localhost:3000 with the Python server still running; the dev UI talks to its API and `/ws` on 127.0.0.1:8800. |
-| Type-check | `cd web-next && npx tsc --noEmit` | |
-
-If the UI has not been built yet, http://127.0.0.1:8800 shows a short page with the build command;
-the API and the live socket work either way.
-
-### Tests and smoke checks
-
-```bash
-.venv/bin/python -m pytest -q tests                       # unit tests (no network)
-.venv/bin/python scripts/kairos_smoke.py SOLUSDT          # one real request to the active model + validation
-.venv/bin/python scripts/kairos_smoke.py SOLUSDT --model jev   # same, against a specific model
-.venv/bin/python scripts/testnet_smoke.py SOLUSDT long    # min-size testnet open -> verify stop -> close
-```
-
-## Desktop app (macOS and Windows)
-
-The same terminal ships as a desktop app (see [Download](#download)). This section covers how it works and how
-to build it.
-
-**How it is built.** An [Electron](https://www.electronjs.org/) shell (`desktop/`) wraps the existing UI
-and a copy of the Python service frozen with [PyInstaller](https://pyinstaller.org/), so no Python is needed on
-the user's machine. Electron was chosen over Tauri because its Chromium renders the UI exactly as the browser
-workflow does, Node's `child_process` gives full control of the backend process on both OSes, and
-electron-builder handles DMG/NSIS, signing and notarization, with no Rust toolchain needed. The cost is size:
-about 130 MB per installer.
-
-**What the app does**
-
-- Starts the service on `127.0.0.1` on its own port (18800 by default; if that port is taken it picks a
-  free one and remembers it), waits for `/api/health` to answer from its own child process, then shows the UI
-  in a dark native window (minimum size 720×480). A start-up screen shows progress and, if the engine fails,
-  the last log lines with RESTART / OPEN LOG FOLDER / QUIT.
-- Keeps state in a per-user folder, never inside the app bundle. The folder is owner-only and opens from
-  **File › Open Data Folder**. On first run it gets a `.env` with `CTB_VENUE=demo`.
-  - macOS: `~/Library/Application Support/Calibrain Harness/harness/`
-  - Windows: `%APPDATA%\Calibrain Harness\harness\`
-
-  It holds `.env` (keys and settings: mode 0600 on macOS; on Windows the per-user ACL of `%APPDATA%` applies), `data/ctb.db`, `KILL` and `logs/backend.log`. Keys
-  exported in the shell that launched the app are ignored, so this `.env` is the only source of keys.
-- Owns the backend's lifetime: the backend's stdin is a lifeline. Quitting closes it, the service stops
-  cleanly (well under a second) and is force-killed after 8 s if it hangs. If the app itself crashes or is
-  killed, the pipe closes and the backend exits on its own, so no orphan process is left. Venue and symbol
-  changes that restart the service exit with code 75 and the app starts it again on the same port; the page
-  reconnects by itself.
-- Single instance (two engines must not share one database and Bybit account). Links open in the default
-  browser, and nothing but the local service loads in the window. **File › Open in Browser** opens the same
-  terminal in a browser tab.
-
-The backend learns all this from environment variables the app sets: `CTB_HOME` (state folder),
-`CTB_UI_DIR` (bundled UI), `CTB_PORT`, and `CTB_SUPERVISED=1` (stdin lifeline, exit-code restarts). Without
-them, `python -m ctb.server` behaves exactly as before.
-
-### Building it
-
-```bash
-cd desktop
-npm ci
-npm run dist:mac        # builds web-next, freezes the backend, then dist/*.dmg + .zip for this Mac's arch
-npm run dist:win        # same on Windows: dist/*.exe (NSIS installer, per-user, no admin needed)
-npm start               # dev: run the shell against the repo's .venv and web-next/out (no packaging)
-```
-
-`npm run build:backend` creates its own venv in `desktop/.build-venv` (set `PYTHON=python3.12` to pick the
-interpreter) and writes `desktop/backend-dist/ctb-backend/`. `node scripts/smoke-backend.mjs` checks that
-build headless. Icons come from `web-next/app/icon.svg`; regenerate them with `npm run build:icons` (on macOS)
-and commit them.
-
-PyInstaller cannot cross-compile, so each OS and architecture builds on its own runner. The
-[`Desktop` workflow](.github/workflows/desktop.yml) builds macOS arm64 (`macos-15`), macOS x64
-(`macos-15-intel`) and Windows x64. Pushing a `v*` tag publishes a GitHub release with the installers under
-stable names, so the [Download](#download) links always point at the latest version. Running it by hand from the
-Actions tab keeps the installers as workflow artifacts instead.
-
-```bash
-# cut a release: bump "version" in desktop/package.json, commit, then
-git tag v0.2.0 && git push origin v0.2.0
-```
-
-### Code signing and notarization (not set up yet)
-
-The installers are currently **unsigned**. The macOS app is ad-hoc signed (`desktop/scripts/adhoc-sign.js`)
-so it runs on Apple Silicon, but Gatekeeper and SmartScreen will warn:
-
-- **macOS:** the first time, right-click the app › **Open** (or System Settings › Privacy & Security ›
-  **Open Anyway**). A build you download yourself may need `xattr -dr com.apple.quarantine "/Applications/Calibrain Harness.app"`.
-- **Windows:** SmartScreen › **More info** › **Run anyway**.
-
-To sign, add these repository secrets. The workflow passes them to electron-builder and skips any that are
-missing.
-
-| Secret | For |
+| Command | What it does |
 |---|---|
-| `MAC_CERT_P12_BASE64`, `MAC_CERT_PASSWORD` | "Developer ID Application" certificate exported as .p12, base64-encoded |
-| `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | Notarization (an app-specific password from appleid.apple.com) |
-| `WIN_CERT_PFX_BASE64`, `WIN_CERT_PASSWORD` | Windows Authenticode certificate (.pfx). EV / cloud-HSM certificates (e.g. Azure Trusted Signing) need electron-builder's `win.azureSignOptions` instead. |
+| `npm run dev` | Start with `tsx` and Vite middleware mode (development) |
+| `npm start` | Start with plain `node server.ts` (needs Node 22.6+ type stripping) |
+| `npm run build` | Build the UI into `dist/` |
+| `npm run preview` | Serve the built UI with Vite preview |
+| `npm run lint` | `tsc --noEmit` |
+| `npm run electron:dev` | Build the Electron main file and open the desktop window |
+| `npm run electron:build:mac` | Build UI + Electron main, then a macOS DMG/zip in `release/` |
 
-With a Developer ID certificate, electron-builder signs every Mach-O in the bundle (including the frozen
-Python) with the hardened runtime and `desktop/build/entitlements.mac.plist`, then notarizes and staples when
-the Apple ID secrets are set. Electron needs JIT; the bundled Python needs unsigned executable memory and
-disabled library validation.
+Run the checks:
 
-## Using the terminal
+```bash
+npm run lint
+npx tsx --test tests/*.test.ts      # full suite, no network needed
+```
 
-| Screen | Key | What it shows |
-|---|---|---|
-| MON | F1 | Watchlist, chart with model markers, model signal, account and positions, relative performance, market map, order book, news, liquidations, derivatives/flow/trend, decision blotter |
-| EVAL | F2 | Findings, calibration, EV ranking, PIT, per-question scores, model vs base rates, probes, operations, testnet P&L, execution quality; filter by model, run, symbol, question set, timeframe |
-| VALID | F6 | Validation on independent windows: per-symbol skill with 90% intervals, skill and R by hour, session, regime and market event, walk-forward folds, edge vs cost, drift, execution quality, calibration weights |
-| TRADES | F3 | Runs table (Run 1, 2, 3 … and Overall) and every trade with reference price, slippage, fills and exact R |
-| NEWS | F4 | Kairos news_return forecasts (Kairos only) and headlines |
-| LOG | F5 | System events |
+## Keys
 
-Command line (press `/`): `BTC`, `ETH` … load a symbol · `ASK` / `PRB` ask the model now (with
-consistency probes) · `1M`–`4H` chart timeframe · `TF 5M` trading timeframe · `UNIV` choose symbols
-· `STRAT` strategy settings · `VALID` validation · `POS 10` max positions · `KEYS` · `HELP`.
+Open **KEYS** in the app, or set the variables in `.env`:
+
+- `GEMINI_API_KEY` from Google AI Studio. The default model is `gemini-3.5-flash-lite`;
+  override it with `CTB_GEMINI_MODEL`.
+- `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` from testnet.binancefuture.com.
+  Futures permission only. Do not enable withdrawals.
+- `BINANCE_API_KEY` / `BINANCE_API_SECRET` for live keys, only if you intend to use them.
+
+A saved key is tested before it is stored. The app shows only the last four characters. Keys are written
+to the encrypted vault and to `.env`, never to the browser and never to the database in clear text. Error
+messages pass through `redactSecrets()`.
 
 ## How it works
 
 ```
-Bybit mainnet public data (sharded WS + REST)        news RSS · Fear & Greed · macro
-  klines 1m–4h, tickers, funding, OI, long/short            │
-  accounts, liquidations, taker trades, order book          │
-        │                                                   │
-        └──► features.py: compact, unit-labelled state + historical base rates for the bracket
-                   │
-                   ▼
-   model (Kairos or Jev, /v1/systemone): 7 labellable questions per closed bar per symbol
-   long bracket · short bracket · return distribution · direction · big move · mean reversion · setup quality
-                   │
-                   ▼
-   parse.py: strict contract validation (an error is an error, never a "no")
-                   │
-                   ▼
-   calibration.py: w · model + (1 − w) · base rates, w fitted on labelled outcomes
-   policy.py: EV in R = P(target)·RR − P(stop) − cost/stop, gates, risk sizing, portfolio caps
-                   │
-                   ▼
-   executor.py (Bybit TESTNET): IOC-capped entry → bracket anchored to the fill → resting take-profit
-                → managed stop triggered on mainnet, exited with capped IOC → mark-price backstop
-                → time-stop · reduce-only exits · kill switch · daily loss limit
-                   │
-                   ▼
-   SQLite (every request, answer, label, trade, run) → labeler → metrics → terminal + report
+Binance public data (REST + WS)         news RSS, Fear & Greed, macro
+  candles 1m-4h, ticker, funding, OI            |
+  liquidations, taker flow, order book          |
+        |                                       |
+        +---> server/quant.ts: compact state, brackets, base rates, EV, cost model
+                         |
+                         v
+        Gemini: labellable questions per closed bar (server/quant.ts, perp-v2)
+                         |
+                         v
+        strict JSON parsing, then calibration: w * model + (1 - w) * base rates
+                         |
+                         v
+        server/engine.ts: EV gates, risk sizing, portfolio caps, halt checks
+                         |
+                         v
+        server/binancePrivate.ts: entry -> protective stop/target -> verified exit
+                         |
+                         v
+        SQLite + state file -> labels -> EVAL / VALID views and reports
 ```
 
-## Results so far
+Main server files:
 
-Live forward tests on 10 Nov 2026 (5m decisions, 2 h horizon, Bybit testnet). P&L is from Bybit's
-own closed-P&L records, after fees. Model quality is scored on mainnet prices for every decision.
-
-| Run | Setup | Hours | Model decisions | Trades | Net P&L (USDT) |
-|---|---|---|---|---|---|
-| 1 | v1 questions · explore · market entries | 3.9 | 235 | 18 | −2,233.49 |
-| 2 | v1 questions · explore · IOC entries, managed exits | 0.5 | 35 | 7 | −359.05 |
-| 3 (strict) | v2 questions · calibrated strict policy · EXPLORE off | 3.75 | 322 | **0** | 0 |
-| 3 (explore) | v2 questions · EXPLORE on | 2.0 | 177 | 15 | −8.48 |
-| **All** | | 10.5 | 769 (3 errors) | 40 | **−2,601.01** |
-
-What we learned:
-
-- **Testnet liquidity dominates testnet P&L.** Run 1's −2,041 USDT on SOL came from market orders
-  filling 3–11% away from the price on thin testnet books. Capped IOC entries brought entry
-  slippage to ~0–4 bp; testnet-only crashes of 4–6% are now handled by mainnet-confirmed stops.
-- **v1 questions lost to simple base rates;** v2, which shows the model those base rates, beats them
-  on the short bracket, direction and big-move questions (Brier skill vs base rates +0.09, +0.17,
-  +0.11 over 320 strict-mode decisions) and is level on the long bracket (−0.03).
-- **Strict mode took no trades in 3 h 45 m.** With a 15 bp round trip costing ~0.25R on these
-  stops, the base rates are never positive-EV on their own, so a strict trade needs the model to be
-  clearly more confident than the base rates. That is the point of strict mode, and the reason
-  exploration mode exists for collecting trade data.
-
-Read these as an early sample: one day, one market regime, correlated symbols and overlapping
-horizons.
-
-## Design choices
-
-| Choice | Reason |
+| File | Role |
 |---|---|
-| Ask *which is hit first within the horizon* instead of *buy / sell / hold* | Every answer is labellable from price data, so calibration and skill are measurable. Code, not the model, decides. |
-| Show the model the instrument's base rates | v1 forecasts expected far more movement than happened. Anchoring on measured frequencies fixed most of that, and gives a fair baseline to beat. |
-| 7 questions per request | Kairos allows up to 8 (Jev limits by tokens: 64k per request, 32k per question); each question carries the full state, so fewer questions means fewer tokens and lower latency. |
-| Relative, unit-labelled features | "0.6% below EMA50" is informative; a raw MA level is not. The state stays well inside the per-question context budget. |
-| `null` until a window has data | After a restart a 60-minute flow window holds one minute of trades; reporting it as 60 minutes would mislead the model. |
-| Mainnet signals, testnet orders | Testnet flow, OI and funding are synthetic and its prices drift, so signals and labels use mainnet and orders are sized to the testnet book. |
-| Label everything, trade a subset | Model skill is measured on every bar (unbiased); trading P&L measures the full system with fees and slippage. |
-| Repeat and mirror probes | Measure determinism, and whether a mirrored (bullish ⇄ bearish) market flips the answer. |
+| `server.ts` | Process entry: settings, engine, Express app, WebSocket, shutdown |
+| `server/app.ts` | All HTTP routes, static UI, WebSocket server |
+| `server/engine.ts` | Orchestration: decisions, orders, reconciliation, evaluation |
+| `server/modelClient.ts` | Gemini client, JSON schema, retries, request budget |
+| `server/quant.ts` | State builder, questions, base rates, brackets, EV |
+| `server/binancePublic.ts` | Public market data, universe, symbol validation |
+| `server/binancePrivate.ts` | Signed requests, order params, private stream |
+| `server/auth.ts` | Local/remote auth, sessions, rate limits, CSRF, headers |
+| `server/config.ts` | Settings from env, editable field metadata, `.env` writes |
+| `server/secrets.ts` | Encrypted vault and secret redaction |
+| `server/persistence.ts` | Atomic state file, backup, corruption recovery |
+| `server/db.ts` | SQLite schema and snapshot writes |
 
-## Evaluation
+## Storage
 
-- **Per question:** multiclass Brier / RPS vs climatology and uniform, skill scores, log loss,
-  accuracy vs majority class, AUC, reliability diagrams, ECE, PIT for the return distribution.
-- **Vs base rates:** Brier of the model, of the base rates it was shown, and of the best blend.
-- **Edge:** does predicted EV rank realised R (Spearman, EV buckets)? Signal results vs
-  always-long / always-short.
-- **Consistency:** repeat determinism, mirror symmetry, long/short coherence.
-- **Operations:** errors by kind, contract violations, latency, tokens, retries.
-- **Trading and execution:** net P&L after fees, win rate, profit factor, R, drawdown, exit reasons,
-  entry and exit slippage, fill ratio, entry latency.
-- **news_return:** RPS skill and lean vs realised 15-minute return.
+State lives outside the code, in `CALIBRAIN_DATA_DIR` (default `.data/`, or the Electron user data
+folder on desktop):
 
-Labels use mainnet 1m bars from the first bar after the decision (no look-ahead). A bar touching
-both target and stop counts as a stop. EVAL → EXPORT MINARA REPORT writes a Markdown report, which
-now includes the validation section below.
+| Path | Content |
+|---|---|
+| `calibrain.db` | SQLite: settings, vault blob, engine snapshot, trades, events |
+| `harness-state.json` (+ `.bak`) | Engine snapshot, written atomically |
+| `secrets.enc.json` | AES-256-GCM encrypted API keys |
+| `.master.key` | Vault key, mode 0600. Keep it with the data folder |
+| `auth.json` | Salted scrypt hash of the operator PIN/passphrase |
 
-### Validation (VALID screen, `/api/validation`)
+Saved settings are replayed from the database on start, so a value changed in the UI wins over `.env`.
 
-Consecutive decisions on 1m bars with a 30 min horizon share 29 of 30 minutes of outcome, so raw
-label counts overstate the evidence by roughly the horizon length (Run 5: 1,400 labels were 49
-independent windows). Every number on VALID uses **independent windows only**: per symbol, a
-decision counts only if it starts after the previous counted decision's horizon has ended.
+## Network and access
 
-- **Per symbol:** Brier skill against the base rates for the bracket, direction, big-move and
-  return-distribution questions, with a 90% bootstrap interval and a verdict (skill, no skill,
-  undecided, not enough data). A symbol is *validated* only when the whole bracket interval is
-  above 0; strict trades require it (`CTB_REQUIRE_VALIDATED`). Until then the harness is
-  effectively shadow-logging: every bar is asked and scored, exploration trades at small size.
-- **By hour (UTC), session, regime and market event:** bracket skill, realised R of the model's
-  preferred side, and real trade P&L, win rate and R, so an edge that lives in one session is not
-  averaged away.
-- **Walk-forward:** expanding window; calibration weights are fitted on everything before a fold
-  and scored on the fold, with the policy's trades and a base-rate-only control.
-- **Edge vs cost:** gross edge of the model's side (bp and R) before costs, the cost charged per
-  outcome, the net, and the cost at which the edge would break even.
-- **Drift:** Page-Hinkley test on Brier(model) − Brier(base) in time order, plus rolling skill. On
-  an alarm the model's weight for that question drops to 0 (`CTB_DRIFT_ACTION=base`), or trading
-  pauses (`pause`).
-- **Execution:** implementation shortfall against the mainnet decision price, entry and stop
-  slippage, fees, a market-impact proxy (our size against mainnet depth within 10 bp), markouts
-  1/5/15 minutes after entry, maker fill rate, wait time and the R of missed maker entries.
+- Binds to `127.0.0.1` by default. Set `BIND_HOST=0.0.0.0` to expose it on the network.
+- Requests from the local machine are trusted. Remote requests need a session, from a 4-digit PIN or a
+  passphrase set on first use, or from `CALIBRAIN_ACCESS_TOKEN`.
+- Rate limits apply to auth, control and model routes. Five failed logins lock that address out for a
+  growing time. Sessions live 12 hours.
+- `X-Forwarded-For` is honoured **only** when `CALIBRAIN_TRUST_PROXY=1` is set for a real reverse proxy.
+  Without it, the TCP peer address is used, so a client cannot pick its own rate-limit key.
+- WebSocket clients authenticate with the `cbauth.<base64url token>` subprotocol, not a query string.
+- State-changing requests need the `X-Calibrain-Request` header, and cross-site origins are rejected.
 
-## Demo trading and cost realism
+## Configuration
 
-Every setting is editable in the terminal and saved to `.env` for you: **KEYS** (model keys, and Bybit keys stored per venue), **CONFIG** (venue, fees and slippage, risk, signal gates, execution, brackets, model budget), **STRATEGY**, **UNIV**, the trade timeframe and the model switch. A venue switch needs that venue's keys and no open bot trades; it restarts the service (~15 s), starts a new run and leaves auto-trade off.
-
-Switch venue in the terminal (**CONFIG** → Order venue, or **KEYS** → USE DEMO), or set `CTB_VENUE=demo`. Demo sends orders to Bybit **Demo Trading** (`api-demo.bybit.com`, private stream
-`stream-demo.bybit.com`): demo funds on the real mainnet market, so the thin, dislocated testnet book
-is gone. Bybit serves no public market data on the demo domain, so instruments, tickers, the order
-book and the venue ticker stream come from the unsigned mainnet public API. Keys come from bybit.com
-after switching to Demo Trading (avatar → API); testnet keys do not work there. `CTB_VENUE=testnet`
-keeps the old behaviour. A venue change starts a new run, so testnet and demo results never mix.
-
-Bybit does not document how demo orders are matched or whether demo fees are charged, so with
-`CTB_COST_REALISM=1` (default) every demo trade is booked at the **worse** of Bybit's numbers and a
-real-market model (`ctb/broker/realism.py`):
-
-| Cost | Real-market model | Applied when |
-| --- | --- | --- |
-| Entry slippage (taker) | VWAP of walking the mainnet book for the filled size at order time | the demo fill is better than the walk |
-| Exit slippage (bot exits) | Same walk when the bot sends its stop, time or kill exit | same |
-| Exit slippage (exchange stop) | At least `CTB_STOP_SLIP_BP` past the trigger | the demo fill is closer than that |
-| Fees | `CTB_TAKER_FEE_BP` / `CTB_MAKER_FEE_BP` per leg (maker for post-only entries and resting targets) | Bybit charged less |
-| Funding | Every mainnet funding settlement held through (long pays a positive rate) | always: Bybit closed-P&L excludes it |
-
-If Bybit already charges real costs, the adjustment is ~0. `realized_pnl`, `fees`, `r_mult` and the
-slippage columns hold the booked numbers, so the daily loss limit, the measured cost model, EVAL and
-VALID all see the realistic figures. Bybit's raw numbers stay in `venue_pnl`, `venue_fees` and
-`venue_*_slip_bp`, and the breakdown per leg is in `realism_json`. Resting orders (maker entries,
-targets) have no slippage to walk, but a simulator can fill them on a touch where a real order
-would still be queued: each such fill is checked against mainnet trades (`through` / `touch` /
-`none`) and reported in EVAL, not repriced. The account panel shows equity as Bybit reports it;
-today's P&L is the booked figure.
-
-## Execution on the venue
-
-- **Entries** (`CTB_ENTRY_MODE`): `maker` (default) rests a post-only limit at the best bid (long)
-  or ask (short) with the backstop stop attached, and cancels whatever is unfilled after
-  `CTB_MAKER_WAIT_S`; it pays the maker fee and no slippage, and a missed entry is recorded with its
-  hypothetical result. `taker` sends IOC limit orders capped `CTB_MAX_ENTRY_SLIP_BP` past the best
-  testnet price, sized to the depth inside the cap. The filled quantity is what is recorded.
-- **Sizing** (`CTB_DYNAMIC_SIZING`): base risk (strict or exploration) × confidence (EV ÷ min edge,
-  0.5–1.5, strict only) × 0.5 in a high-volatility regime × 0.5 once the run is down
-  `CTB_DD_THROTTLE_PCT` of equity × 1 ÷ (1 + Σ positive correlations with open same-side positions).
-  Four longs on coins that move with BTC are sized as roughly one bet. Each trade stores how its
-  size was set.
-- **Break-even** (`CTB_BE_TRIGGER_R`): once a trade is that many R in profit on mainnet, the managed
-  stop moves to entry + `CTB_BE_OFFSET_BP`. R is still measured against the original stop.
-- **Exits** (`CTB_EXIT_MODE=managed`): the target rests as a reduce-only limit (fills at it or better).
-  The stop is evaluated on **mainnet's** executable price from the mainnet decision price; when it
-  is crossed the position is exited on testnet with reduce-only IOC orders widening
-  `CTB_EXIT_CHASE_STEP_BP` per step. A testnet-only crossing is logged as a dislocation and held.
-  An exchange stop at `CTB_BACKSTOP_MULT` × the distance on mark price covers the bot being down.
-- **Booking:** P&L, fees, exit price and R are summed from every Bybit closed-P&L row of the exit,
-  with R measured against the stop that was really live.
-
-## Question set v2 and calibration
-
-- **Anchoring.** The state carries `historical_base_rates`: how often each outcome happened for the
-  exact bracket on this instrument over the last ~33–40 h of completed windows.
-- **Questions.** Long/short bracket, return distribution, direction, big move, mean reversion,
-  setup quality.
-- **Calibration.** `Σ wᵢ · sourceᵢ + (1 − Σ wᵢ) · base rates` per question group; the primary model
-  starts at 0.5 and weights are refitted every 15 minutes once a group has 30 independent labelled
-  windows. Long and short brackets share one weight.
-- **Strict gates.** Calibrated EV ≥ `CTB_MIN_EDGE_R`, setup quality ≥ `CTB_MIN_SETUP_QUALITY`,
-  calibrated direction agreeing with the side by `CTB_MIN_DIRECTION_MARGIN`, return distribution
-  agreeing, plus the hard gates (existing position, venue divergence, shorts disabled).
-- **Exploration** (`CTB_EXPLORATION=1`) also trades the model's preferred side when the strict gates
-  block it, at reduced risk, to collect real fills on its directional lean.
-
-## Strategy v3: brackets, costs, triggers and filters
-
-Run 5 showed that on 1m bars the old bracket could not work: the ATR stop sat on the 40 bp floor for
-most symbols, ~60–80% of windows hit neither stop nor target, and a flat 15 bp cost took 0.375R
-before any trade started. If price moves at random, a bracket's expected value is exactly −cost, so
-an edge has to beat that first. v3 changes what is traded and when; every setting is in the STRAT
-dialog (applies while flat and starts a new run) and in `.env`.
-
-- **Volatility brackets** (`CTB_BRACKET_MODE=vol`): stop = `CTB_SL_SIGMA` × the GARCH(1,1) forecast
-  standard deviation of the return over the horizon; target = stop × `CTB_REWARD_RISK`. The stop may
-  not be so tight that the expected cost exceeds `CTB_MAX_COST_R` of it; when that floor binds the
-  horizon extends (`CTB_AUTO_HORIZON`, up to `CTB_MAX_HORIZON_MULT` × the profile horizon) until the
-  stop is again one forecast standard deviation of the move, so the target stays reachable.
-- **Cost per outcome:** a resting target pays the maker fee; a stop pays the taker fee plus stop
-  slippage; a time exit pays the taker fee plus a small slip. Slippage defaults are replaced by the
-  medians of the bot's own recent trades. EV, labels and the trade plan sent to the model all use it:
-  `EV = P(t)·(RR − c_t/SL) − P(s)·(1 + c_s/SL) − P(n)·c_n/SL`.
-- **Mirror averaging** (`CTB_SYMMETRIZE`): every decision is also asked on the mirrored market and
-  the two are averaged, `p_long = (p_long(state) + p_short(mirror)) / 2`. A constant long or short
-  lean cancels; anything directional in the data survives because the mirror flips the data too.
-  Doubles the requests (raise `CTB_KAIROS_MAX_RPH`; 7 symbols on 1m need ~900/h).
-- **Ensemble** (`CTB_ENSEMBLE=kairos`): extra models are asked on the real state and blended;
-  calibration fits one weight per source on the simplex `Σw ≤ 1`, the rest going to the base rates.
-- **Trade on events** (`CTB_TRADE_TRIGGER=events`): every bar is still asked and scored, but trades
-  happen only on bars with a market event: volume spike (≥ 3σ), close beyond the 60-bar range, rolling
-  VWAP cross, outsized bar, net-flow burst (≥ 3σ), flow/price divergence, liquidation burst,
-  Hawkes-excited flow, GARCH volatility jump. Bar events are replayed over history to give
-  `historical_base_rates_after_same_events`: how this exact bracket did after the same event.
-- **Filters:** `CTB_REQUIRE_BIG_MOVE` trades only when the calibrated P(move ≥ 1 stop) is above its
-  base rate (the one question Jev showed some skill on); `CTB_DIRECTION_SOURCE=flow|agree` takes the
-  side from order flow or requires model and flow to agree; `CTB_ALLOWED_REGIMES` restricts regimes;
-  liquidity gates check mainnet spread (`CTB_MAX_SPREAD_BP`), testnet spread and mainnet depth within
-  10 bp against our size (`CTB_MIN_DEPTH_MULT`).
-- **Calibration on independent windows**, with **one weight shared by the long and short brackets**,
-  fitted once 30 independent windows exist.
-
-New state blocks sent to the model: a 1m trend block, `volatility_forecast` (GARCH), `regime`
-(volatility percentile × efficiency-ratio trend), `flow_dynamics` (Hawkes intensities per side,
-imbalance, branching ratio, excitation against the fitted baseline), `order_book.best_queue`
-(best-level queue imbalance and the learned P(next mid move up | imbalance), microprice),
-`market_events_on_last_bar` and `session`. The mirror transform covers all of them.
-
-### Market models (`ctb/quant.py`, `ctb/analytics.py`)
-
-- **GARCH(1,1)** by maximum likelihood with variance targeting, refitted every 15 minutes per symbol
-  and rolled forward bar by bar; horizon variance is the sum of the per-step forecasts, which revert
-  to the long-run level at rate α + β.
-- **Hawkes process** with an exponential kernel per aggressor side, fitted by profile likelihood
-  (μ pinned by the mean rate, grid over decay β and branching ratio n) on the last 30 minutes of
-  trades, every 5 minutes in a worker thread. Several fills of one aggressive order count once.
-- **Queue model:** the empirical core of queue-reactive models (Cont & de Larrard; Huang, Lehalle &
-  Rosenbaum): P(next mid move up | best-queue imbalance bucket), learned online from the symbol's own
-  book with decaying counts.
-- **Regime:** GARCH sigma's percentile against the symbol's recent rolling sigma (low / normal /
-  high) × efficiency ratio of the last 60 bars (trend up / down / range).
-- **Correlation** of 5m returns between symbols, for sizing.
-
-## Symbols and runs
-
-- **Universe.** `UNIV` lists the top 100 USDT perps by turnover with testnet listing, depth and
-  spread, and flags thin books and stock/commodity perps. Up to 30 symbols; the model request budget
-  is checked; the service restarts itself to apply the change.
-- **Runs.** Every decision and trade is stamped with the active run. A new run starts with
-  `POST /api/runs/start` once no bot trade is open, and snapshots its configuration.
-
-## Configuration (`.env`)
+Every value below has an editable field in **CONFIG** or **STRAT**, except the key and network ones. The
+full list is in `server/config.ts` (`EDITABLE_LIST`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CTB_SYMBOLS` | see `.env.example` | Perps to watch and trade (or use `UNIV`) |
-| `CTB_DECISION_TF` / `CTB_HORIZON_BARS` / `CTB_ATR_TF` | 5 / 24 / 15 | Decide on every closed 5m bar; 2 h horizon and time-stop; stop sized from 15m ATR |
-| `CTB_SL_ATR` / `CTB_TP_ATR` | 1.5 / 2.5 | Stop and target in ATR multiples |
-| `CTB_MIN_SL_BP` / `CTB_MAX_SL_BP` | 40 / 300 | Stop distance clamp |
-| `CTB_MIN_EDGE_R` / `CTB_MIN_SETUP_QUALITY` / `CTB_MIN_DIRECTION_MARGIN` | 0.15 / 1.5 / 0.03 | Strict entry gates |
-| `CTB_EXPLORATION` / `CTB_EXPLORE_RISK_PCT` | 0 / 0.1 | Exploration mode and its risk per trade |
-| `CTB_TAKER_FEE_BP` / `CTB_SLIPPAGE_BP` | 5.5 / 2 | Cost model used in EV and labels |
-| `CTB_RISK_PER_TRADE_PCT` | 0.5 | % of equity lost if a stop is hit |
-| `CTB_MAX_POSITIONS` / `CTB_MAX_SAME_SIDE` / `CTB_MAX_OPEN_RISK_PCT` | 3 (10 in `.env.example`) / 4 / 2 | Portfolio caps |
-| `CTB_MAX_LEVERAGE` / `CTB_MAX_NOTIONAL_USDT` / `CTB_DAILY_LOSS_LIMIT_PCT` | 3 / 5000 / 3 | Hard caps |
-| `CTB_MAX_ENTRY_SLIP_BP` / `CTB_EXIT_MODE` | 10 / managed | Entry price cap and exit handling |
-| `CTB_MODEL_PROVIDER` | kairos | Which model decides: `kairos` or `jev` (or MODEL in the terminal) |
-| `KAIROS_API_KEY` / `KAIROS_BASE_URL` | – / https://minara.cloud | Kairos credentials |
-| `TYPESAFE_API_KEY` / `CTB_JEV_MODEL` | – / jev-1.14.0 | Jev credentials and pinned model version |
-| `CTB_KAIROS_MAX_RPH` / `CTB_KAIROS_CONCURRENCY` | 120 / 6 | Model request budget and parallelism (any model) |
-| `CTB_BRACKET_MODE` / `CTB_SL_SIGMA` / `CTB_REWARD_RISK` | vol / 1.0 / 1.5 | Volatility bracket |
-| `CTB_MAX_COST_R` / `CTB_AUTO_HORIZON` / `CTB_MAX_HORIZON_MULT` / `CTB_MIN_SL_BP_VOL` | 0.2 / 1 / 6 / 10 | Cost floor and horizon extension |
-| `CTB_ENTRY_MODE` / `CTB_MAKER_WAIT_S` / `CTB_MAKER_FEE_BP` | maker / 20 / 2 | Entries |
-| `CTB_STOP_SLIP_BP` / `CTB_TIME_EXIT_SLIP_BP` | 5 / 2 | Cost defaults until slippage is measured |
-| `CTB_SYMMETRIZE` / `CTB_ENSEMBLE` / `CTB_ENSEMBLE_MAX_RPH` | 1 / – / 120 | Mirror averaging, extra models |
-| `CTB_TRADE_TRIGGER` / `CTB_DIRECTION_SOURCE` / `CTB_MIN_FLOW_SCORE` | events / model / 0.25 | When and which side to trade |
-| `CTB_REQUIRE_BIG_MOVE` / `CTB_BIG_MOVE_MARGIN` / `CTB_ALLOWED_REGIMES` | 1 / 0.03 / – | Filters |
-| `CTB_VENUE` / `CTB_COST_REALISM` | testnet / 1 | Order venue (`demo` or `testnet`); demo re-booking at real-market cost |
-| `CTB_MAX_SPREAD_BP` / `CTB_MAX_TESTNET_SPREAD_BP` / `CTB_MIN_DEPTH_MULT` | 5 / 25 / 3 | Liquidity gates |
-| `CTB_REQUIRE_VALIDATED` / `CTB_DRIFT_ACTION` | 1 / base | Validation gate for strict trades; action on drift |
-| `CTB_DYNAMIC_SIZING` / `CTB_DD_THROTTLE_PCT` / `CTB_BE_TRIGGER_R` / `CTB_BE_OFFSET_BP` | 1 / 1.0 / 1.0 / 5 | Sizing and break-even |
+| `CTB_VENUE` | `binance-testnet` | `binance-testnet` or `binance` (live) |
+| `CTB_SYMBOLS` | BTCUSDT, ETHUSDT, HYPEUSDT, XRPUSDT, SOLUSDT, DOGEUSDT, XAUUSDT | Symbols to watch and trade |
+| `CTB_DECISION_TF` | `5` | Decision bar in minutes: `1`, `5`, `15`, `60` |
+| `CTB_HORIZON_BARS` / `CTB_ATR_TF` | `24` / `15` | Horizon in bars, ATR timeframe |
+| `CTB_TRADING_ENABLED` | `0` | Start with automation off |
+| `CTB_ALLOW_SHORT` | `1` | Allow short entries |
+| `CTB_EXPLORATION` / `CTB_EXPLORE_RISK_PCT` | `0` / `0.1` | Trade the lean at reduced risk when gates block |
+| `CTB_BRACKET_MODE` / `CTB_SL_SIGMA` / `CTB_REWARD_RISK` | `vol` / `1.0` / `1.5` | Volatility bracket |
+| `CTB_MAX_COST_R` / `CTB_AUTO_HORIZON` | `0.2` / `1` | Cost floor, horizon extension |
+| `CTB_MIN_EDGE_R` / `CTB_MIN_SETUP_QUALITY` / `CTB_MIN_DIRECTION_MARGIN` | `0.15` / `1.5` / `0.03` | Strict gates |
+| `CTB_TAKER_FEE_BP` / `CTB_MAKER_FEE_BP` / `CTB_SLIPPAGE_BP` | `5.5` / `2` / `2` | Cost model |
+| `CTB_STOP_SLIP_BP` / `CTB_TIME_EXIT_SLIP_BP` | `5` / `2` | Exit cost defaults |
+| `CTB_ENTRY_MODE` / `CTB_MAKER_WAIT_S` | `maker` / `20` | Entry handling |
+| `CTB_EXIT_MODE` / `CTB_BACKSTOP_MULT` | `managed` / `2` | Exit handling and exchange backstop |
+| `CTB_TPSL_TRIGGER` | `LastPrice` | `LastPrice` or `MarkPrice` |
+| `CTB_SYMMETRIZE` | `1` | Ask the mirrored market too and average |
+| `CTB_TRADE_TRIGGER` / `CTB_DIRECTION_SOURCE` | `events` / `model` | When to trade, and which side |
+| `CTB_REQUIRE_BIG_MOVE` / `CTB_REQUIRE_VALIDATED` | `1` / `0` | Extra filters |
+| `CTB_RISK_PER_TRADE_PCT` | `0.5` | Equity lost if a stop is hit |
+| `CTB_MAX_POSITIONS` / `CTB_MAX_SAME_SIDE` | `10` / `4` | Position caps |
+| `CTB_MAX_OPEN_RISK_PCT` / `CTB_DAILY_LOSS_LIMIT_PCT` | `2` / `3` | Portfolio risk, daily halt |
+| `CTB_MAX_LEVERAGE` / `CTB_MAX_NOTIONAL_USDT` | `3` / `5000` | Hard caps per position |
+| `CTB_MAX_ENTRY_SLIP_BP` / `CTB_EXIT_CHASE_STEP_BP` | `10` / `10` | Slippage control |
+| `CTB_MAX_SPREAD_BP` / `CTB_MAX_TESTNET_SPREAD_BP` / `CTB_MIN_DEPTH_MULT` | `15` / `25` / `3` | Liquidity gates |
+| `CTB_KAIROS_MAX_RPH` / `CTB_KAIROS_CONCURRENCY` | `100` / `2` | Model budget and parallelism |
+| `CTB_KAIROS_TIMEOUT_S` | `120` | Per-request timeout |
+| Probe rate (UI setting) | `0.05` | Share of decisions that get repeat/mirror probes |
+| `GEMINI_API_KEY` / `CTB_GEMINI_MODEL` | - / `gemini-3.5-flash-lite` | Model credentials |
+| `PORT` / `BIND_HOST` | `3000` / `127.0.0.1` | Server address |
+| `CALIBRAIN_DATA_DIR` | `.data` | State folder |
+| `CALIBRAIN_TRUST_PROXY` | unset | Set `1` only behind a trusted reverse proxy |
+| `CALIBRAIN_ACCESS_TOKEN` | unset | Use a token instead of a PIN |
+| `CALIBRAIN_SESSION_SECRET` / `CALIBRAIN_MASTER_KEY` | unset | Fixed session secret / fixed vault key |
+
+## Model budget
+
+The Gemini free tier allows 15 requests/minute and 1,500/day, about 60 requests/hour around the clock.
+The app refuses to raise `CTB_KAIROS_MAX_RPH` past that ceiling when you change timeframe or symbols. To
+go faster you need a paid key: raise `CTB_KAIROS_MAX_RPH` yourself, and expect 429 errors if the quota is
+not there.
 
 ## Safety
 
-- Signed requests go only to `api-testnet.bybit.com` or `api-demo.bybit.com` (allowlist in
-  `ctb/broker/venue.py`). Both run on demo funds; there is no live-funds venue and no env flag for one.
-- Keys are read from `.env` only (owner-only permissions, gitignored; in the desktop app, the per-user data folder). They are never logged,
-  stored in the database or sent to the browser, which only sees the last four characters.
-- The server binds to 127.0.0.1 and refuses cross-origin writes.
-- Positions opened by hand on testnet are shown and never touched by the bot (except the kill switch).
+- Orders go only to the venue you selected: `testnet.binancefuture.com` or `fapi.binance.com`.
+- Live switching and live automation need the confirmation phrase `ENABLE LIVE FUTURES`.
+- A venue switch needs that venue's saved keys, no open bot trades, and turns automation off.
+- Kill switch: the kill control in the top bar, or `POST /api/kill` with `confirm_live` when on live.
+- On start the engine reconciles persisted open trades against the exchange. Until that finishes,
+  automation stays off and a halt reason is shown. A position with no local record at startup halts
+  trading.
+- A position you open by hand while the bot runs, with a stop order of its own, is shown as external.
+  The bot does not trade it or manage it, and it does not halt the bot. A position with no stop at all
+  does halt trading.
+- Unverified protection orders, orphaned positions and failed closes halt trading.
+- Daily loss limit, per-trade risk, same-side cap, open-risk cap, leverage and notional caps.
 
-## Project layout
+## Status and limits
 
-```
-ctb/                      Python service (internal package name from the project's first version)
-  config.py               settings from .env
-  market/                 Bybit mainnet/testnet streams, store, news/macro context
-  features.py             state builder, brackets, base rates (also after events), mirror transform
-  quant.py                GARCH(1,1), Hawkes fits, queue model, regime, correlation (pure Python)
-  analytics.py            per-symbol models kept warm, market-event detection
-  costs.py                execution cost per outcome, measured slippage, EV
-  ensemble.py             mirror symmetrization, multi-source blending
-  models.py               supported models (Kairos, Jev): endpoint, model id, key, limits, retries
-  kairos/                 System One client, versioned question sets, strict parsing, news_return
-  calibration.py          source weights on independent windows, shared bracket weight
-  policy.py               EV, hard gates, filters, quality gates, dynamic sizing
-  broker/                 signed testnet client, private stream, executor
-  evaluation/             labeler, metrics, validation (per symbol, splits, walk-forward, drift), report
-  runs.py · universe.py   test runs, symbol validation
-  engine.py · server.py   orchestration, API, /ws, serves the UI
-web-next/                 terminal UI (Next.js 16, static export to web-next/out)
-desktop/                  desktop app: Electron shell, PyInstaller backend build, icons, installer config
-scripts/                  smoke tests, backfills, run definitions
-docs/                     brand assets and demo media
-```
-
-## Roadmap
-
-- More models next to Kairos and Jev, and side-by-side runs of two models on the same bars
-- Order-flow screener integration (aggregated multi-venue flow, absorption, icebergs, liquidity
-  walls, volume-profile levels) once the current strategy is validated
-- Limit-based exchange backstops so a testnet liquidity hole cannot fill a disaster stop
-- Offline replay of stored states through new question sets
-- Multi-day, multi-regime evaluation runs and published reports
-
-## Contributing
-
-Issues and pull requests are welcome while the project is under development. Please run
-`.venv/bin/python -m pytest -q tests` and `cd web-next && npx tsc --noEmit` before opening a PR, and
-never commit `.env` or anything under `data/`.
-
-## Disclaimer
-
-Calibrain Harness is research software for testnet forward-testing. It is not investment advice, it has not
-been audited, and past testnet results say nothing reliable about future returns.
+- The harness trades real exchange rules on testnet by default. Testnet liquidity is thin, so fills
+  there say little about live fills.
+- P&L is shown gross and net of fees. R and the drawdown use the net figure, so they compare with the
+  EV the bot used to enter.
+- Positions opened by hand are shown but not managed by the bot, except by the kill switch.
+- `CALIBRAIN_IMPROVEMENT_REPORT.md`, `CALIBRAIN_GEMINI_AUTOTRADE_SYNC_REPORT.md`,
+  `FULLSCREEN_PANEL_FIX_REPORT.md` and `walkthrough.md` are dated engineering notes, not current specs.
+  This README and the code are the source of truth.
 
 ## License
 
-[MIT](LICENSE). Use, modify and redistribute freely; the software comes with no warranty.
+MIT. See `LICENSE`. No warranty.

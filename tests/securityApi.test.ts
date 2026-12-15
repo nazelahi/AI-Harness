@@ -6,13 +6,20 @@ import path from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
 import { createApp, attachWebSocket } from "../server/app.ts";
-import { AuthManager, RateLimiter, isLocalDirectRequest } from "../server/auth.ts";
+import { AuthManager, RateLimiter, clientIpOf, isLocalDirectRequest } from "../server/auth.ts";
 import { Settings } from "../server/config.ts";
 import { Engine } from "../server/engine.ts";
+import { closeDb } from "../server/db.ts";
 import { redactSecrets } from "../server/secrets.ts";
 
 async function startTestServer(opts: { envToken?: string; liveVenue?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-sec-"));
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  const prevTrustProxy = process.env.CALIBRAIN_TRUST_PROXY;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  // These tests simulate proxied remote traffic, so declare the proxy explicitly.
+  process.env.CALIBRAIN_TRUST_PROXY = "1";
+  closeDb();
   const s = new Settings();
   s.symbols = ["BTCUSDT"];
   s.venue = opts.liveVenue ? "binance" : "binance-testnet";
@@ -54,6 +61,11 @@ async function startTestServer(opts: { envToken?: string; liveVenue?: boolean } 
     port: addr.port,
     close: async () => {
       delete process.env.CALIBRAIN_ACCESS_TOKEN;
+      closeDb();
+      if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+      else delete process.env.CALIBRAIN_DATA_DIR;
+      if (prevTrustProxy !== undefined) process.env.CALIBRAIN_TRUST_PROXY = prevTrustProxy;
+      else delete process.env.CALIBRAIN_TRUST_PROXY;
       wss.close();
       await new Promise<void>((r) => server.close(() => r()));
       fs.rmSync(dir, { recursive: true, force: true });
@@ -72,6 +84,24 @@ test("isLocalDirectRequest distinguishes direct loopback from forwarded proxy tr
     false
   );
   assert.equal(isLocalDirectRequest({ socket: { remoteAddress: "10.0.0.5" }, headers: { host: "127.0.0.1:3000" } }), false);
+});
+
+test("clientIpOf ignores X-Forwarded-For unless a proxy is declared", () => {
+  const req = { socket: { remoteAddress: "192.168.1.50" }, headers: { "x-forwarded-for": "9.9.9.9" } } as any;
+  const prev = process.env.CALIBRAIN_TRUST_PROXY;
+  const prevLegacy = process.env.TRUST_PROXY;
+  delete process.env.CALIBRAIN_TRUST_PROXY;
+  delete process.env.TRUST_PROXY;
+  try {
+    assert.equal(clientIpOf(req), "192.168.1.50");
+    process.env.CALIBRAIN_TRUST_PROXY = "1";
+    assert.equal(clientIpOf(req), "9.9.9.9");
+  } finally {
+    if (prev !== undefined) process.env.CALIBRAIN_TRUST_PROXY = prev;
+    else delete process.env.CALIBRAIN_TRUST_PROXY;
+    if (prevLegacy !== undefined) process.env.TRUST_PROXY = prevLegacy;
+    else delete process.env.TRUST_PROXY;
+  }
 });
 
 test("Remote auth lifecycle (/api/auth/claim -> /login -> Bearer -> /logout -> WS 4401) and secret masking", async () => {

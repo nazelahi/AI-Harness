@@ -52,6 +52,8 @@ export interface ModelSpec {
   supportsNewsReturn: boolean;
   keyUrl: string;
   keyHint: string;
+  /** Highest request rate the free tier can sustain, per hour. null = no known limit. */
+  maxRph: number | null;
 }
 
 export const MODELS: Record<string, ModelSpec> = {
@@ -68,7 +70,21 @@ export const MODELS: Record<string, ModelSpec> = {
     supportsNewsReturn: true,
     keyUrl: "",
     keyHint: "Free-tier optimized high-throughput model (15 RPM / 1,500 RPD).",
+    // 1,500 requests/day is about 62/hour once the harness runs all day.
+    maxRph: 60,
   },
+};
+
+export function binanceKeyEnvNames(venue: VenueName): { key: string; secret: string } {
+  return venue === "binance"
+    ? { key: "BINANCE_API_KEY", secret: "BINANCE_API_SECRET" }
+    : { key: "BINANCE_TESTNET_API_KEY", secret: "BINANCE_TESTNET_API_SECRET" };
+}
+
+/** Names that older builds wrote by mistake. Read-only fallback so saved keys are not lost. */
+const LEGACY_BINANCE_ENV: Record<VenueName, { key: string; secret: string }> = {
+  binance: { key: "BINANCE_BINANCE_API_KEY", secret: "BINANCE_BINANCE_API_SECRET" },
+  "binance-testnet": { key: "BINANCE_BINANCE_TESTNET_API_KEY", secret: "BINANCE_BINANCE_TESTNET_API_SECRET" },
 };
 
 export const TF_PROFILES: Record<string, { label: string; horizon_bars: number; atr_tf: string }> = {
@@ -131,7 +147,7 @@ const G_MODEL = "Model budget";
 
 export const EDITABLE_LIST: EditableFieldMeta[] = [
   { k: "venue", env: "CTB_VENUE", kind: "choice", min: null, max: null, group: G_VENUE, label: "Order venue", help: "binance = Binance USDⓈ-M Futures live market · binance-testnet = Binance Futures testnet.", choices: ["binance", "binance-testnet"], restart: true },
-  { k: "cost_realism", env: "CTB_COST_REALISM", kind: "bool", min: null, max: null, group: G_VENUE, label: "Cost realism", help: "Apply live fee and slippage schedule in EV and labeling (venue fills use native Binance execution)", choices: null, restart: false },
+  { k: "cost_realism", env: "CTB_COST_REALISM", kind: "bool", min: null, max: null, group: G_VENUE, label: "Cost realism", help: "Fees are always charged in EV and labels; turn this off to drop only the slippage estimates", choices: null, restart: false },
   { k: "taker_fee_bp", env: "CTB_TAKER_FEE_BP", kind: "float", min: 0, max: 50, group: G_VENUE, label: "Taker fee bp", help: "Fee schedule for taker legs (Binance standard: 5.0)", choices: null, restart: false },
   { k: "maker_fee_bp", env: "CTB_MAKER_FEE_BP", kind: "float", min: -5, max: 50, group: G_VENUE, label: "Maker fee bp", help: "Fee schedule for maker legs (Binance standard: 2.0)", choices: null, restart: false },
   { k: "slippage_bp", env: "CTB_SLIPPAGE_BP", kind: "float", min: 0, max: 100, group: G_VENUE, label: "Taker entry slip bp", help: "Default until enough taker entries are measured", choices: null, restart: false },
@@ -428,13 +444,15 @@ export class Settings {
     } catch {
       // ignore vault load errors
     }
-    this.binance_keys = {
-      binance: [(process.env.BINANCE_API_KEY || "").trim(), (process.env.BINANCE_API_SECRET || "").trim()],
-      "binance-testnet": [
-        (process.env.BINANCE_TESTNET_API_KEY || "").trim(),
-        (process.env.BINANCE_TESTNET_API_SECRET || "").trim(),
-      ],
+    const readKeys = (venue: VenueName): [string, string] => {
+      const names = binanceKeyEnvNames(venue);
+      const legacy = LEGACY_BINANCE_ENV[venue];
+      return [
+        (process.env[names.key] || process.env[legacy.key] || "").trim(),
+        (process.env[names.secret] || process.env[legacy.secret] || "").trim(),
+      ];
     };
+    this.binance_keys = { binance: readKeys("binance"), "binance-testnet": readKeys("binance-testnet") };
   }
 
   get venue_spec(): VenueSpec {

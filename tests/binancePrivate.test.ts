@@ -355,7 +355,10 @@ test("setTradingStop leaves existing SL intact on replacement failure and cancel
 
 test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and detects partial closure", async () => {
   let remainingPos = 0.05;
-  let closeAllCalled = false;
+  const cancelledOrderIds: string[] = [];
+  const leftoverOrders = [
+    { orderId: 6001, clientOrderId: "cb_old_sl", symbol: "BTCUSDT", side: "SELL", type: "STOP_MARKET", stopPrice: "59000.0", closePosition: true, status: "NEW" },
+  ];
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -364,14 +367,22 @@ test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and d
     if (url.includes("/fapi/v2/positionRisk")) {
       return jsonResponse(remainingPos > 0 ? [{ symbol: "BTCUSDT", positionAmt: String(remainingPos), entryPrice: "60000", markPrice: "60050" }] : []);
     }
+    if (method === "GET" && url.includes("/fapi/v1/openOrders")) {
+      return jsonResponse(leftoverOrders);
+    }
+    if (method === "DELETE" && url.includes("/fapi/v1/order")) {
+      const m = url.match(/orderId=([^&]+)/);
+      if (m) {
+        cancelledOrderIds.push(m[1]);
+        const idx = leftoverOrders.findIndex((o) => String(o.orderId) === m[1]);
+        if (idx >= 0) leftoverOrders.splice(idx, 1);
+      }
+      return jsonResponse({ status: "CANCELED" });
+    }
     if (method === "POST" && url.includes("/fapi/v1/order")) {
       // Simulate partial execution leaving 0.02 open
       remainingPos = 0.02;
       return jsonResponse({ orderId: 8801, symbol: "BTCUSDT", side: "SELL", type: "MARKET", origQty: "0.050", executedQty: "0.030", avgPrice: "60040", status: "PARTIALLY_FILLED" });
-    }
-    if (method === "DELETE" && url.includes("/fapi/v1/allOpenOrders")) {
-      closeAllCalled = true;
-      return jsonResponse({ code: 200 });
     }
     return jsonResponse([]);
   };
@@ -380,7 +391,7 @@ test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and d
   const out = await client.closePositionMarket("BTCUSDT", SAMPLE_FILTERS);
   assert.equal(out.closed, false);
   assert.equal(out.remainingSize, 0.02);
-  assert.equal(closeAllCalled, true);
+  assert.deepEqual(cancelledOrderIds, ["6001"]);
 });
 
 test("BinancePrivateStream handles listen-key renewal, listenKeyExpired reconnect, single-connection guard, and updates", async () => {

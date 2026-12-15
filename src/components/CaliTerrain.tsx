@@ -130,7 +130,7 @@ export function CaliTerrain() {
   const data = useReadings((x) => x.data);
   const loading = useReadings((x) => x.loading);
   const mkt = useStore((s) => s.mkt);
-  const viewHidden = useStore((s) => s.view !== "monitor");
+  const viewHidden = useStore((s) => s.view !== "mon");
   const hiddenRef = useRef(viewHidden);
   hiddenRef.current = viewHidden;
   const decTf = String(useStore((s) => s.ov?.settings?.decision_tf_minutes) ?? data?.tf ?? "5");
