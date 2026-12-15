@@ -266,6 +266,7 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
       getPositions: async () => [{ symbol: "BTCUSDT", side: "long", size: 0.05, entry_price: 60000, mark_price: 60000, unrealised_pnl: 0 }],
       getOpenOrders: async () => [],
       getClosedPnl: async () => [],
+      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
       cancelAll: async () => ({ cancelledSymbols: [] }),
       closePositionMarket: async () => ({ closed: false, order: null, remainingSize: 0.05, prevPosition: { symbol: "BTCUSDT", mark_price: 60000, unrealised_pnl: 0 } }),
       placeOrder: async () => {
@@ -576,6 +577,7 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
         getPositions: async () => [...livePositions],
         getOpenOrders: async () => [],
         getClosedPnl: async () => [],
+        getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
         setLeverage: async () => {},
         placeOrder: async (ord: any) => {
           placeCalls++;
@@ -729,6 +731,7 @@ test("Phase 1: Hedge Mode simultaneous LONG/SHORT, LONG-only & SHORT-only closur
       getPositions: async () => exchangePositions.map((p) => ({ ...p })),
       getOpenOrders: async () => [],
       getClosedPnl: async () => [...closedRows],
+      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
       setLeverage: async () => {},
       cancelAll: async () => ({ cancelledSymbols: [] }),
       placeOrder: async (ord: any) => {
@@ -901,6 +904,7 @@ test("Phase 1: Uncertain order submission preserves provisional trade, halts, an
       getPositions: async () => [],
       getOpenOrders: async () => [],
       getClosedPnl: async () => [],
+      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
       setLeverage: async () => {},
       placeOrder: async () => {
         placeAttempts++;
@@ -1001,6 +1005,7 @@ test("Phase 1: Partial fill + duplicate execution frame + cancellation locks fil
       getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 1.8, currency: "USDT" }),
       getOpenOrders: async () => [],
       getClosedPnl: async () => [],
+      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
       placeProtectiveOrders: async ({ symbol }: any) => {
         protCalls++;
         const tr = eng.trades.find((t) => t.symbol === symbol && t.status === "open");
@@ -1168,6 +1173,7 @@ test("Phase 1: Protective failure triggers side-targeted emergency close; failed
       getPositions: async () => exchangePositions.map((p) => ({ ...p })),
       getOpenOrders: async () => [],
       getClosedPnl: async () => [],
+      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
       setLeverage: async () => {},
       cancelAll: async () => ({ cancelledSymbols: ["BTCUSDT"] }),
       placeOrder: async (ord: any) => {

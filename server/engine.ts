@@ -387,6 +387,7 @@ export class Engine {
       transfers: number;
       equity_delta: number | null;
       income_complete: boolean;
+      accounting_state?: "SYNCING" | "COMPLETE" | "INCOMPLETE" | "UNAVAILABLE" | "ERROR";
       warning: string | null;
       last_income_sync_ms: number | null;
     };
@@ -411,7 +412,13 @@ export class Engine {
       order_id: string | null;
       opened_ts: number;
     }>;
-    open_orders: number;
+    open_orders: number | null;
+    sync?: {
+      accounting_state: "SYNCING" | "COMPLETE" | "INCOMPLETE" | "UNAVAILABLE" | "ERROR";
+      accounting_error: string | null;
+      open_orders: { state: "SYNCING" | "COMPLETE" | "UNKNOWN" | "ERROR"; error: string | null; count: number | null };
+      last_account_sync: number | null;
+    };
     last_sync: number | null;
     private_stream: boolean;
     trading_enabled: boolean;
@@ -589,6 +596,8 @@ export class Engine {
       day_transfers: 0,
       income_complete: false,
       income_warning: null,
+      accounting_state: "SYNCING",
+      accounting_error: null,
       last_income_sync_ms: null,
       seen_income_ids: [],
       income_ledger: [],
@@ -617,6 +626,10 @@ export class Engine {
       day_transfers: Number(raw.day_transfers) || 0,
       income_complete: Boolean(raw.income_complete),
       income_warning: typeof raw.income_warning === "string" ? raw.income_warning : null,
+      accounting_state: ["SYNCING", "COMPLETE", "INCOMPLETE", "UNAVAILABLE", "ERROR"].includes(raw.accounting_state)
+        ? raw.accounting_state
+        : "SYNCING",
+      accounting_error: typeof raw.accounting_error === "string" ? raw.accounting_error : null,
       last_income_sync_ms: typeof raw.last_income_sync_ms === "number" && Number.isFinite(raw.last_income_sync_ms) ? raw.last_income_sync_ms : null,
       seen_income_ids: Array.isArray(raw.seen_income_ids) ? raw.seen_income_ids.map(String).slice(-2000) : [],
       income_ledger: Array.isArray(raw.income_ledger) ? raw.income_ledger.slice(-1000) : [],
@@ -1743,10 +1756,12 @@ export class Engine {
     drawdownPct: number;
     consecutiveLosses: number;
     incomeComplete: boolean;
+    accountingState: "SYNCING" | "COMPLETE" | "INCOMPLETE" | "UNAVAILABLE" | "ERROR";
     warning: string | null;
     equityDelta: number | null;
   }> {
     this.rolloverRiskUtcDay(wallet, nowMs);
+    this.riskState.accounting_state = "SYNCING";
     const dayStartMs = this.riskState.day_start_ts * 1000;
     const dayStartSec = this.riskState.day_start_ts;
     const hasIncomeApi = Boolean(this.privateClient && typeof this.privateClient.getIncomeHistory === "function");
@@ -1760,6 +1775,7 @@ export class Engine {
 
     let warning: string | null = null;
     let complete = false;
+    let fetchError = false;
     let manualEventsAdded = 0;
     let newTransferDelta = 0;
 
@@ -1872,6 +1888,7 @@ export class Engine {
         this.riskState.last_income_sync_ms = nowMs;
       } catch (err: any) {
         complete = false;
+        fetchError = true;
         warning = `Exchange income history fetch failed: ${redactSecrets(String(err?.message || err))}`;
       }
     } else {
@@ -1923,6 +1940,19 @@ export class Engine {
       }
     }
 
+    // Final accounting state machine — consumed by the automatic-entry gate.
+    // UNAVAILABLE: no income endpoint at all. ERROR: exchange fetch threw.
+    // INCOMPLETE: partial/truncated/divergent history (income_complete=false).
+    // COMPLETE: exchange ledger fully synced for the UTC day.
+    this.riskState.accounting_state = !hasIncomeApi
+      ? "UNAVAILABLE"
+      : fetchError
+        ? "ERROR"
+        : this.riskState.income_complete
+          ? "COMPLETE"
+          : "INCOMPLETE";
+    this.riskState.accounting_error = this.riskState.income_warning;
+
     // Track peak equity (adjusted for capital transfers so withdrawals don't trigger fake drawdowns)
     if (wallet.equity > 0) {
       if (newTransferDelta !== 0 && this.riskState.peak_equity > 0) {
@@ -1972,6 +2002,7 @@ export class Engine {
       drawdownPct,
       consecutiveLosses,
       incomeComplete: this.riskState.income_complete,
+      accountingState: this.riskState.accounting_state || "SYNCING",
       warning: this.riskState.income_warning,
       equityDelta,
     };
@@ -1984,12 +2015,31 @@ export class Engine {
       return;
     }
     try {
-      const [wallet, positions, openOrders, closedRows] = await Promise.all([
+      // Open-order sync has an explicit state machine: a failed fetch is UNKNOWN,
+      // never silently "zero orders". Entries are gated on this; reconciliation
+      // falls back to per-order getOrder lookups which fail safe to "uncertain".
+      const openOrdersSync: { state: "SYNCING" | "COMPLETE" | "UNKNOWN" | "ERROR"; error: string | null } = {
+        state: "SYNCING",
+        error: null,
+      };
+      const [wallet, positions, closedRows] = await Promise.all([
         this.privateClient.getWalletBalance(),
         this.privateClient.getPositions(true),
-        this.privateClient.getOpenOrders().catch(() => []),
         this.privateClient.getClosedPnl(undefined, 50).catch(() => []),
       ]);
+      let openOrders: any[] = [];
+      try {
+        openOrders = await this.privateClient.getOpenOrders();
+        openOrdersSync.state = "COMPLETE";
+      } catch (err: any) {
+        openOrdersSync.state = "ERROR";
+        openOrdersSync.error = redactSecrets(String(err?.message || err)).slice(0, 300);
+        this.recordDiagnostic(
+          "reconciliation",
+          "warn",
+          `Open-order synchronization failed (${openOrdersSync.error}); order state is UNKNOWN, not zero`,
+        );
+      }
 
       const { reconciledAny } = await this.reconcileWithExchange(wallet, positions, openOrders, closedRows);
       if (reconciledAny) {
@@ -2036,6 +2086,7 @@ export class Engine {
           transfers: roundTo(this.riskState.day_transfers, 4),
           equity_delta: acctRisk.equityDelta,
           income_complete: acctRisk.incomeComplete,
+          accounting_state: acctRisk.accountingState,
           warning: acctRisk.warning,
           last_income_sync_ms: this.riskState.last_income_sync_ms,
         },
@@ -2066,7 +2117,17 @@ export class Engine {
         external_positions: this.externalPositions,
         emergency_failures: this.emergencyFailures.filter((f) => !f.resolved),
         uncertain_orders: uncertainOrders,
-        open_orders: openOrders.length,
+        open_orders: openOrdersSync.state === "COMPLETE" ? openOrders.length : null,
+        sync: {
+          accounting_state: acctRisk.accountingState,
+          accounting_error: acctRisk.warning,
+          open_orders: {
+            state: openOrdersSync.state,
+            error: openOrdersSync.error,
+            count: openOrdersSync.state === "COMPLETE" ? openOrders.length : null,
+          },
+          last_account_sync: this.riskState.last_income_sync_ms,
+        },
         last_sync: Date.now() / 1000,
         private_stream: this.privateStreamConnected,
         private_stream_health: this.privateStreamHealth,
@@ -3026,15 +3087,23 @@ export class Engine {
       }
 
       // 3. Fetch authoritative live account, exposure & bracket state inside mutex
-      const [wallet, positions, openOrders, dualSide, bracketInfo] = await Promise.all([
+      const [wallet, positions, openOrdersResult, dualSide, bracketInfo] = await Promise.all([
         this.privateClient.getWalletBalance(),
         this.privateClient.getPositions(false),
-        this.privateClient.getOpenOrders(dec.symbol).catch(() => []),
+        this.privateClient.getOpenOrders(dec.symbol).then(
+          (orders) => ({ state: "COMPLETE" as const, orders, error: null as string | null }),
+          (err: any) => ({
+            state: "ERROR" as const,
+            orders: [] as any[],
+            error: redactSecrets(String(err?.message || err)).slice(0, 300),
+          })
+        ),
         this.privateClient.getDualSidePosition?.().catch(() => false) ?? Promise.resolve(false),
         typeof this.privateClient.getSymbolLeverageBracket === "function"
           ? this.privateClient.getSymbolLeverageBracket(dec.symbol, this.s.max_notional_usdt).catch(() => null)
           : Promise.resolve(null),
       ]);
+      const openOrders = openOrdersResult.orders;
 
       if (!wallet || !Number.isFinite(wallet.equity) || wallet.equity <= 0) {
         rejectSignal("gate_skip", `non-positive account equity (${wallet?.equity ?? 0})`);
@@ -3045,6 +3114,29 @@ export class Engine {
       const acctRisk = await this.reconcileDailyAccounting(wallet);
       if (this.haltedReason || !this.s.trading_enabled) {
         rejectSignal("trading_halt", this.haltedReason || "trading halted by risk gate");
+        return;
+      }
+
+      // Mandatory accounting gate: automatic entries require a COMPLETE daily
+      // income ledger. INCOMPLETE/UNAVAILABLE/ERROR/SYNCING all block — a partial
+      // ledger must never bypass daily-loss controls. Positions, protective
+      // orders and manual close/kill are unaffected (they never pass this gate).
+      if (acctRisk.accountingState !== "COMPLETE") {
+        rejectSignal(
+          "accounting_incomplete",
+          `daily accounting ${acctRisk.accountingState}: ${acctRisk.warning || "exchange income history not fully synced"}`
+        );
+        return;
+      }
+
+      // Open-order gate: entries that depend on verified order state must not
+      // proceed while the exchange order list is unknown — a failed fetch is
+      // not "zero orders" and could hide a resting duplicate entry order.
+      if (openOrdersResult.state !== "COMPLETE") {
+        rejectSignal(
+          "open_orders_unknown",
+          `open-order sync ${openOrdersResult.state}: ${openOrdersResult.error || "exchange order state unavailable"}`
+        );
         return;
       }
 
@@ -3807,8 +3899,21 @@ export class Engine {
         return false;
       }
 
-      // Cancel leftover protective orders scoped to this side
-      const remOrders = await this.privateClient.getOpenOrders(tr.symbol).catch(() => []);
+      // Cancel leftover protective orders scoped to this side. If the order list
+      // cannot be fetched we must NOT pretend there is nothing to cancel — the
+      // position is already closed, so log critically and let reconciliation
+      // handle any leftovers rather than silently skipping.
+      let remOrders: any[] = [];
+      try {
+        remOrders = await this.privateClient.getOpenOrders(tr.symbol);
+      } catch (err: any) {
+        this.recordDiagnostic(
+          "order",
+          "critical",
+          `Post-close open-order fetch failed for ${tr.symbol} (${redactSecrets(String(err?.message || err))}); leftover protective orders unverified`,
+          tr.symbol
+        );
+      }
       for (const o of remOrders) {
         const sameSide =
           pos.positionSide !== "BOTH"
@@ -4094,8 +4199,9 @@ export class Engine {
         if (remOpen.length > 0) {
           failures.push(`${remOpen.length} open order(s) remain after kill switch`);
         }
-      } catch {
-        // Ignore if mock/exchange openOrders check fails when positions already captured error or were verified
+      } catch (err: any) {
+        // Unverifiable open orders mean we cannot prove flat — never report killed=true
+        failures.push(`open-order verification failed: ${redactSecrets(String(err?.message || err))}`);
       }
     }
 

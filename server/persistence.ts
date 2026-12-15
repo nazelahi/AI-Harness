@@ -27,6 +27,8 @@ export interface PersistedRiskState {
   day_transfers: number;
   income_complete: boolean;
   income_warning: string | null;
+  accounting_state?: "SYNCING" | "COMPLETE" | "INCOMPLETE" | "UNAVAILABLE" | "ERROR";
+  accounting_error?: string | null;
   last_income_sync_ms: number | null;
   seen_income_ids: string[];
   income_ledger: PersistedIncomeRecord[];

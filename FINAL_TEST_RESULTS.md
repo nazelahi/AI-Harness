@@ -82,3 +82,25 @@ not order execution. No orders were placed or cancelled.
   Notarization skipped — no Apple notarization credentials configured.
 - Interactive GUI runtime (window, fullscreen, drag panels, modals) not
 automated — verified by inspection/build only.
+
+---
+
+## Addendum — Final Critical Repair test run
+
+Command: `npm test` (`tsx --test tests/*.test.ts`)
+
+```
+ℹ tests 99
+ℹ pass 99
+ℹ fail 0
+```
+
+Test files (8): `marketAndQuant`, `securityApi`, `persistencePhase5`,
+`frontendLib`, `binancePrivate`, `persistenceAndReconcile`, `riskAndAccounting`,
+plus NEW `accountingGate` (9 tests) and `credentialStorage` (10 tests).
+
+Also run: `npx tsc --noEmit` → 0 errors; `npm run build` (vite) → OK;
+`npm run electron:build-main` → OK; `npm ci` → clean install.
+
+Real testnet (not mocks): `scripts/testnet-verify.ts` 6/6 PASS;
+`scripts/testnet-lifecycle.ts` 11/11 PASS including Algo-API SL/TP placement.

@@ -508,6 +508,25 @@ export function Alerts({ onRetry }: { onRetry?: () => void }) {
     if (ov.executor_error) {
       a.push(<div key="x" className="alert crit"><b>{v.label}.</b> {ov.executor_error}<a href="#" onClick={keys}>Open keys</a></div>);
     }
+    const acctSync = ov.account?.sync;
+    if (acctSync?.accounting_state && acctSync.accounting_state !== "COMPLETE") {
+      a.push(
+        <div key="acct" className="alert crit">
+          <b>Daily accounting {acctSync.accounting_state}.</b>{" "}
+          {acctSync.accounting_error || "Exchange income history is not fully synced — automatic entries are blocked until it completes. Existing positions remain protected."}
+          <a href="#" onClick={logs}>Diagnostics</a>
+        </div>
+      );
+    }
+    if (acctSync?.open_orders?.state && acctSync.open_orders.state !== "COMPLETE") {
+      a.push(
+        <div key="oo" className="alert crit">
+          <b>Open-order sync {acctSync.open_orders.state}.</b>{" "}
+          {acctSync.open_orders.error || "Exchange order state is unavailable — this is UNKNOWN, not zero orders. New entries are blocked."}
+          <a href="#" onClick={logs}>Diagnostics</a>
+        </div>
+      );
+    }
     const persErr = ov.persistence?.last_save_error || ov.persistence?.last_load_error || ov.persistence?.last_error;
     if (persErr) {
       a.push(<div key="pers" className="alert crit"><b>Persistence error.</b> {persErr}<a href="#" onClick={logs}>Diagnostics</a></div>);
@@ -555,7 +574,16 @@ export function StatusLine() {
         {sock.latencyMs !== null && <> <b>{sock.latencyMs.toFixed(0)}</b> ms</>}
       </span>
       <span><Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : k.provider === "apple" ? "unavailable" : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour} req/h</span>
-      <span><Dot c={privDot} />{v.short} WS <b>{privState}</b>{a?.last_sync ? ` sync ${age(now / 1000 - a.last_sync)}` : ""}</span>
+      <span>
+        <Dot c={privDot} />{v.short} WS <b>{privState}</b>
+        {a?.last_sync ? ` sync ${age(now / 1000 - a.last_sync)}` : ""}
+        {a?.sync?.accounting_state && a.sync.accounting_state !== "COMPLETE" && (
+          <b className="dn" data-tip={a.sync.accounting_error || "Daily accounting incomplete — entries blocked"}> acct:{a.sync.accounting_state.toLowerCase()}</b>
+        )}
+        {a?.sync?.open_orders?.state && a.sync.open_orders.state !== "COMPLETE" && (
+          <b className="dn" data-tip={a.sync.open_orders.error || "Open-order state unknown — entries blocked"}> orders:{a.sync.open_orders.state.toLowerCase()}</b>
+        )}
+      </span>
       {ov.run && <span data-tip={ov.run.name}>Run <b>{ov.run.id}</b></span>}
       <span>Mode <b className={modeCls}>{modeLabel}</b>{st.exploration_mode && <b style={{ color: "var(--accent)" }}>+ explore</b>}</span>
       <span>Labelled <b>{ov.labelled_total}</b></span>

@@ -111,6 +111,8 @@ export interface NormalizedOrder {
   raw_status: string;
   positionSide?: "BOTH" | "LONG" | "SHORT";
   update_time: number;
+  /** True for conditional orders living on the Algo Order API (/fapi/v1/algoOrder). */
+  is_algo?: boolean;
 }
 
 export interface NormalizedPosition {
@@ -284,7 +286,68 @@ export function mapOrderTypeToDisplay(rawType: string): string {
   if (t === "MARKET") return "Market";
   if (t === "STOP_MARKET") return "StopMarket";
   if (t === "TAKE_PROFIT_MARKET") return "TakeProfitMarket";
+  if (t === "STOP") return "Stop";
+  if (t === "TAKE_PROFIT") return "TakeProfit";
+  if (t === "TRAILING_STOP_MARKET") return "TrailingStopMarket";
   return rawType;
+}
+
+/** Conditional order types Binance requires on the Algo Order API (since 2025-12-09). */
+export const ALGO_ORDER_TYPE_MAP: Record<string, string> = {
+  StopMarket: "STOP_MARKET",
+  TakeProfitMarket: "TAKE_PROFIT_MARKET",
+  Stop: "STOP",
+  TakeProfit: "TAKE_PROFIT",
+  TrailingStopMarket: "TRAILING_STOP_MARKET",
+};
+
+export function isAlgoOrderType(orderType: string): boolean {
+  return orderType in ALGO_ORDER_TYPE_MAP || ["STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT", "TRAILING_STOP_MARKET"].includes(String(orderType || "").toUpperCase());
+}
+
+/** Map an Algo Order API status to the NormalizedOrder status vocabulary. */
+export function normalizeAlgoOrderStatus(rawStatus: string): string {
+  const s = String(rawStatus || "").toUpperCase();
+  if (s === "NEW" || s === "TRIGGERING") return "New";
+  if (s === "TRIGGERED") return "Triggered";
+  if (s === "FINISHED") return "Filled";
+  if (s === "CANCELED" || s === "CANCELLED") return "Cancelled";
+  if (s === "EXPIRED") return "Expired";
+  if (s === "REJECTED") return "Rejected";
+  return rawStatus || "Unknown";
+}
+
+/** Normalize a /fapi/v1/algoOrder or /fapi/v1/openAlgoOrders row. */
+export function normalizeBinanceAlgoOrder(raw: any): NormalizedOrder {
+  const algoId = raw?.algoId ?? raw?.algo_id;
+  const orderType = String(raw?.orderType || raw?.order_type || raw?.type || "").toUpperCase();
+  const clientAlgoId = String(raw?.clientAlgoId || raw?.client_algo_id || "");
+  const sideRaw = String(raw?.side || "").toUpperCase();
+  const trigger = Number(raw?.triggerPrice ?? raw?.stopPrice ?? raw?.trigger_price ?? 0);
+  const status = normalizeAlgoOrderStatus(String(raw?.algoStatus || raw?.status || "NEW"));
+  return {
+    order_id: algoId != null ? `algo:${algoId}` : `algo:${clientAlgoId}`,
+    orderId: algoId != null ? String(algoId) : "",
+    client_order_id: clientAlgoId,
+    symbol: String(raw?.symbol || "").toUpperCase(),
+    side: sideRaw === "BUY" ? "Buy" : "Sell",
+    order_type: mapOrderTypeToDisplay(orderType),
+    raw_type: orderType,
+    qty: Number(raw?.quantity ?? raw?.origQty ?? 0),
+    executed_qty: Number(raw?.actualQty ?? raw?.executedQty ?? 0),
+    price: Number(raw?.price ?? 0),
+    avg_price: Number(raw?.actualPrice ?? raw?.avgPrice ?? 0),
+    stop_price: Number.isFinite(trigger) && trigger > 0 ? trigger : null,
+    reduce_only: Boolean(raw?.reduceOnly),
+    close_position: Boolean(raw?.closePosition),
+    time_in_force: String(raw?.timeInForce || ""),
+    working_type: String(raw?.workingType || ""),
+    status,
+    raw_status: String(raw?.algoStatus || raw?.status || ""),
+    positionSide: (raw?.positionSide === "LONG" || raw?.positionSide === "SHORT" ? raw.positionSide : "BOTH") as "BOTH" | "LONG" | "SHORT",
+    update_time: Number(raw?.updateTime ?? raw?.createTime ?? Date.now()),
+    is_algo: true,
+  };
 }
 
 export function generateClientOrderId(prefix = "cb"): string {
@@ -633,6 +696,7 @@ export class BinancePrivateClient {
   private timeOffsetMs = 0;
   private dualSidePosition: boolean | null = null;
   private bracketCache = new Map<string, { fetchedAt: number; tiers: LeverageBracketTier[] }>();
+  private filtersCache = new Map<string, InstrumentFilters | null>();
   private apiKey: string;
   private apiSecret: string;
   private venueSpec: { private_rest: string; name?: string };
@@ -771,15 +835,29 @@ export class BinancePrivateClient {
   async getPositions(includeOrders = true): Promise<NormalizedPosition[]> {
     const [positions, openOrders] = await Promise.all([
       this.request("GET", "/fapi/v2/positionRisk"),
-      includeOrders ? this.getOpenOrders().catch(() => []) : Promise.resolve([]),
+      // Open-order failure must propagate: returning [] here would make every
+      // position look unprotected and could trigger duplicate SL/TP placement.
+      includeOrders ? this.getOpenOrders() : Promise.resolve([]),
     ]);
     return normalizePositionRisk(positions || [], openOrders);
   }
 
   async getOpenOrders(symbol?: string): Promise<NormalizedOrder[]> {
     const params = symbol ? { symbol: symbol.toUpperCase() } : {};
-    const orders = await this.request("GET", "/fapi/v1/openOrders", params);
-    return (orders || []).map(normalizeBinanceOrder);
+    // Conditional/protective orders live on the Algo Order API since 2025-12-09.
+    // BOTH lists must succeed — a partial merge would hide protective orders and
+    // could trigger duplicate SL/TP placement. Any failure throws (UNKNOWN state).
+    const [orders, algoOrders] = await Promise.all([
+      this.request("GET", "/fapi/v1/openOrders", params),
+      this.request("GET", "/fapi/v1/openAlgoOrders", params).catch((err: any) => {
+        // Testnets/environments without the algo surface: treat as empty ONLY on
+        // explicit "endpoint not found" style errors; otherwise propagate.
+        const msg = String(err?.message || "");
+        if (/404|not found|unknown endpoint/i.test(msg)) return [];
+        throw err;
+      }),
+    ]);
+    return [...(orders || []).map(normalizeBinanceOrder), ...(algoOrders || []).map(normalizeBinanceAlgoOrder)];
   }
 
   async getOrder(symbol: string, query: { orderId?: string; clientOrderId?: string }): Promise<NormalizedOrder | null> {
@@ -950,6 +1028,14 @@ export class BinancePrivateClient {
       positionSide = "BOTH";
     }
 
+    // Conditional orders (STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT /
+    // TRAILING_STOP_MARKET) are rejected by /fapi/v1/order with -4120 and must go
+    // through the Algo Order API.
+    const algoType = ALGO_ORDER_TYPE_MAP[String(order.orderType || "")];
+    if (algoType) {
+      return this.placeAlgoOrder({ ...order, positionSide }, algoType, filters, dualSide);
+    }
+
     const { params, clientOrderId } = buildBinanceOrderParams({ ...order, positionSide }, filters, dualSide);
 
     const lookupExisting = async (origErr: BinanceError): Promise<NormalizedOrder | null> => {
@@ -1028,9 +1114,95 @@ export class BinancePrivateClient {
     }
   }
 
-  async cancelOrder(symbol: string, orderId: string): Promise<NormalizedOrder | null> {
+  /** Fetch exchangeInfo filters for a symbol when the caller didn't supply them. */
+  private async resolveInstrumentFilters(symbol: string): Promise<InstrumentFilters | undefined> {
+    const key = symbol.toUpperCase();
+    if (this.filtersCache.has(key)) return this.filtersCache.get(key) || undefined;
     try {
-      const res = await this.request("DELETE", "/fapi/v1/order", { symbol: symbol.toUpperCase(), orderId: String(orderId) });
+      const info = await this.request("GET", "/fapi/v1/exchangeInfo");
+      const inst = (info?.symbols || []).find((s: any) => String(s?.symbol).toUpperCase() === key);
+      const parsed = inst ? parseInstrumentFilters(inst) : null;
+      this.filtersCache.set(key, parsed);
+      return parsed || undefined;
+    } catch (err: any) {
+      this.onDiagnostic?.("binance_filters", `exchangeInfo lookup failed for ${key}: ${err?.message || err}`, "warn");
+      return undefined;
+    }
+  }
+
+  /**
+   * Place a conditional (algo) order via POST /fapi/v1/algoOrder.
+   * Note: the endpoint expects `triggerPrice` (not `stopPrice`) and
+   * `clientAlgoId` (not `newClientOrderId`); response id field is `algoId`.
+   */
+  private async placeAlgoOrder(
+    order: OrderRequest,
+    algoType: string,
+    filters?: InstrumentFilters,
+    dualSide = false
+  ): Promise<NormalizedOrder> {
+    const symbol = String(order.symbol || "").trim().toUpperCase();
+    const clientAlgoId = (order.clientOrderId || generateClientOrderId("cb_alg")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36);
+    const f = filters || (await this.resolveInstrumentFilters(symbol));
+    const params: Record<string, any> = {
+      symbol,
+      side: order.side === "Buy" ? "BUY" : "SELL",
+      algoType: "CONDITIONAL",
+      // The Algo Order API names the conditional type field `type`
+      // (values: STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT / TRAILING_STOP_MARKET).
+      type: algoType,
+      clientAlgoId,
+    };
+    if (dualSide && order.positionSide && order.positionSide !== "BOTH") {
+      params.positionSide = order.positionSide;
+    }
+    if (order.stopPrice != null && Number(order.stopPrice) > 0) {
+      const rawTrig = Number(order.stopPrice);
+      params.triggerPrice = f ? formatStep(rawTrig, f.tickSize, "nearest") : String(rawTrig);
+    } else if (algoType !== "TRAILING_STOP_MARKET") {
+      throw new BinanceValidationError(`Algo order ${algoType} on ${symbol} requires stopPrice/triggerPrice`);
+    }
+    if (order.price != null && Number(order.price) > 0) {
+      const rawPx = Number(order.price);
+      params.price = f ? formatStep(rawPx, f.tickSize, "nearest") : String(rawPx);
+    }
+    // Algo API only accepts MARK_PRICE / CONTRACT_PRICE working types.
+    const wt = String(order.workingType || "").toUpperCase();
+    params.workingType = wt === "MARK_PRICE" ? "MARK_PRICE" : "CONTRACT_PRICE";
+    if (order.closePosition) params.closePosition = "true";
+    if (order.reduceOnly) params.reduceOnly = "true";
+    if (!order.closePosition && order.qty != null && Number(order.qty) > 0) {
+      const rawQty = Number(order.qty);
+      params.quantity = f ? formatStep(rawQty, f.qtyStep, "floor") : String(rawQty);
+    }
+
+    try {
+      const res = await this.request("POST", "/fapi/v1/algoOrder", params);
+      const normalized = normalizeBinanceAlgoOrder(res);
+      // Keep client id visible for idempotent reconciliation
+      if (!normalized.client_order_id) normalized.client_order_id = clientAlgoId;
+      return normalized;
+    } catch (err: any) {
+      this.onDiagnostic?.("binance_algo_order_error", `${symbol} ${params.side} ${algoType} failed: ${err?.message || err}`, "error");
+      throw err;
+    }
+  }
+
+  async cancelOrder(symbol: string, orderId: string): Promise<NormalizedOrder | null> {
+    const idStr = String(orderId);
+    if (idStr.startsWith("algo:")) {
+      const algoId = idStr.slice(5);
+      try {
+        const res = await this.request("DELETE", "/fapi/v1/algoOrder", { symbol: symbol.toUpperCase(), algoId });
+        return normalizeBinanceAlgoOrder(res?.algoId != null ? res : { ...res, algoId, symbol: symbol.toUpperCase() });
+      } catch (err: any) {
+        // -2011 unknown order -> treat like regular cancel miss
+        if (err instanceof BinanceError && err.code === -2011) return null;
+        throw err;
+      }
+    }
+    try {
+      const res = await this.request("DELETE", "/fapi/v1/order", { symbol: symbol.toUpperCase(), orderId: idStr });
       return normalizeBinanceOrder(res);
     } catch (err: any) {
       if (err instanceof BinanceError && err.code === -2011) {
@@ -1042,9 +1214,19 @@ export class BinancePrivateClient {
   }
 
   async cancelAll(symbol?: string): Promise<{ cancelledSymbols: string[] }> {
+    const cancelAlgoFor = async (sym: string) => {
+      try {
+        await this.request("DELETE", "/fapi/v1/algoOpenOrders", { symbol: sym });
+      } catch (err: any) {
+        const msg = String(err?.message || "");
+        if (!/404|not found|unknown endpoint/i.test(msg)) throw err;
+      }
+    };
     if (symbol) {
-      await this.request("DELETE", "/fapi/v1/allOpenOrders", { symbol: symbol.toUpperCase() });
-      return { cancelledSymbols: [symbol.toUpperCase()] };
+      const sym = symbol.toUpperCase();
+      await this.request("DELETE", "/fapi/v1/allOpenOrders", { symbol: sym });
+      await cancelAlgoFor(sym);
+      return { cancelledSymbols: [sym] };
     }
     const open = await this.getOpenOrders();
     const syms = Array.from(new Set(open.map((o) => o.symbol)));
@@ -1053,6 +1235,7 @@ export class BinancePrivateClient {
     for (const s of syms) {
       try {
         await this.request("DELETE", "/fapi/v1/allOpenOrders", { symbol: s });
+        await cancelAlgoFor(s);
         cancelledSymbols.push(s);
       } catch (err: any) {
         errors.push(`${s}: ${err?.message || err}`);
@@ -1303,7 +1486,13 @@ export class BinancePrivateClient {
 
     // Cancel leftover protective/closing orders only for THIS position side, and preserve stops on partial close when requested
     if (rem <= 0 || !opts.preserveStopsIfPartial) {
-      const remainingOpen = await this.getOpenOrders(upper).catch(() => []);
+      let remainingOpen: NormalizedOrder[] = [];
+      try {
+        remainingOpen = await this.getOpenOrders(upper);
+      } catch (err: any) {
+        // Order state unknown — do NOT pretend there is nothing to cancel.
+        this.onDiagnostic?.("binance_cleanup", `Post-close open-order fetch failed for ${upper}: ${err?.message || err}; leftover orders unverified`, "error");
+      }
       for (const o of remainingOpen) {
         const sameSide =
           pos.positionSide !== "BOTH"

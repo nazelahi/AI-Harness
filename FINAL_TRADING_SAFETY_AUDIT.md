@@ -68,3 +68,18 @@ endpoint compatibility — **not** order execution.
 - No live order has ever been submitted by this audit.
 - Live trading remains disabled by default and requires the typed
   `ENABLE LIVE FUTURES` confirmation plus passing all runtime gates.
+
+---
+
+## Addendum — Final Critical Repair (accounting gate, open-order state, Algo API)
+
+| Item | Status |
+|---|---|
+| `income_complete=false` / incomplete income history could coexist with automatic entries | FIXED_AND_VERIFIED — `accounting_state` machine (`SYNCING/COMPLETE/INCOMPLETE/UNAVAILABLE/ERROR`) in `reconcileDailyAccounting()`; `executeSignalUnlocked()` rejects `accounting_incomplete` before any automatic order |
+| Accounting unavailable/error also blocks entries | FIXED_AND_VERIFIED — gate requires `COMPLETE`; `UNAVAILABLE`/`ERROR`/`INCOMPLETE` all reject |
+| Positions protected during accounting failure | FIXED_AND_VERIFIED — management loop unaffected; no auto-liquidation; tested |
+| `getOpenOrders()` failure silently treated as `[]` | FIXED_AND_VERIFIED — typed `openOrdersSync` (`SYNCING/COMPLETE/UNKNOWN/ERROR`); `open_orders=null` when not COMPLETE; entry gate rejects `open_orders_unknown`; dashboard shows state, never false-green |
+| `getPositions(true)` hid order-fetch failure → false "unprotected" → duplicate SL/TP risk | FIXED_AND_VERIFIED — failure now propagates |
+| Protective orders not duplicated/cancelled on incomplete info | FIXED_AND_VERIFIED — `setTradingStop` verifies in merged open+algo order list before cancelling stale orders |
+| **Binance Algo Order API migration (-4120)** | FIXED_AND_VERIFIED ON TESTNET — conditional orders routed to `/fapi/v1/algoOrder` (`algoType=CONDITIONAL`, `type`, `triggerPrice`, `clientAlgoId`); `getOpenOrders` merges `openAlgoOrders`; `algo:`-prefixed ids cancel via `/fapi/v1/algoOrder`; `cancelAll` clears `algoOpenOrders` |
+| Testnet order execution | VERIFIED — `scripts/testnet-lifecycle.ts` 11/11 PASS on real Binance Futures Testnet: market entry, SL/TP placement, open-order verify, partial reduce, emergency flatten, flat verify. No live orders/credentials |

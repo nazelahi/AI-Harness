@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { readVaultFromDb, writeVaultToDb } from "./db.ts";
 
 const SECRETS_DIR = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data");
-const MASTER_KEY_FILE = path.join(SECRETS_DIR, ".master.key");
-const VAULT_FILE = path.join(SECRETS_DIR, "secrets.enc.json");
+const LEGACY_MASTER_KEY_FILE = ".master.key";
+const SAFE_STORAGE_KEY_FILE = "master.key.bin";
 
 export interface EncryptedVault {
   version: 1;
@@ -13,31 +15,231 @@ export interface EncryptedVault {
   entries: Record<string, { iv: string; tag: string; data: string }>;
 }
 
-function getOrCreateMasterKey(dir = SECRETS_DIR): Buffer {
-  const envKey = (process.env.CALIBRAIN_MASTER_KEY || "").trim();
-  if (envKey) {
-    return crypto.createHash("sha256").update(envKey).digest();
-  }
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const keyPath = path.join(dir, ".master.key");
-  if (fs.existsSync(keyPath)) {
+/**
+ * A master-key backend produces the 32-byte AES key that protects the vault.
+ * Backends never expose the key to the renderer or to logs.
+ */
+export interface MasterKeyBackend {
+  /** Stable identifier, e.g. "env", "electron-safe-storage", "machine-derived". */
+  id: string;
+  /** Human-readable security level for diagnostics/UI. */
+  securityLevel: string;
+  /** Return the raw 32-byte key, or null when this backend is unavailable. */
+  getKey(): Buffer | null;
+}
+
+let registeredBackend: MasterKeyBackend | null = null;
+let migrationStatus: { ok: boolean | null; message: string | null; at: number | null } = {
+  ok: null,
+  message: null,
+  at: null,
+};
+
+/** Called once at process start (Electron main) before any vault access. */
+export function registerMasterKeyBackend(backend: MasterKeyBackend): void {
+  registeredBackend = backend;
+}
+
+export function getMasterKeyBackendInfo(): { id: string; securityLevel: string } | null {
+  return registeredBackend ? { id: registeredBackend.id, securityLevel: registeredBackend.securityLevel } : null;
+}
+
+export function getSecretMigrationStatus() {
+  return { ...migrationStatus };
+}
+
+function sha256Key(material: string): Buffer {
+  return crypto.createHash("sha256").update(material).digest();
+}
+
+function readLegacyMasterKey(dir: string): Buffer | null {
+  const keyPath = path.join(dir, LEGACY_MASTER_KEY_FILE);
+  try {
+    if (!fs.existsSync(keyPath)) return null;
     const raw = fs.readFileSync(keyPath, "utf-8").trim();
-    if (/^[0-9a-f]{64}$/i.test(raw)) {
-      return Buffer.from(raw, "hex");
-    }
+    if (/^[0-9a-f]{64}$/i.test(raw)) return Buffer.from(raw, "hex");
+  } catch {
+    // unreadable legacy key -> treat as absent
   }
-  const key = crypto.randomBytes(32);
-  fs.writeFileSync(keyPath, key.toString("hex") + "\n", { mode: 0o600 });
-  return key;
+  return null;
+}
+
+/** Best-effort OS machine identifier. Never throws; "" when unavailable. */
+function machineId(): string {
+  try {
+    if (process.platform === "darwin") {
+      const out = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const m = out.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/);
+      if (m) return m[1];
+    } else if (process.platform === "linux") {
+      for (const p of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+        try {
+          const v = fs.readFileSync(p, "utf8").trim();
+          if (v) return v;
+        } catch { /* try next */ }
+      }
+    } else if (process.platform === "win32") {
+      const out = execFileSync("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const m = out.match(/MachineGuid\s+REG_SZ\s+([0-9a-f-]+)/i);
+      if (m) return m[1];
+    }
+  } catch {
+    // fall through
+  }
+  return "";
+}
+
+/**
+ * Non-Electron fallback: derive the vault key from the OS machine identity and
+ * the data directory. The key is NEVER written to disk — it is recomputed at
+ * each start. Security level: protects the vault against data-directory-only
+ * exfiltration; does NOT protect against full compromise of the machine
+ * (attacker on the same host can re-derive it). This is explicitly NOT
+ * OS-Keychain protection.
+ */
+function machineDerivedBackend(dir: string): MasterKeyBackend {
+  return {
+    id: "machine-derived",
+    securityLevel: "machine-derived key (non-Electron; data-dir exfiltration resistant, NOT OS Keychain)",
+    getKey() {
+      const mid = machineId();
+      // Machine identity only — deliberately NOT the data dir, so a copied or
+      // relocated .data directory keeps working on the same machine while the
+      // key still never exists on disk.
+      const host = `${os.hostname()}|${os.userInfo().username}`;
+      const material = mid ? `calibrain|${mid}|vault` : `calibrain|${host}|vault`;
+      return crypto.scryptSync(material, "calibrain-vault-salt", 32);
+    },
+  };
+}
+
+function resolveBackendKey(dir: string): { key: Buffer; backendId: string } {
+  const envKey = (process.env.CALIBRAIN_MASTER_KEY || "").trim();
+  if (envKey) return { key: sha256Key(envKey), backendId: "env" };
+  if (registeredBackend) {
+    const k = registeredBackend.getKey();
+    if (k && k.length === 32) return { key: k, backendId: registeredBackend.id };
+  }
+  const k = machineDerivedBackend(dir).getKey();
+  if (k) return { key: k, backendId: "machine-derived" };
+  throw new Error("No credential encryption backend available (set CALIBRAIN_MASTER_KEY or run under Electron)");
+}
+
+const keyCache = new Map<string, { key: Buffer; backendId: string }>();
+
+function getMasterKey(dir: string): { key: Buffer; backendId: string } {
+  const cached = keyCache.get(dir);
+  if (cached) return cached;
+  const resolved = resolveBackendKey(dir);
+  keyCache.set(dir, resolved);
+  return resolved;
+}
+
+/** Test hook: clear cached keys and backend registration. */
+export function resetSecretKeyCache(): void {
+  keyCache.clear();
+  registeredBackend = null;
+  migrationStatus = { ok: null, message: null, at: null };
+}
+
+function decryptEntry(key: Buffer, entry: { iv: string; tag: string; data: string }): string | null {
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(entry.iv, "hex"));
+    decipher.setAuthTag(Buffer.from(entry.tag, "hex"));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(entry.data, "hex")),
+      decipher.final(),
+    ]).toString("utf8");
+    return plain || null;
+  } catch {
+    return null;
+  }
+}
+
+function encryptEntry(key: Buffer, value: string): { iv: string; tag: string; data: string } {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return { iv: iv.toString("hex"), tag: cipher.getAuthTag().toString("hex"), data: encrypted.toString("hex") };
+}
+
+/**
+ * One-time migration: legacy `.master.key` file + `secrets.enc.json` vault ->
+ * resolved backend key. Decrypts every entry with the legacy key, re-encrypts
+ * with the new key, verifies a full roundtrip, and only then renames the old
+ * key file (never deletes it). Safe to call on every start — it no-ops once
+ * `.master.key` is gone.
+ */
+export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault, writeVault: (v: EncryptedVault) => void): { migrated: boolean; entries: number; error: string | null } {
+  const legacyKey = readLegacyMasterKey(dir);
+  if (!legacyKey) return { migrated: false, entries: 0, error: null };
+
+  try {
+    const vault = readVault();
+    const names = Object.keys(vault.entries || {});
+    if (!names.length) {
+      // No credentials to migrate; retire the stray key file anyway after verifying vault is empty
+      const retired = path.join(dir, `${LEGACY_MASTER_KEY_FILE}.migrated-${Date.now()}`);
+      fs.renameSync(path.join(dir, LEGACY_MASTER_KEY_FILE), retired);
+      migrationStatus = { ok: true, message: "legacy key retired (vault empty)", at: Date.now() / 1000 };
+      return { migrated: true, entries: 0, error: null };
+    }
+
+    const { key: newKey } = getMasterKey(dir);
+    const migratedEntries: EncryptedVault["entries"] = {};
+    for (const name of names) {
+      const plain = decryptEntry(legacyKey, vault.entries[name]);
+      if (plain == null) {
+        migrationStatus = { ok: false, message: `entry "${name}" failed legacy decrypt`, at: Date.now() / 1000 };
+        return { migrated: false, entries: 0, error: `entry ${name} failed legacy decrypt` };
+      }
+      migratedEntries[name] = encryptEntry(newKey, plain);
+    }
+
+    const next: EncryptedVault = { ...vault, entries: migratedEntries, updated_at: Date.now() / 1000 };
+    writeVault(next);
+
+    // Verify: every entry must decrypt under the NEW key before retiring old material
+    for (const name of names) {
+      if (decryptEntry(newKey, migratedEntries[name]) == null) {
+        migrationStatus = { ok: false, message: `post-migration verify failed for "${name}"`, at: Date.now() / 1000 };
+        return { migrated: false, entries: 0, error: `verify failed for ${name}` };
+      }
+    }
+
+    const retired = path.join(dir, `${LEGACY_MASTER_KEY_FILE}.migrated-${Date.now()}`);
+    fs.renameSync(path.join(dir, LEGACY_MASTER_KEY_FILE), retired);
+    keyCache.delete(dir); // force re-resolve is unnecessary; key already resolved, but keep cache coherent
+    migrationStatus = { ok: true, message: `migrated ${names.length} credential(s) to ${getMasterKey(dir).backendId}`, at: Date.now() / 1000 };
+    return { migrated: true, entries: names.length, error: null };
+  } catch (err: any) {
+    migrationStatus = { ok: false, message: `migration failed: ${String(err?.message || err)}`, at: Date.now() / 1000 };
+    return { migrated: false, entries: 0, error: String(err?.message || err) };
+  }
 }
 
 export class SecretVault {
   private dir: string;
   private vaultPath: string;
+  private migrated = false;
 
   constructor(baseDir = SECRETS_DIR, fileName = "secrets.enc.json") {
     this.dir = baseDir;
     this.vaultPath = path.join(baseDir, fileName);
+  }
+
+  private ensureMigrated(): void {
+    if (this.migrated) return;
+    this.migrated = true;
+    migrateLegacyVault(this.dir, () => this.readVault(), (v) => this.writeVault(v));
   }
 
   private readVault(): EncryptedVault {
@@ -73,7 +275,8 @@ export class SecretVault {
   }
 
   setMany(updates: Record<string, string>): void {
-    const key = getOrCreateMasterKey(this.dir);
+    this.ensureMigrated();
+    const { key } = getMasterKey(this.dir);
     const vault = this.readVault();
     for (const [name, value] of Object.entries(updates)) {
       const trimmed = String(value ?? "").trim();
@@ -81,40 +284,34 @@ export class SecretVault {
         delete vault.entries[name];
         continue;
       }
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-      const encrypted = Buffer.concat([cipher.update(trimmed, "utf8"), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      vault.entries[name] = {
-        iv: iv.toString("hex"),
-        tag: tag.toString("hex"),
-        data: encrypted.toString("hex"),
-      };
+      vault.entries[name] = encryptEntry(key, trimmed);
     }
     vault.updated_at = Date.now() / 1000;
     this.writeVault(vault);
   }
 
   getAll(): Record<string, string> {
+    this.ensureMigrated();
     const out: Record<string, string> = {};
     const vault = this.readVault();
     const entries = Object.entries(vault.entries);
     if (!entries.length) return out;
-    const key = getOrCreateMasterKey(this.dir);
+    const { key } = getMasterKey(this.dir);
     for (const [name, entry] of entries) {
-      try {
-        const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(entry.iv, "hex"));
-        decipher.setAuthTag(Buffer.from(entry.tag, "hex"));
-        const plain = Buffer.concat([
-          decipher.update(Buffer.from(entry.data, "hex")),
-          decipher.final(),
-        ]).toString("utf8");
-        if (plain) out[name] = plain;
-      } catch {
-        // skip unreadable entry
-      }
+      const plain = decryptEntry(key, entry);
+      if (plain != null) out[name] = plain;
     }
     return out;
+  }
+
+  /** Exposed for diagnostics/UI: which backend protects this vault. */
+  backendInfo(): { id: string; securityLevel: string } {
+    const { backendId } = getMasterKey(this.dir);
+    if (registeredBackend && backendId === registeredBackend.id) {
+      return { id: registeredBackend.id, securityLevel: registeredBackend.securityLevel };
+    }
+    if (backendId === "env") return { id: "env", securityLevel: "CALIBRAIN_MASTER_KEY environment variable" };
+    return { id: backendId, securityLevel: machineDerivedBackend(this.dir).securityLevel };
   }
 }
 

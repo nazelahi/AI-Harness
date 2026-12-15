@@ -239,7 +239,9 @@ test("placeOrder safely retries once with identical clientOrderId if exchange lo
 
 test("setTradingStop verifies protective orders in openOrders and rejects unverified SL/TP placement", async () => {
   const openOrdersList: any[] = [];
+  const openAlgoOrdersList: any[] = [];
   let injectVerifiedOrders = true;
+  let algoSeq = 7000;
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -248,13 +250,42 @@ test("setTradingStop verifies protective orders in openOrders and rejects unveri
     if (url.includes("/fapi/v2/positionRisk")) {
       return jsonResponse([{ symbol: "BTCUSDT", positionAmt: "0.020", entryPrice: "60000", markPrice: "60200", leverage: "3", unRealizedProfit: "4" }]);
     }
+    if (method === "GET" && url.includes("/fapi/v1/openAlgoOrders")) {
+      return jsonResponse(openAlgoOrdersList);
+    }
     if (method === "GET" && url.includes("/fapi/v1/openOrders")) {
       return jsonResponse(openOrdersList);
+    }
+    if (method === "DELETE" && url.includes("/fapi/v1/algoOrder")) {
+      const m = url.match(/algoId=([^&]+)/);
+      const idx = openAlgoOrdersList.findIndex((o) => String(o.algoId) === (m?.[1] || ""));
+      if (idx >= 0) openAlgoOrdersList.splice(idx, 1);
+      return jsonResponse({ code: 200, msg: "success" });
     }
     if (method === "DELETE" && url.includes("/fapi/v1/order")) {
       const idx = openOrdersList.findIndex((o) => url.includes(`orderId=${o.orderId}`));
       if (idx >= 0) openOrdersList.splice(idx, 1);
       return jsonResponse({ status: "CANCELED" });
+    }
+    if (method === "POST" && url.includes("/fapi/v1/algoOrder")) {
+      const body = String(init?.body || "");
+      const param = (k: string) => decodeURIComponent((body.match(new RegExp(`(?:^|&)${k}=([^&]*)`)) || [])[1] || "");
+      const orderType = param("type");
+      const ord = {
+        algoId: ++algoSeq,
+        clientAlgoId: param("clientAlgoId"),
+        symbol: "BTCUSDT",
+        side: param("side"),
+        orderType,
+        triggerPrice: param("triggerPrice"),
+        closePosition: param("closePosition") === "true",
+        workingType: param("workingType"),
+        algoStatus: "NEW",
+        createTime: Date.now(),
+        updateTime: Date.now(),
+      };
+      if (injectVerifiedOrders) openAlgoOrdersList.push(ord);
+      return jsonResponse(ord);
     }
     if (method === "POST" && url.includes("/fapi/v1/order")) {
       const body = String(init?.body || "");
@@ -278,12 +309,13 @@ test("setTradingStop verifies protective orders in openOrders and rejects unveri
   const client = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetch });
   const res = await client.setTradingStop({ symbol: "BTCUSDT", stopLoss: 59500, takeProfit: 61500, filters: SAMPLE_FILTERS });
   assert.equal(res.verified, true);
-  assert.equal(res.slOrder?.order_id, "7001");
-  assert.equal(res.tpOrder?.order_id, "7002");
+  assert.equal(res.slOrder?.order_id, "algo:7001");
+  assert.equal(res.tpOrder?.order_id, "algo:7002");
 
   // If exchange silently omits protective order from openOrders, setTradingStop MUST throw
   injectVerifiedOrders = false;
   openOrdersList.length = 0;
+  openAlgoOrdersList.length = 0;
   await assert.rejects(
     () => client.setTradingStop({ symbol: "BTCUSDT", stopLoss: 59400, filters: SAMPLE_FILTERS }),
     (err) => err instanceof BinanceError && /could not be verified/.test(err.message)
@@ -291,12 +323,12 @@ test("setTradingStop verifies protective orders in openOrders and rejects unveri
 });
 
 test("setTradingStop leaves existing SL intact on replacement failure and cancels stale SL only after verified placement", async () => {
-  const openOrdersList: any[] = [
-    { orderId: 6001, clientOrderId: "cb_old_sl", symbol: "BTCUSDT", side: "SELL", type: "STOP_MARKET", stopPrice: "59000.0", closePosition: true, status: "NEW" },
+  const openAlgoOrdersList: any[] = [
+    { algoId: 6001, clientAlgoId: "cb_old_sl", symbol: "BTCUSDT", side: "SELL", orderType: "STOP_MARKET", triggerPrice: "59000.0", closePosition: true, algoStatus: "NEW", positionSide: "BOTH", createTime: Date.now(), updateTime: Date.now() },
   ];
   const deletedOrderIds: string[] = [];
   let failPlacement = true;
-  let seq = 7100;
+  let algoSeq = 7100;
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -305,35 +337,45 @@ test("setTradingStop leaves existing SL intact on replacement failure and cancel
     if (url.includes("/fapi/v2/positionRisk")) {
       return jsonResponse([{ symbol: "BTCUSDT", positionAmt: "0.020", entryPrice: "60000", markPrice: "60200", leverage: "3", unRealizedProfit: "4" }]);
     }
+    if (method === "GET" && url.includes("/fapi/v1/openAlgoOrders")) {
+      return jsonResponse(openAlgoOrdersList);
+    }
     if (method === "GET" && url.includes("/fapi/v1/openOrders")) {
-      return jsonResponse(openOrdersList);
+      return jsonResponse([]);
+    }
+    if (method === "DELETE" && url.includes("/fapi/v1/algoOrder")) {
+      const m = url.match(/algoId=([^&]+)/);
+      if (m) {
+        deletedOrderIds.push(m[1]);
+        const idx = openAlgoOrdersList.findIndex((o) => String(o.algoId) === m[1]);
+        if (idx >= 0) openAlgoOrdersList.splice(idx, 1);
+      }
+      return jsonResponse({ code: 200, msg: "success" });
     }
     if (method === "DELETE" && url.includes("/fapi/v1/order")) {
       const m = url.match(/orderId=([^&]+)/);
-      if (m) {
-        deletedOrderIds.push(m[1]);
-        const idx = openOrdersList.findIndex((o) => String(o.orderId) === m[1]);
-        if (idx >= 0) openOrdersList.splice(idx, 1);
-      }
+      if (m) deletedOrderIds.push(m[1]);
       return jsonResponse({ status: "CANCELED" });
     }
-    if (method === "POST" && url.includes("/fapi/v1/order")) {
+    if (method === "POST" && url.includes("/fapi/v1/algoOrder")) {
       if (failPlacement) {
         return jsonResponse({ code: -2021, msg: "Order would immediately trigger." }, 400);
       }
       const body = String(init?.body || "");
-      const cidMatch = body.match(/newClientOrderId=([^&]+)/);
+      const param = (k: string) => decodeURIComponent((body.match(new RegExp(`(?:^|&)${k}=([^&]*)`)) || [])[1] || "");
       const ord = {
-        orderId: ++seq,
-        clientOrderId: cidMatch ? decodeURIComponent(cidMatch[1]) : "cb_mod_sl",
+        algoId: ++algoSeq,
+        clientAlgoId: param("clientAlgoId"),
         symbol: "BTCUSDT",
-        side: "SELL",
-        type: "STOP_MARKET",
-        stopPrice: "60050.0",
+        side: param("side"),
+        orderType: param("type"),
+        triggerPrice: param("triggerPrice"),
         closePosition: true,
-        status: "NEW",
+        algoStatus: "NEW",
+        createTime: Date.now(),
+        updateTime: Date.now(),
       };
-      openOrdersList.push(ord);
+      openAlgoOrdersList.push(ord);
       return jsonResponse(ord);
     }
     return jsonResponse({});
@@ -342,15 +384,15 @@ test("setTradingStop leaves existing SL intact on replacement failure and cancel
   const client = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetch });
   await assert.rejects(() => client.setTradingStop({ symbol: "BTCUSDT", stopLoss: 60050, filters: SAMPLE_FILTERS }));
   assert.equal(deletedOrderIds.length, 0, "prior SL must NOT be cancelled when replacement fails");
-  assert.equal(openOrdersList.length, 1);
-  assert.equal(openOrdersList[0].orderId, 6001);
+  assert.equal(openAlgoOrdersList.length, 1);
+  assert.equal(openAlgoOrdersList[0].algoId, 6001);
 
   failPlacement = false;
   const ok = await client.setTradingStop({ symbol: "BTCUSDT", stopLoss: 60050, filters: SAMPLE_FILTERS });
   assert.equal(ok.verified, true);
   assert.deepEqual(deletedOrderIds, ["6001"]);
-  assert.equal(openOrdersList.length, 1);
-  assert.equal(openOrdersList[0].orderId, 7101);
+  assert.equal(openAlgoOrdersList.length, 1);
+  assert.equal(openAlgoOrdersList[0].algoId, 7101);
 });
 
 test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and detects partial closure", async () => {
@@ -573,9 +615,9 @@ test("Hedge Mode closePositionMarket scopes closure/cancels by positionSide, rej
     { symbol: "BTCUSDT", positionSide: "LONG", positionAmt: "0.040", entryPrice: "60000", markPrice: "60200", unRealizedProfit: "8" },
     { symbol: "BTCUSDT", positionSide: "SHORT", positionAmt: "-0.030", entryPrice: "60500", markPrice: "60200", unRealizedProfit: "9" },
   ];
-  const openOrders = [
-    { orderId: 1001, symbol: "BTCUSDT", side: "SELL", positionSide: "LONG", type: "STOP_MARKET", stopPrice: "59500.0", closePosition: true, status: "NEW" },
-    { orderId: 2001, symbol: "BTCUSDT", side: "BUY", positionSide: "SHORT", type: "STOP_MARKET", stopPrice: "61200.0", closePosition: true, status: "NEW" },
+  const openAlgoOrders = [
+    { algoId: 1001, clientAlgoId: "cb_sl_long", symbol: "BTCUSDT", side: "SELL", positionSide: "LONG", orderType: "STOP_MARKET", triggerPrice: "59500.0", closePosition: true, algoStatus: "NEW", createTime: Date.now(), updateTime: Date.now() },
+    { algoId: 2001, clientAlgoId: "cb_sl_short", symbol: "BTCUSDT", side: "BUY", positionSide: "SHORT", orderType: "STOP_MARKET", triggerPrice: "61200.0", closePosition: true, algoStatus: "NEW", createTime: Date.now(), updateTime: Date.now() },
   ];
   const postedOrders: string[] = [];
   const cancelledIds: string[] = [];
@@ -585,14 +627,20 @@ test("Hedge Mode closePositionMarket scopes closure/cancels by positionSide, rej
     const method = (init?.method || "GET").toUpperCase();
     if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: true });
     if (url.includes("/fapi/v2/positionRisk")) return jsonResponse(positions);
-    if (method === "GET" && url.includes("/fapi/v1/openOrders")) return jsonResponse(openOrders);
-    if (method === "DELETE" && url.includes("/fapi/v1/order")) {
-      const m = url.match(/orderId=([^&]+)/);
+    if (method === "GET" && url.includes("/fapi/v1/openAlgoOrders")) return jsonResponse(openAlgoOrders);
+    if (method === "GET" && url.includes("/fapi/v1/openOrders")) return jsonResponse([]);
+    if (method === "DELETE" && url.includes("/fapi/v1/algoOrder")) {
+      const m = url.match(/algoId=([^&]+)/);
       if (m) {
         cancelledIds.push(m[1]);
-        const idx = openOrders.findIndex((o) => String(o.orderId) === m[1]);
-        if (idx >= 0) openOrders.splice(idx, 1);
+        const idx = openAlgoOrders.findIndex((o) => String(o.algoId) === m[1]);
+        if (idx >= 0) openAlgoOrders.splice(idx, 1);
       }
+      return jsonResponse({ code: 200, msg: "success" });
+    }
+    if (method === "DELETE" && url.includes("/fapi/v1/order")) {
+      const m = url.match(/orderId=([^&]+)/);
+      if (m) cancelledIds.push(m[1]);
       return jsonResponse({ status: "CANCELED" });
     }
     if (method === "POST" && url.includes("/fapi/v1/order")) {
@@ -641,8 +689,8 @@ test("Hedge Mode closePositionMarket scopes closure/cancels by positionSide, rej
   assert.equal(fullRes.closed, true);
   assert.equal(fullRes.remainingSize, 0);
   assert.deepEqual(cancelledIds, ["1001"]);
-  assert.equal(openOrders.length, 1);
-  assert.equal(openOrders[0].orderId, 2001);
+  assert.equal(openAlgoOrders.length, 1);
+  assert.equal(openAlgoOrders[0].algoId, 2001);
 });
 
 test("BinancePrivateStream preserves tradeId, positionSide, and reduceOnly on ORDER_TRADE_UPDATE", async () => {

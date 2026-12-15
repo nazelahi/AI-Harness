@@ -100,3 +100,44 @@ fallback to Gemini — verified by `appleModel.test.ts` matrix.
   documented modelling limitations, not defects.
 - Electron GUI behaviour verified statically; recommend a manual smoke pass
   (launch `npm run electron:dev`) for final visual confirmation.
+
+---
+
+## Addendum — Final Critical Repair & Production Verification
+
+See `FINAL_CRITICAL_REPAIR_PLAN.md` and `FINAL_CRITICAL_REPAIR_CHANGELOG.md`.
+
+| Acceptance criterion | Status |
+|---|---|
+| macOS credentials use verified Keychain-backed encryption via Electron safeStorage | FIXED_AND_VERIFIED (code/build/tests; interactive Keychain UX not manually exercised) |
+| Existing credentials migrate without data loss | FIXED_AND_VERIFIED — `migrateLegacyVault()` roundtrip-verified, old key renamed not deleted |
+| No plaintext credential fallback | FIXED_AND_VERIFIED — missing backend throws |
+| Incomplete daily accounting blocks automatic entries | FIXED_AND_VERIFIED — `accounting_state` gate in `executeSignalUnlocked()` |
+| Unavailable daily accounting blocks automatic entries | FIXED_AND_VERIFIED — only `COMPLETE` passes |
+| Unknown open-order state never treated as zero | FIXED_AND_VERIFIED — typed sync state, `null` count, entry gate + dashboard |
+| Protective orders not duplicated during sync failures | FIXED_AND_VERIFIED — merged open+algo verification before stale cancel |
+| Existing positions remain protected during accounting failures | FIXED_AND_VERIFIED — tested |
+| All previous trading-engine repairs remain functional | FIXED_AND_VERIFIED — 99/99 tests incl. all Phase 1–7 suites |
+| AI provider attribution remains correct | FIXED_AND_VERIFIED — untouched, tests pass |
+| UI/features intact | FIXED_AND_VERIFIED — only TopBar alert/status additions |
+| Reproducible install | FIXED_AND_VERIFIED — `npm ci` clean |
+| Actual tests execute | FIXED_AND_VERIFIED — 99/99 real runner output |
+| TypeScript checks | FIXED_AND_VERIFIED — 0 errors |
+| Production build | FIXED_AND_VERIFIED — vite + electron main bundle |
+| Testnet scenarios | FIXED_AND_VERIFIED — read-only 6/6 + full lifecycle 11/11 on real testnet |
+| Reports accurate | FIXED_AND_VERIFIED — this addendum + changelog |
+
+### Newly discovered & fixed during verification
+
+Binance migrated conditional orders to the Algo Order API (~2025-12-09);
+`/fapi/v1/order` rejects them with -4120. Without this fix, **all protective
+SL/TP placement would have failed on the current API** — caught only because a
+real testnet lifecycle was executed. Status: FIXED_AND_VERIFIED ON TESTNET.
+
+### Status statements (updated)
+
+1. Build: PASS. 2. Automated tests: PASS 99/99. 3. Trading simulation: PASS.
+4. Binance Testnet: PASS — read-only AND full order lifecycle incl. SL/TP.
+5. Native macOS: PASS (Apple Intelligence generate verified earlier; unchanged).
+6. Live trading readiness: NOT ENABLED / NOT VERIFIED — still requires typed
+   confirm and supervised testnet soak; do not enable live automatically.

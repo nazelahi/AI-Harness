@@ -5,6 +5,7 @@ import { createApp, attachWebSocket } from "../server/app.ts";
 import { Settings } from "../server/config.ts";
 import { closeDb } from "../server/db.ts";
 import { Engine } from "../server/engine.ts";
+import { registerElectronSecrets } from "./secretsBackend.ts";
 
 let mainWindow: BrowserWindow | null = null;
 let server: http.Server | null = null;
@@ -15,6 +16,8 @@ app.setName("AI Harness");
 
 async function startBackend(): Promise<string> {
   process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
+  // Keychain-backed credential encryption must be registered before any vault access.
+  registerElectronSecrets(process.env.CALIBRAIN_DATA_DIR);
   if (app.isPackaged) {
     process.env.NODE_ENV = "production";
   }

@@ -405,13 +405,30 @@ test("Phase 2 [8, 9]: Enforces max leverage bracket ceiling, per-symbol exposure
     assert.ok(eng.diagnostics.some((d) => d.message.includes("exceeds exchange symbol cap")));
 
     // Part B: Leverage OK (3x <= 5x), but available margin insufficient ($3 available -> ~8.97 max notional < $10 minNotional)
+    // Equity rose 2000 -> 5000 since Part A; account for it with a TRANSFER income
+    // record so daily accounting stays COMPLETE and the margin gate is reached.
     s.max_leverage = 3;
     eng.privateClient = {
       getWalletBalance: async () => ({ total: 5000, available: 3, equity: 5000, unrealized_pnl: 0 }),
       getPositions: async () => [],
       getOpenOrders: async () => [],
       getDualSidePosition: async () => false,
-      getIncomeHistory: async () => ({ rows: [], complete: true, truncated: false, warning: null }),
+      getIncomeHistory: async () => ({
+        rows: [
+          {
+            id: "inc-transfer-3000",
+            tran_id: 999001,
+            time: Date.now(),
+            symbol: "",
+            income_type: "TRANSFER",
+            income: 3000,
+            asset: "USDT",
+          },
+        ],
+        complete: true,
+        truncated: false,
+        warning: null,
+      }),
       getSymbolLeverageBracket: async () => ({ maxLeverage: 5, notionalCap: 10000, maintMarginRatio: 0.02 }),
       setLeverage: async () => ({}),
       placeOrder: async () => { placed++; return {}; },

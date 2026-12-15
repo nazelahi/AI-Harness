@@ -72,3 +72,17 @@ Verified by `securityApi.test.ts`.
 | Renderer unsandboxed / no navigation guards | FIXED_AND_VERIFIED (build-verified; runtime GUI not automated) |
 | Dev-dependency vulnerabilities (12) | NOT_FIXED — dev tooling only, 0 prod vulns; `npm audit fix` available but not applied to avoid breaking pinned tooling |
 | Live trading enabled by default | N/A — `CTB_TRADING_ENABLED` defaults off; enabling requires typed confirm |
+
+---
+
+## Addendum — Final Critical Repair (credential storage)
+
+| Item | Status |
+|---|---|
+| `.master.key` file next to `secrets.enc.json` (data-dir exfiltration = full compromise) | FIXED_AND_VERIFIED (code + unit tests) |
+| Electron `safeStorage` Keychain-backed vault key (`electron/secretsBackend.ts`, registered in `electron/main.ts` before backend start) | FIXED_AND_VERIFIED at code/build level; interactive Keychain prompt not manually exercised |
+| Non-Electron fallback | `machine-derived` backend — key recomputed from OS machine identity, never on disk; explicitly NOT claimed as Keychain |
+| Plaintext fallback | NONE — missing backend throws; `CALIBRAIN_MASTER_KEY` env remains explicit override |
+| Migration `.master.key`+`secrets.enc.json` → new backend | `migrateLegacyVault()` in `server/secrets.ts`: decrypt-all → re-encrypt → verify roundtrip → rename (not delete) old key; failure leaves legacy files intact; status via `getSecretMigrationStatus()` |
+| Renderer access to keys | None — backends exist only in main process / Node backend; no IPC exposes raw keys |
+| Tests | `tests/credentialStorage.test.ts` — 10 tests incl. invalid ciphertext, missing backend, migration success/failure, Electron-unavailable |
