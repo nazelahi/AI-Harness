@@ -88,3 +88,16 @@ All changes made across Phases 4–7 (working tree vs `39cce6f`, plus commit
 
 ## Reports added
 `PHASE_4_*`, `PHASE_5_*`, `PHASE_6_*`, `FINAL_*` markdown at repo root.
+
+---
+
+## Addendum — Latest Repository Audit pass (post-`e1ebcc0`)
+
+| Finding | File | Repair | Status |
+|---|---|---|---|
+| F1: `getSymbolLeverageBracket` failure silently skipped leverage-ceiling and notional-cap checks | `server/engine.ts` `executeSignalUnlocked()` | Fail closed: null bracket result now `rejectSignal("gate_skip", ...)` before sizing | FIXED AND VERIFIED |
+| F2: `cancelOrder("algo:<clientAlgoId>")` always sent `algoId` param | `server/binancePrivate.ts` `cancelOrder()` | Numeric suffix → `algoId`; otherwise → `clientAlgoId` | FIXED AND VERIFIED |
+
+Re-verified: 99/99 tests, `tsc --noEmit` clean, vite + electron-main builds
+green, testnet lifecycle re-run 11/11 PASS after changes. Full details in
+`LATEST_REPOSITORY_AUDIT.md`.

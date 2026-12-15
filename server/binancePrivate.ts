@@ -1191,10 +1191,15 @@ export class BinancePrivateClient {
   async cancelOrder(symbol: string, orderId: string): Promise<NormalizedOrder | null> {
     const idStr = String(orderId);
     if (idStr.startsWith("algo:")) {
-      const algoId = idStr.slice(5);
+      const raw = idStr.slice(5);
+      // normalizeBinanceAlgoOrder emits `algo:<algoId>` when the numeric id is
+      // known, otherwise `algo:<clientAlgoId>` — route to the right parameter.
+      const cancelParams: Record<string, any> = { symbol: symbol.toUpperCase() };
+      if (/^\d+$/.test(raw)) cancelParams.algoId = raw;
+      else cancelParams.clientAlgoId = raw;
       try {
-        const res = await this.request("DELETE", "/fapi/v1/algoOrder", { symbol: symbol.toUpperCase(), algoId });
-        return normalizeBinanceAlgoOrder(res?.algoId != null ? res : { ...res, algoId, symbol: symbol.toUpperCase() });
+        const res = await this.request("DELETE", "/fapi/v1/algoOrder", cancelParams);
+        return normalizeBinanceAlgoOrder(res?.algoId != null ? res : { ...res, algoId: /^\d+$/.test(raw) ? raw : undefined, clientAlgoId: /^\d+$/.test(raw) ? undefined : raw, symbol: symbol.toUpperCase() });
       } catch (err: any) {
         // -2011 unknown order -> treat like regular cancel miss
         if (err instanceof BinanceError && err.code === -2011) return null;

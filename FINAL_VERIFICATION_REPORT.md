@@ -141,3 +141,11 @@ real testnet lifecycle was executed. Status: FIXED_AND_VERIFIED ON TESTNET.
 5. Native macOS: PASS (Apple Intelligence generate verified earlier; unchanged).
 6. Live trading readiness: NOT ENABLED / NOT VERIFIED — still requires typed
    confirm and supervised testnet soak; do not enable live automatically.
+
+## Addendum — Latest repository audit
+
+Two new defects found and fixed (see `LATEST_REPOSITORY_AUDIT.md`):
+leverage-bracket lookup failure now fails closed instead of skipping local
+risk ceilings (F1), and algo-order cancel routes clientAlgoId vs algoId
+correctly (F2). All prior acceptance criteria remain FIXED AND VERIFIED;
+testnet lifecycle re-verified 11/11. Live trading still NOT ENABLED.

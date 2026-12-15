@@ -104,3 +104,9 @@ Also run: `npx tsc --noEmit` → 0 errors; `npm run build` (vite) → OK;
 
 Real testnet (not mocks): `scripts/testnet-verify.ts` 6/6 PASS;
 `scripts/testnet-lifecycle.ts` 11/11 PASS including Algo-API SL/TP placement.
+
+## Addendum — Latest audit pass
+
+`npm test` → 99/99 pass; `npm run lint`/`tsc --noEmit` → 0 errors;
+`npm run build` + `npm run electron:build-main` → OK;
+`npx tsx scripts/testnet-lifecycle.ts` → 11/11 PASS (re-run post-changes).

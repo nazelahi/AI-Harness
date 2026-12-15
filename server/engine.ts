@@ -3173,6 +3173,16 @@ export class Engine {
         return;
       }
 
+      // Fail closed: if the exchange leverage-bracket lookup was attempted but
+      // returned nothing (timeout/auth/rate-limit), the leverage ceiling and
+      // notional-cap checks below cannot run — block the entry rather than
+      // silently bypassing them. Symbols without brackets fail at the exchange
+      // anyway, so this only adds safety on transient lookup failures.
+      if (typeof this.privateClient.getSymbolLeverageBracket === "function" && bracketInfo == null) {
+        rejectSignal("gate_skip", "exchange leverage bracket unavailable — risk ceilings unverifiable");
+        return;
+      }
+
       // Check maximum leverage ceiling (config max_leverage vs exchange bracket ceiling)
       const bracketMaxLev = bracketInfo?.maxLeverage && bracketInfo.maxLeverage > 0 ? bracketInfo.maxLeverage : null;
       if (bracketMaxLev != null && this.s.max_leverage > bracketMaxLev) {
