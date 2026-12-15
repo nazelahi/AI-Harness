@@ -155,6 +155,10 @@ export function connectSocket() {
         soon("ov", loadOverview);
         setState((s) => ({ rev: { ...s.rev, trades: s.rev.trades + 1, eval: s.rev.eval + 1 } }));
       } else if (kind === "news") soon("news", loadNews, 500);
+      else if (kind === "context") {
+        soon("mon", loadMonitor, 300);
+        if (msg.data?.kind === "news") soon("news", loadNews, 300);
+      }
       else if (kind === "settings") soon("ov", loadOverview);
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);
       else if (kind === "event") {

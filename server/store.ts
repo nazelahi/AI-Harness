@@ -245,6 +245,9 @@ export class MarketStore {
     universe_map: any[];
     universe_all: any[];
     universe_ts: number | null;
+    macro_ts: number | null;
+    fear_greed_ts: number | null;
+    news_ts: number | null;
   } = {
     news: [],
     macro: {},
@@ -253,6 +256,9 @@ export class MarketStore {
     universe_map: [],
     universe_all: [],
     universe_ts: null,
+    macro_ts: null,
+    fear_greed_ts: null,
+    news_ts: null,
   };
 
   constructor(symbols: string[]) {

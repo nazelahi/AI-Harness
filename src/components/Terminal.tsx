@@ -70,7 +70,7 @@ export default function Terminal() {
         every(5_000, loadMonitor, isCancelled), // universe map, macro, tape, headlines, sparklines (ticks are pushed)
         every(10_000, loadMarket, isCancelled), // state preview + derivatives block (candles/book are pushed)
         every(30_000, loadPerf, isCancelled),
-        every(60_000, loadNews, isCancelled),
+        every(15_000, loadNews, isCancelled),
         every(60_000, loadDecisions, isCancelled), // labels land in the background
       ];
     })();

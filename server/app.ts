@@ -333,7 +333,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       universe_ts: ctx.universe_ts,
       news: ctx.news.slice(0, 40),
       macro: ctx.macro,
+      macro_ts: ctx.macro_ts,
       fear_greed: ctx.fear_greed,
+      fear_greed_ts: ctx.fear_greed_ts,
+      news_ts: ctx.news_ts,
       server_ts: now,
     });
   });

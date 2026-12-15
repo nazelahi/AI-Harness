@@ -435,6 +435,10 @@ export class Engine {
     this.context.onNews.push((item) => {
       this.enqueueNewsForForecast(item);
     });
+
+    this.context.onUpdate = (kind) => {
+      this.emit("context", { kind });
+    };
   }
 
   private makePrivateClient(key: string, secret: string, venueSpec: any) {

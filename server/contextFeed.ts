@@ -78,11 +78,19 @@ function matchSymbols(title: string, summary: string, symbols: string[]): { hits
   return { hits, marketWide };
 }
 
+export const CONTEXT_INTERVALS = {
+  newsMs: 30_000,
+  macroMs: 60_000,
+};
+
 export class ContextFeed {
   store: MarketStore;
   private seen = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  private macroTimer: ReturnType<typeof setInterval> | null = null;
+  private macroBusy = false;
   onNews: ((item: any) => void | Promise<void>)[] = [];
+  onUpdate: ((kind: "news" | "context") => void) | null = null;
 
   constructor(store: MarketStore) {
     this.store = store;
@@ -94,11 +102,15 @@ export class ContextFeed {
       const data: any = await r.json();
       const rows = data?.data || [];
       if (rows.length) {
-        this.store.context.fear_greed = {
+        const next = {
           value: Number(rows[0].value),
           label: rows[0].value_classification,
           week_ago: Number(rows[rows.length - 1].value),
         };
+        const prev = this.store.context.fear_greed;
+        this.store.context.fear_greed = next;
+        this.store.context.fear_greed_ts = Date.now() / 1000;
+        if (JSON.stringify(prev) !== JSON.stringify(next)) this.onUpdate?.("context");
       }
     } catch (err: any) {
       this.store.recordError("fear_greed", String(err?.message || err));
@@ -126,16 +138,24 @@ export class ContextFeed {
         }
       })
     );
-    if (Object.keys(out).length) this.store.context.macro = out;
+    if (Object.keys(out).length) {
+      const prev = this.store.context.macro;
+      this.store.context.macro = out;
+      this.store.context.macro_ts = Date.now() / 1000;
+      if (JSON.stringify(prev) !== JSON.stringify(out)) this.onUpdate?.("context");
+    }
   }
 
   async news(fireCallbacks = false): Promise<void> {
     const fresh: any[] = [];
+    let okSources = 0;
     await Promise.all(
       Object.entries(RSS_FEEDS).map(async ([source, url]) => {
         try {
           const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
           const xml = await r.text();
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          okSources++;
           const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
           for (const rawItem of items.slice(0, 35)) {
             const title = stripHtml(extractTag(rawItem, "title"));
@@ -174,10 +194,12 @@ export class ContextFeed {
         }
       })
     );
+    if (okSources > 0) this.store.context.news_ts = Date.now() / 1000;
     if (fresh.length) {
       const combined = [...fresh, ...this.store.context.news];
       combined.sort((a, b) => (b.published_ts || b.first_seen_ts) - (a.published_ts || a.first_seen_ts));
       this.store.context.news = combined.slice(0, 150);
+      this.onUpdate?.("news");
       if (fireCallbacks) {
         for (const item of fresh) {
           for (const cb of this.onNews) Promise.resolve(cb(item)).catch(() => {});
@@ -188,17 +210,22 @@ export class ContextFeed {
 
   async start(): Promise<void> {
     await Promise.all([this.fearGreed(), this.macro(), this.news(false)]);
-    let tick = 0;
-    this.timer = setInterval(async () => {
-      tick++;
-      await this.news(true);
-      if (tick % 10 === 0) {
-        await Promise.all([this.fearGreed(), this.macro()]);
-      }
-    }, 90_000);
+    this.timer = setInterval(() => {
+      void this.news(true);
+    }, CONTEXT_INTERVALS.newsMs);
+    this.macroTimer = setInterval(() => {
+      if (this.macroBusy) return;
+      this.macroBusy = true;
+      void Promise.all([this.fearGreed(), this.macro()]).finally(() => {
+        this.macroBusy = false;
+      });
+    }, CONTEXT_INTERVALS.macroMs);
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.macroTimer) clearInterval(this.macroTimer);
+    this.timer = null;
+    this.macroTimer = null;
   }
 }

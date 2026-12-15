@@ -658,10 +658,8 @@ export class BinancePublicFeed {
       void this.priceFallbackTick();
     }, 2000);
 
-    let pollCount = 0;
     const tick = async () => {
       if (this.stopped) return;
-      pollCount++;
       try {
         const syms = [...this.store.symbols];
         const concurrency = 4;
@@ -678,7 +676,7 @@ export class BinancePublicFeed {
           if (age > 90) await this.pollStaleFallback(sym).catch((err) => this.reportError(`rest_fallback:${sym}`, err));
         }
         await this.pollVenueTickers();
-        if (pollCount % 4 === 0) await this.pollUniverse();
+        await this.pollUniverse();
       } catch (err) {
         this.reportError("derivs_poll_loop", err);
       }
