@@ -39,6 +39,26 @@ export interface ParsedAnswer {
   score?: number;
 }
 
+export function questionIdsFromIssues(issues: string[], required: string[] = []): string[] {
+  const ids = new Set<string>();
+  for (const issue of issues || []) {
+    const s = String(issue).trim();
+    if (!s) continue;
+    let id = s;
+    const missingMatch = s.match(/^missing\s+(.+)$/i);
+    if (missingMatch) id = missingMatch[1].trim();
+    else if (s.includes(":")) id = s.split(":")[0].trim();
+    if (!id) continue;
+    if (required.length === 0 || required.includes(id)) ids.add(id);
+  }
+  return [...ids];
+}
+
+// Backwards/alias-friendly names for callers and tests.
+export const extractQuestionIds = questionIdsFromIssues;
+export const extractQuestionIdsFromIssues = questionIdsFromIssues;
+export const missingQuestionIds = questionIdsFromIssues;
+
 export function parseSystemOneResponse(raw: any, questions: Record<string, any>): { parsed: Record<string, ParsedAnswer>; issues: string[] } {
   const answers = raw?.answers || raw?.results || raw || {};
   const parsed: Record<string, ParsedAnswer> = {};
@@ -465,28 +485,33 @@ export class ModelClient {
         const targetIds = missing.length ? missing : required;
         return (
           "You are a quantitative perpetual-futures probabilistic forecaster.\n" +
-          "Return STRICT JSON only. No markdown. No explanation.\n" +
+          "Return one valid JSON object only. No markdown, no code fences, no prose, no trailing commas.\n" +
           `You must answer EVERY question id: ${targetIds.join(", ")}.\n` +
-          "Each answer must be an object with numbers, not strings.\n" +
-          "For choice questions, probs must include all option keys and sum to 1.\n" +
-          "For noul questions, p must be a number in [0,1].\n" +
-          "For score questions, score must be a number in [0,4].\n" +
-          "Do not omit any required id. Do not copy example numbers; compute your own.\n\n" +
+          "The top-level object must have exactly one key, \"answers\".\n" +
+          "Each answer must use numeric values only, never strings, null, or booleans.\n" +
+          "For choice questions, probs must include every option key from that question's criteria and sum to 1.\n" +
+          "For noul questions, p must be a number from 0 to 1.\n" +
+          "For score questions, score must be a number from 0 to 4.\n" +
+          "Use the question instructions, criteria, historical base rates, and market state.\n" +
+          "Do not omit any required id and do not add extra ids.\n" +
+          "Do not copy placeholder values; compute your own numbers.\n\n" +
           `Questions:\n${JSON.stringify(questions)}\n\n` +
           `Market state:\n${JSON.stringify(state)}\n\n` +
-          `Return one JSON object with top-level key "answers" containing all ${targetIds.length} question ids.\n` +
-          (missing.length ? `The previous response was missing or invalid for: ${missing.join(", ")}. Fix those.\n` : "") +
+          `Return {\"answers\":{...}} with all ${targetIds.length} question ids.\n` +
+          (missing.length ? `The previous response was missing or invalid for: ${missing.join(", ")}. Return corrected numeric answers for those ids.\n` : "") +
           "Return now:"
         );
       };
 
       let rawAnswers: any = null;
       let issues: string[] = [];
+      let missingIds: string[] = [];
+      let lastInvalidText: string | null = null;
       let attempts = 0;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
           attempts = attempt + 1;
-          const result = await appleIntelligenceGenerate(buildPrompt(issues));
+          const result = await appleIntelligenceGenerate(buildPrompt(missingIds));
           if (!result.ok || !result.text) {
             throw new Error(result.error || "Apple Intelligence returned no text");
           }
@@ -497,12 +522,22 @@ export class ModelClient {
             const jsonText = fenced ? fenced[1].trim() : rawText;
             parsed = JSON.parse(jsonText);
           } catch {
-            throw new Error(`Apple Intelligence returned invalid JSON: ${String(result.text).slice(0, 200)}`);
+            lastInvalidText = String(result.text);
+            issues = ["invalid JSON"];
+            missingIds = required.slice();
+            rawAnswers = null;
+            if (attempt < 1) continue;
+            break;
           }
+          lastInvalidText = null;
           rawAnswers = parsed?.answers || parsed?.results || parsed;
           const check = parseSystemOneResponse({ answers: rawAnswers }, questions);
           issues = check.issues;
+          missingIds = questionIdsFromIssues(issues, required);
           if (issues.length === 0) break;
+        }
+        if (lastInvalidText && issues.length > 0) {
+          throw new Error(`Apple Intelligence returned invalid JSON: ${lastInvalidText.slice(0, 200)}`);
         }
         if (issues.length > 0) {
           if (this.getApiKey("gemini")) {
