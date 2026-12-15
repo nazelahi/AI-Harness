@@ -1,0 +1,8 @@
+node_modules/
+build/
+build_swift/
+bin/
+*.o
+*.a
+*.node
+package-lock.json
