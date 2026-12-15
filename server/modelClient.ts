@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { MODELS, type ModelSpec, type Settings } from "./config.ts";
+import { appleIntelligenceAvailable, appleIntelligenceGenerate } from "./appleIntelligence.ts";
 import { BRACKET_IDS, RETURN_BIN_IDS } from "./quant.ts";
 
 export class RateBudget {
@@ -451,6 +452,43 @@ export class ModelClient {
     opts?: { onAttempt?: (attempt: number) => void },
   ): Promise<{ raw: any; latencyMs: number; attempts?: number }> {
     const provider = providerOverride || this.provider;
+    if (provider === "apple") {
+      if (!appleIntelligenceAvailable()) {
+        if (this.getApiKey("gemini")) {
+          return this.systemOne(state, questions, "gemini", opts);
+        }
+        throw new Error("Apple Intelligence is not available on this Mac");
+      }
+      const t0 = Date.now();
+      const prompt =
+        "You are a quantitative perpetual-futures probabilistic forecaster. " +
+        "Given a JSON market state snapshot and structured forecasting questions, reply with strict JSON. " +
+        "The top-level object must contain an \"answers\" object keyed by question id. " +
+        "Choice questions need probs summing to 1. Noul questions need p in [0,1]. Score questions need score in [0,4].\n" +
+        JSON.stringify({ state, questions });
+      try {
+        const result = await appleIntelligenceGenerate(prompt);
+        if (!result.ok || !result.text) {
+          throw new Error(result.error || "Apple Intelligence returned no text");
+        }
+        let parsed: any;
+        try {
+          const rawText = String(result.text).trim();
+          const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
+          const jsonText = fenced ? fenced[1].trim() : rawText;
+          parsed = JSON.parse(jsonText);
+        } catch {
+          throw new Error(`Apple Intelligence returned invalid JSON: ${String(result.text).slice(0, 200)}`);
+        }
+        const answers = parsed?.answers || parsed?.results || parsed;
+        return { raw: { answers }, latencyMs: Date.now() - t0, attempts: 1 };
+      } catch (err: any) {
+        if (this.getApiKey("gemini")) {
+          return this.systemOne(state, questions, "gemini", opts);
+        }
+        throw err;
+      }
+    }
     if (provider !== "gemini") {
       throw new Error(`Unsupported model provider: ${provider}`);
     }
@@ -602,6 +640,25 @@ export class ModelClient {
   }
 
   async testModel(provider = "gemini") {
+    if (provider === "apple") {
+      if (!appleIntelligenceAvailable()) {
+        return { ok: false, provider: "apple", error: "Apple Intelligence is not available on this Mac" };
+      }
+      const questions = {
+        direction: {
+          type: "noul",
+          instructions: "Smoke check: will BTCUSDT close higher in 5 minutes?",
+          criteria: { true: "Higher", false: "At or lower" },
+        },
+      };
+      const state = { instrument: "BTCUSDT", last_price: 95000, note: "connectivity check" };
+      try {
+        const { raw, latencyMs } = await this.systemOne(state, questions, "apple");
+        return { ok: true, provider: "apple", model: "apple-intelligence", latency_ms: latencyMs, sample: raw };
+      } catch (err: any) {
+        return { ok: false, provider: "apple", error: String(err?.message || err) };
+      }
+    }
     if (provider !== "gemini") {
       return { ok: false, error: `Unsupported model provider: ${provider}` };
     }

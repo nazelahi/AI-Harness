@@ -868,6 +868,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     res.json(await engine.testModel("gemini"));
   });
 
+  app.post("/api/keys/apple/test", requireRateLimit(modelLimiter, "apple_test"), async (_req, res) => {
+    res.json(await engine.testModel("apple"));
+  });
+
   app.post("/api/model", requireRateLimit(controlLimiter, "model"), async (req, res) => {
     try {
       const provider = String(req.body?.provider || "").trim().toLowerCase();

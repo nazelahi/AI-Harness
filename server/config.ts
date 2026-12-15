@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { appleIntelligenceAvailable } from "./appleIntelligence.ts";
 import { readKvFromDb, writeKvToDb } from "./db.ts";
 import { defaultVault } from "./secrets.ts";
 
@@ -72,6 +73,21 @@ export const MODELS: Record<string, ModelSpec> = {
     keyHint: "Free-tier optimized high-throughput model (15 RPM / 1,500 RPD).",
     // 1,500 requests/day is about 62/hour once the harness runs all day.
     maxRph: 60,
+  },
+  apple: {
+    provider: "apple",
+    label: "Apple Intelligence",
+    vendor: "Apple",
+    keyEnv: "",
+    baseUrlEnv: null,
+    defaultBaseUrl: "",
+    modelEnv: null,
+    defaultModel: "apple-intelligence",
+    maxQuestions: null,
+    supportsNewsReturn: false,
+    keyUrl: "",
+    keyHint: "On-device model (macOS 26+). No API key required.",
+    maxRph: null,
   },
 };
 
@@ -365,7 +381,8 @@ export class Settings {
     this.decision_tf = process.env.CTB_DECISION_TF || "5";
     this.horizon_bars = envInt("CTB_HORIZON_BARS", 24);
     this.atr_tf = process.env.CTB_ATR_TF || "15";
-    this.model_provider = "gemini";
+    const requestedProvider = (process.env.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
+    this.model_provider = requestedProvider in MODELS ? requestedProvider : "gemini";
     this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120);
     this.kairos_max_requests_per_hour = envInt("CTB_KAIROS_MAX_RPH", 100);
     this.kairos_concurrency = envInt("CTB_KAIROS_CONCURRENCY", 2);
@@ -470,6 +487,7 @@ export class Settings {
   getModelApiKey(provider: string = this.model_provider): string {
     const spec = MODELS[provider];
     if (!spec) return "";
+    if (provider === "apple") return appleIntelligenceAvailable() ? "local" : "";
     const val = (process.env[spec.keyEnv] || "").trim();
     if (provider === "gemini" && val === "MY_GEMINI_API_KEY") return "";
     return val;
