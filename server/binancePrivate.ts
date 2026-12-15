@@ -797,8 +797,14 @@ export class BinancePrivateClient {
       this.dualSidePosition = Boolean(res?.dualSidePosition);
       this.dualSideFetchedAt = Date.now();
       return this.dualSidePosition;
-    } catch {
-      return this.dualSidePosition ?? false;
+    } catch (err: any) {
+      // A normal read may use a recently cached value. A forced refresh (used
+      // by safety gates) must FAIL CLOSED: a stale cache is not proof of mode.
+      if (!forceRefresh && this.dualSidePosition !== null) return this.dualSidePosition;
+      throw new BinanceError(-1, `position mode lookup failed: ${redactSecrets(String(err?.message || err))}`, {
+        path: "/fapi/v1/positionSide/dual",
+        retryable: true,
+      });
     }
   }
 

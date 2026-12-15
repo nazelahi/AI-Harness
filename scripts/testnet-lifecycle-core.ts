@@ -11,16 +11,22 @@
  *   alone. Ambiguous ownership halts with instructions instead of guessing.
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 export const LIFECYCLE_SYMBOL = "BTCUSDT";
 
 export class PreflightError extends Error {}
 export class CleanupError extends Error {}
+export class LockError extends Error {}
+export class LifecycleAbort extends Error {}
 
 export interface PrivateClientLike {
   getPositions(includeOrders?: boolean): Promise<any[]>;
   getOpenOrders(symbol?: string): Promise<any[]>;
   placeOrder(order: any, filters?: any): Promise<any>;
-  closePositionMarket(symbol: string, filters?: any, clientPrefix?: string, opts?: any): Promise<any>;
+  closePositionMarket?(symbol: string, filters?: any, clientPrefix?: string, opts?: any): Promise<any>;
   setTradingStop(params: any): Promise<{ slOrder: any; tpOrder: any; verified: boolean }>;
   cancelOrder(symbol: string, orderId: string): Promise<any>;
   getOrder?(symbol: string, query: { orderId?: string; clientOrderId?: string }): Promise<any>;
@@ -28,6 +34,7 @@ export interface PrivateClientLike {
 }
 
 export interface LifecycleRun {
+  runId: string;
   clientOrderId: string;
   entryOrderId: string | null;
   side: "long" | "short" | null;
@@ -37,10 +44,15 @@ export interface LifecycleRun {
   reduceExecutedQty: number;
   protectiveOrderIds: string[];
   reduceOrderIds: string[];
+  /** True immediately before this run calls placeOrder for its entry. */
+  entryAttempted: boolean;
+  /** Kept for compatibility; untracked orders are never swept. */
+  exclusiveWindow: boolean;
 }
 
-export function newRun(clientOrderId: string, requestedQty: number): LifecycleRun {
+export function newRun(clientOrderId: string, requestedQty: number, runId = ""): LifecycleRun {
   return {
+    runId: runId || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
     clientOrderId,
     entryOrderId: null,
     side: null,
@@ -50,6 +62,89 @@ export function newRun(clientOrderId: string, requestedQty: number): LifecycleRu
     reduceExecutedQty: 0,
     protectiveOrderIds: [],
     reduceOrderIds: [],
+    entryAttempted: false,
+    exclusiveWindow: false,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Exclusive lifecycle lock                                            */
+/* ------------------------------------------------------------------ */
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Acquire an exclusive lifecycle lock. The lock file records the owning pid
+ * and run id. A lock whose owner pid is dead is stale and may be recovered;
+ * a live owner's lock is NEVER removed. Returns a release function that only
+ * removes the file while it still belongs to this run.
+ */
+export function acquireLifecycleLock(lockDir: string, runId: string, pid: number = process.pid): () => void {
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, "testnet-lifecycle.lock");
+  const payload = () => JSON.stringify({ pid, runId, acquiredAt: Date.now() / 1000 });
+
+  const tryCreate = (): boolean => {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      fs.writeFileSync(fd, payload());
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (!tryCreate()) {
+    // Lock exists — inspect owner before deciding anything. An unreadable lock
+    // cannot prove the owner is dead, so it fails closed for manual recovery.
+    let owner: any = null;
+    try {
+      owner = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
+    } catch {
+      throw new LockError(
+        `Lifecycle lock at ${lockPath} is unreadable; refusing to remove it. ` +
+          "Confirm no lifecycle run is active, then remove the lock file manually."
+      );
+    }
+    const ownerPid = Number(owner?.pid);
+    const ownerAlive = Number.isInteger(ownerPid) && ownerPid > 0 ? pidAlive(ownerPid) : null;
+    if (ownerAlive !== false) {
+      throw new LockError(
+        ownerAlive === true
+          ? `Lifecycle lock held by live process pid=${ownerPid} run=${owner?.runId || "?"} — refusing concurrent run`
+          : `Lifecycle lock at ${lockPath} has invalid owner pid=${String(owner?.pid)} — refusing concurrent run`
+      );
+    }
+    // Owner pid is dead: stale lock may be recovered once.
+    try { fs.unlinkSync(lockPath); } catch { /* raced */ }
+    if (!tryCreate()) {
+      // Someone else won the race — re-check liveness once more.
+      let owner2: any = null;
+      try { owner2 = JSON.parse(fs.readFileSync(lockPath, "utf-8")); } catch { /* ignore */ }
+      const pid2 = Number(owner2?.pid);
+      if (Number.isInteger(pid2) && pid2 > 0 && pidAlive(pid2)) {
+        throw new LockError(`Lifecycle lock held by live process pid=${pid2} — refusing concurrent run`);
+      }
+      throw new LockError("Lifecycle lock acquisition failed (contended stale lock)");
+    }
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      const cur = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
+      if (cur?.runId === runId && cur?.pid === pid) fs.unlinkSync(lockPath);
+    } catch { /* already gone or unreadable — nothing safe to remove */ }
   };
 }
 
@@ -80,10 +175,11 @@ function symPos(p: any, symbol: string) {
  * open orders (regular + algo, since getOpenOrders merges both). Any
  * pre-existing exposure aborts before a single order is sent.
  */
-export async function preflightFlat(client: PrivateClientLike, symbol: string = LIFECYCLE_SYMBOL): Promise<{ positions: any[]; orders: any[] }> {
-  const [positions, orders] = await Promise.all([client.getPositions(false), client.getOpenOrders(symbol)]);
-  const pos = (positions || []).filter((p) => symPos(p, symbol));
-  const ord = (orders || []).filter((o) => String(o?.symbol || "").toUpperCase() === symbol);
+export function assertFlatExposure(positions: any, orders: any, symbol: string = LIFECYCLE_SYMBOL): { positions: any[]; orders: any[] } {
+  if (!Array.isArray(positions)) throw new PreflightError("position retrieval returned unreadable data");
+  if (!Array.isArray(orders)) throw new PreflightError("open-order retrieval returned unreadable data");
+  const pos = positions.filter((p) => symPos(p, symbol));
+  const ord = orders.filter((o) => String(o?.symbol || "").toUpperCase() === symbol);
   if (pos.length || ord.length) {
     const detail = [
       ...pos.map((p) => `position ${p.positionSide || p.side} size=${p.size}`),
@@ -95,6 +191,11 @@ export async function preflightFlat(client: PrivateClientLike, symbol: string = 
     );
   }
   return { positions: pos, orders: ord };
+}
+
+export async function preflightFlat(client: PrivateClientLike, symbol: string = LIFECYCLE_SYMBOL): Promise<{ positions: any[]; orders: any[] }> {
+  const [positions, orders] = await Promise.all([client.getPositions(false), client.getOpenOrders(symbol)]);
+  return assertFlatExposure(positions, orders, symbol);
 }
 
 /** Record a placed protective order id for later cleanup. */
@@ -114,90 +215,193 @@ export function trackProtective(run: LifecycleRun, res: { slOrder?: any; tpOrder
  * position appears when nothing was executed), it HALTS with instructions —
  * it never closes an ambiguous position.
  */
-export async function cleanupRun(client: PrivateClientLike, run: LifecycleRun, symbol: string = LIFECYCLE_SYMBOL): Promise<{ closed: boolean; remaining: number; cancelledOrders: string[]; notes: string[] }> {
+export interface CleanupResult {
+  closedQty: number;
+  cancelledOrders: string[];
+  /** Open order ids left behind that this run did NOT create (reported, not cancelled). */
+  unrelatedOrdersLeft: string[];
+  /** Residual position size attributable to external actors (preserved, reported). */
+  externalResidualQty: number;
+  notes: string[];
+}
+
+const QTY_EPS = 1e-6;
+
+function posSideMatches(p: any, run: LifecycleRun): boolean {
+  if (run.positionSide === "LONG" || run.positionSide === "SHORT") {
+    return String(p?.positionSide || "").toUpperCase() === run.positionSide;
+  }
+  // One-Way (BOTH): the net position must agree with the run's direction.
+  const size = Number(p?.size ?? p?.positionAmt ?? 0);
+  if (run.side === "long") return size > 0;
+  if (run.side === "short") return size < 0;
+  return true; // direction unknown — caller treats as ambiguous if size>0
+}
+
+/**
+ * Ownership-safe cleanup.
+ *
+ * Model: every order/fill this run creates is tracked by exact id. Cleanup
+ * closes AT MOST `executedQty - reduceExecutedQty` (further capped by the
+ * observed position size) via a reduce-only order. It never flattens a whole
+ * side and never sweeps untracked orders. If ownership or quantity cannot be
+ * proven, it throws CleanupError with manual recovery instructions.
+ */
+export async function cleanupRun(client: PrivateClientLike, run: LifecycleRun, symbol: string = LIFECYCLE_SYMBOL): Promise<CleanupResult> {
   const notes: string[] = [];
   const cancelledOrders: string[] = [];
+  const unrelatedOrdersLeft: string[] = [];
+  const trackedOrderIds = new Set<string>([
+    ...run.protectiveOrderIds.map(String),
+    ...run.reduceOrderIds.filter(Boolean).map(String),
+  ]);
+  if (run.entryOrderId) trackedOrderIds.add(String(run.entryOrderId));
 
-  // 1. If the entry order may still be live (timeout/ambiguous), try to cancel it.
-  if (run.entryOrderId == null && run.executedQty <= 0 && client.getOrder) {
-    try {
-      const ord = await client.getOrder(symbol, { clientOrderId: run.clientOrderId });
-      if (ord && ["New", "PartiallyFilled"].includes(String(ord.status)) && client.cancelOrder) {
-        await client.cancelOrder(symbol, ord.order_id);
-        notes.push(`cancelled unfilled entry order ${ord.order_id}`);
-      }
-    } catch { /* best-effort */ }
-  }
-
-  // 2. Resolve current position on the tracked side.
-  const positions = await client.getPositions(false);
-
-  // Ownership recovery: the entry response may have been lost (timeout) after
-  // the exchange accepted the order. Query by clientOrderId to establish what
-  // actually executed before deciding anything is ambiguous.
+  // 1. Resolve an uncertain entry by its exact clientOrderId. A lookup error
+  // means ownership is unknown, so stop before cancelling or closing anything.
   if (run.executedQty <= 0 && client.getOrder) {
+    let ord: any;
     try {
-      const ord = await client.getOrder(symbol, { clientOrderId: run.clientOrderId });
-      const execQty = Number(ord?.executed_qty || ord?.executedQty || 0);
-      if (ord && execQty > 0) {
+      ord = await client.getOrder(symbol, { clientOrderId: run.clientOrderId });
+    } catch (err: any) {
+      throw new CleanupError(
+        `AMBIGUOUS: could not verify entry order clientOrderId=${run.clientOrderId} (${err?.message || err}). ` +
+          `Not closing or cancelling anything (run=${run.runId}). ` +
+          "Manual recovery: check Binance Testnet for this clientOrderId before taking action."
+      );
+    }
+    if (ord) {
+      const execQty = Number(ord.executed_qty ?? ord.executedQty ?? 0);
+      if (execQty > 0) {
         run.executedQty = execQty;
-        run.entryOrderId = run.entryOrderId || String(ord.order_id || "");
+        if (!run.entryOrderId && ord.order_id) run.entryOrderId = String(ord.order_id);
         run.side = run.side || (String(ord.side || "").toLowerCase().includes("buy") ? "long" : "short");
         run.positionSide = run.positionSide || (ord.positionSide && ord.positionSide !== "BOTH" ? ord.positionSide : null);
         notes.push(`entry recovered via clientOrderId lookup: order ${ord.order_id} executed ${execQty}`);
       }
-    } catch { /* lookup failure leaves executedQty=0 -> ambiguity path below */ }
+      if (["New", "PartiallyFilled"].includes(String(ord.status)) && ord.order_id && client.cancelOrder) {
+        try {
+          await client.cancelOrder(symbol, String(ord.order_id));
+          cancelledOrders.push(String(ord.order_id));
+          notes.push(`cancelled unfilled entry order ${ord.order_id}`);
+        } catch (err: any) {
+          notes.push(`entry order ${ord.order_id} cancel failed: ${err?.message || err}`);
+        }
+      }
+    } else {
+      notes.push(`entry order lookup returned no order for clientOrderId=${run.clientOrderId} (not accepted)`);
+    }
+    if (run.entryOrderId) trackedOrderIds.add(String(run.entryOrderId));
   }
 
-  const tracked = run.positionSide && run.positionSide !== "BOTH"
-    ? positions.find((p) => symPos(p, symbol) && String(p.positionSide || "").toUpperCase() === run.positionSide)
-    : positions.find((p) => symPos(p, symbol));
+  // 2. Resolve current positions; failures propagate (UNKNOWN is not flat).
+  const positions = await client.getPositions(false);
+  if (!Array.isArray(positions)) throw new CleanupError("position retrieval returned unreadable data");
+  const symPositions = positions.filter((p) => symPos(p, symbol));
+  if (symPositions.length > 1 && run.positionSide === "BOTH") {
+    throw new CleanupError(
+      `AMBIGUOUS: multiple ${symbol} positions visible in One-Way mode (run=${run.runId}). ` +
+        "Not closing automatically. Manual recovery required on Binance Testnet."
+    );
+  }
+  const trackedMatches = symPositions.filter((p) => posSideMatches(p, run));
+  if (trackedMatches.length > 1) {
+    throw new CleanupError(
+      `AMBIGUOUS: multiple ${symbol} positions match side ${run.positionSide || run.side} (run=${run.runId}). ` +
+        "Not closing automatically. Manual recovery required on Binance Testnet."
+    );
+  }
+  const tracked = trackedMatches[0];
+  const foreign = symPositions.filter((p) => p !== tracked);
 
   const expectedRemaining = Math.max(0, run.executedQty - run.reduceExecutedQty);
-  let closed = false;
-  let remaining = 0;
+  let closedQty = 0;
+  let externalResidualQty = 0;
+  // Only external exposure on the tracked side may remain after cleanup.
+  let allowedResidual = 0;
 
   if (tracked) {
-    const size = Math.abs(Number(tracked.size));
+    const posSize = Math.abs(Number(tracked.size));
     if (run.executedQty <= 0) {
-      // A position exists but this run never executed — ambiguous, DO NOT close.
       throw new CleanupError(
-        `AMBIGUOUS: ${symbol} ${tracked.positionSide || tracked.side} position size=${size} exists but this run ` +
-          `recorded no execution (entryOrderId=${run.entryOrderId}, clientOrderId=${run.clientOrderId}). ` +
-          "Not closing automatically. Manual recovery: verify on Binance Testnet whether this position is yours, " +
-          "then close it manually or re-run with a flat account."
+        `AMBIGUOUS: ${symbol} position size=${posSize} (${tracked.positionSide || tracked.side}) exists but this run ` +
+          `recorded no execution and clientOrderId lookup found nothing (run=${run.runId}). ` +
+          "Not closing automatically. Manual recovery: verify on Binance Testnet, then close manually or re-run flat."
       );
     }
-    // Preflight was flat, so the whole side position is attributable to this run.
-    // closePositionMarket flattens the tracked side (or the single net position
-    // in One-Way mode — positionSide is only passed for Hedge Mode sides).
-    const hedgeSide = run.positionSide === "LONG" || run.positionSide === "SHORT" ? run.positionSide : undefined;
-    const res = await client.closePositionMarket(symbol, undefined, undefined, {
-      positionSide: hedgeSide,
-    });
-    closed = Boolean(res?.closed);
-    remaining = Number(res?.remainingSize ?? 0);
-    if (!closed || remaining > 0) {
+    if (!run.side) {
       throw new CleanupError(
-        `Cleanup incomplete: closePositionMarket closed=${closed} remaining=${remaining} ` +
-          `for ${symbol} ${run.positionSide}. Manual recovery: check Binance Testnet positions and close residual manually.`
+        `AMBIGUOUS: entry side is unknown for ${symbol} position size=${posSize} (run=${run.runId}). ` +
+          "Not closing automatically. Manual recovery required on Binance Testnet."
       );
     }
-    void expectedRemaining; // documented bound; closePositionMarket flattens entire tracked side
-  } else if (expectedRemaining > 0) {
-    // We executed but see no position — protective order may have closed it.
-    // Verify no residual position for the symbol at all before declaring clean.
-    const anyPos = positions.filter((p) => symPos(p, symbol));
-    if (anyPos.length) {
+    if (expectedRemaining <= QTY_EPS) {
+      throw new CleanupError(
+        `AMBIGUOUS: ${symbol} position size=${posSize} exists but attributable remaining qty is zero ` +
+          `(executed=${run.executedQty}, reduced=${run.reduceExecutedQty}, run=${run.runId}). ` +
+          "Not closing automatically. Manual recovery required on Binance Testnet."
+      );
+    }
+    if (run.positionSide === "LONG" && run.side !== "long" || run.positionSide === "SHORT" && run.side !== "short") {
+      throw new CleanupError(
+        `AMBIGUOUS: positionSide ${run.positionSide} conflicts with entry side ${run.side} (run=${run.runId}). ` +
+          "Not closing automatically. Manual recovery required on Binance Testnet."
+      );
+    }
+    // Attributable = smallest safe quantity: observed size capped by what this
+    // run provably executed and did not already reduce.
+    const attributable = Math.min(posSize, expectedRemaining);
+    if (posSize > expectedRemaining + QTY_EPS) {
+      notes.push(
+        `QUANTITY MISMATCH: exchange position ${posSize} exceeds attributable ${expectedRemaining}; ` +
+          `closing only ${attributable} and preserving the rest`
+      );
+    } else if (posSize < expectedRemaining - QTY_EPS) {
+      notes.push(
+        `QUANTITY MISMATCH: exchange position ${posSize} is below expected remaining ${expectedRemaining}; ` +
+          `closing only observed ${posSize}`
+      );
+    }
+    if (attributable > QTY_EPS) {
+      const qty = Math.floor(attributable * 1e6) / 1e6;
+      const closeSide: "Buy" | "Sell" = run.side === "short" ? "Buy" : "Sell";
+      const hedgeSide = run.positionSide === "LONG" || run.positionSide === "SHORT" ? run.positionSide : undefined;
+      const res = await client.placeOrder({
+        symbol,
+        side: closeSide,
+        orderType: "Market",
+        qty,
+        reduceOnly: true,
+        positionSide: hedgeSide,
+        clientOrderId: `${run.clientOrderId}_flat`.slice(0, 36),
+      });
+      const reportedQty = Number(res?.executed_qty ?? qty);
+      closedQty = Number.isFinite(reportedQty) && reportedQty >= 0 ? reportedQty : 0;
+      notes.push(`closed attributable qty ${closedQty} (position was ${posSize}, expected remaining ${expectedRemaining})`);
+    }
+    externalResidualQty = Math.max(0, posSize - attributable);
+    // Unclosed attributable quantity is NOT allowed residual: final verification must fail.
+    allowedResidual = externalResidualQty;
+    if (externalResidualQty > QTY_EPS) {
+      notes.push(`EXTERNAL exposure preserved: ${externalResidualQty} on ${symbol} exceeds this run's attributable ${attributable}`);
+    }
+  } else if (expectedRemaining > QTY_EPS) {
+    // We executed but see no matching position — protective order may have
+    // closed it. Verify nothing on the symbol remains before declaring clean.
+    if (symPositions.length) {
       throw new CleanupError(
         `AMBIGUOUS: executed qty ${run.executedQty} but position lookup shows unexpected state ` +
-          `(${anyPos.map((p) => `${p.positionSide}:${p.size}`).join(",")}). Not closing automatically.`
+          `(${symPositions.map((p) => `${p.positionSide}:${p.size}`).join(",")}). Not closing automatically.`
       );
     }
     notes.push("position already flat (likely closed by protective order or earlier step)");
   }
+  for (const p of foreign) {
+    notes.push(`foreign position preserved: ${p.positionSide || p.side} size=${p.size}`);
+    externalResidualQty += Math.abs(Number(p.size));
+  }
 
-  // 3. Cancel this run's protective orders (algo: ids route to the Algo API).
+  // 3. Cancel ONLY this run's tracked protective orders.
   for (const id of run.protectiveOrderIds) {
     try {
       await client.cancelOrder(symbol, id);
@@ -206,32 +410,372 @@ export async function cleanupRun(client: PrivateClientLike, run: LifecycleRun, s
       notes.push(`protective order ${id} cancel failed: ${err?.message || err}`);
     }
   }
-  // Sweep: any remaining open orders for the symbol are ours (preflight was flat).
-  try {
-    const leftover = await client.getOpenOrders(symbol);
-    for (const o of leftover || []) {
-      if (String(o?.symbol || "").toUpperCase() !== symbol) continue;
-      try {
-        await client.cancelOrder(symbol, o.order_id);
-        cancelledOrders.push(String(o.order_id));
-        notes.push(`swept leftover order ${o.order_id}`);
-      } catch (err: any) {
-        notes.push(`leftover order ${o.order_id} cancel failed: ${err?.message || err}`);
-      }
-    }
-  } catch (err: any) {
-    notes.push(`open-order sweep failed: ${err?.message || err}`);
-  }
 
-  // 4. Final verification: flat + no orders for the symbol.
+  // 4. Final verification. Untracked orders are reported, never cancelled:
+  //    a flat preflight does not prove ownership of orders placed later.
   const [finalPos, finalOrders] = await Promise.all([client.getPositions(false), client.getOpenOrders(symbol)]);
-  const residualPos = (finalPos || []).filter((p) => symPos(p, symbol));
-  const residualOrd = (finalOrders || []).filter((o) => String(o?.symbol || "").toUpperCase() === symbol);
-  if (residualPos.length || residualOrd.length) {
+  if (!Array.isArray(finalPos)) throw new CleanupError("final position retrieval returned unreadable data");
+  if (!Array.isArray(finalOrders)) throw new CleanupError("final open-order retrieval returned unreadable data");
+  const finalSym = finalPos.filter((p) => symPos(p, symbol));
+  const finalOurs = finalSym.filter((p) => posSideMatches(p, run));
+  const ourResidual = finalOurs.reduce((a, p) => a + Math.abs(Number(p.size)), 0);
+  if (ourResidual > allowedResidual + QTY_EPS) {
     throw new CleanupError(
-      `Cleanup verification FAILED: residual positions=${residualPos.length} orders=${residualOrd.length} on ${symbol}. ` +
+      `Cleanup verification FAILED: residual ${ourResidual} exceeds allowed ${allowedResidual} on ${symbol}. ` +
         "Manual recovery required on Binance Testnet."
     );
   }
-  return { closed, remaining, cancelledOrders, notes };
+  const localOrders = finalOrders.filter((o) => String(o?.symbol || "").toUpperCase() === symbol);
+  const trackedOrdersLeft = localOrders.filter((o) => trackedOrderIds.has(String(o.order_id)));
+  if (trackedOrdersLeft.length) {
+    throw new CleanupError(
+      `Cleanup verification FAILED: this run's orders are still open: ${trackedOrdersLeft.map((o) => o.order_id).join(", ")}. ` +
+        "Cancel them manually on Binance Testnet."
+    );
+  }
+  for (const o of localOrders) {
+    const id = String(o.order_id);
+    if (!unrelatedOrdersLeft.includes(id)) unrelatedOrdersLeft.push(id);
+  }
+  if (unrelatedOrdersLeft.length) {
+    notes.push(`UNRELATED orders left untouched (not proven ours): ${unrelatedOrdersLeft.join(", ")}`);
+  }
+  return { closedQty, cancelledOrders, unrelatedOrdersLeft, externalResidualQty, notes };
+}
+
+/* ------------------------------------------------------------------ */
+/* Fail-closed orchestration                                            */
+/* ------------------------------------------------------------------ */
+
+export interface LifecycleClient extends PrivateClientLike {
+  syncServerTime?(): Promise<number>;
+  getWalletBalance?(): Promise<{ equity?: number; available?: number; total?: number }>;
+  getDualSidePosition?(forceRefresh?: boolean): Promise<boolean>;
+}
+
+export interface LifecycleDeps {
+  client: LifecycleClient;
+  env?: NodeJS.ProcessEnv;
+  symbol?: string;
+  qty?: number;
+  /** Directory for the exclusive lock file. Default: os.tmpdir(). */
+  lockDir?: string;
+  /** Injectable for tests; defaults to process.pid. */
+  pid?: number;
+  log?: (msg: string) => void;
+}
+
+export interface StepResult {
+  name: string;
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+  fatal: boolean;
+}
+
+export interface LifecycleOutcome {
+  runId: string;
+  aborted: boolean;
+  abortReason: string | null;
+  steps: StepResult[];
+  failures: number;
+  cleanup: CleanupResult | null;
+  cleanupError: string | null;
+}
+
+/**
+ * Run the full supervised lifecycle with explicit prerequisite gates.
+ *
+ * MANDATORY (fatal — any failure aborts before a single order is sent):
+ *   config, lock, server-time sync, position retrieval, open-order retrieval,
+ *   flat-account preflight, position-mode retrieval, wallet/balance check.
+ *
+ * POST-ENTRY stages are non-fatal but always followed by ownership-safe
+ * cleanup. The position mode is NEVER guessed — a failed lookup aborts.
+ */
+export async function runTestnetLifecycle(deps: LifecycleDeps): Promise<LifecycleOutcome> {
+  const symbol = (deps.symbol || LIFECYCLE_SYMBOL).toUpperCase();
+  const qty = deps.qty ?? 0.002;
+  const env = deps.env || process.env;
+  const log = deps.log || (() => {});
+  const steps: StepResult[] = [];
+  let failures = 0;
+
+  const record = (name: string, fatal: boolean, ok: boolean, value?: unknown, error?: string) => {
+    steps.push({ name, ok, value, error, fatal });
+    if (!ok) {
+      failures++;
+      log(`${ok ? "PASS" : "FAIL"} ${name}${error ? `: ${error}` : ""}`);
+    } else {
+      log(`PASS ${name}`);
+    }
+  };
+
+  const must = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    try {
+      const v = await fn();
+      record(name, true, true, v);
+      return v;
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      record(name, true, false, undefined, msg);
+      throw new LifecycleAbort(`${name} failed: ${msg}`);
+    }
+  };
+
+  const may = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
+    try {
+      const v = await fn();
+      record(name, false, true, v);
+      return v;
+    } catch (err: any) {
+      record(name, false, false, undefined, String(err?.message || err));
+      return null;
+    }
+  };
+
+  const outcome = (aborted: boolean, abortReason: string | null, run: LifecycleRun | null, release: (() => void) | null, cleanup: CleanupResult | null, cleanupError: string | null): LifecycleOutcome => {
+    release?.();
+    return { runId: run?.runId || "", aborted, abortReason, steps, failures, cleanup, cleanupError };
+  };
+
+  // ---- Stage 0: configuration (fatal) ----
+  let cfg: { apiKey: string; apiSecret: string };
+  try {
+    cfg = assertTestnetConfig(env);
+    record("config_gate", true, true, { venue: "binance-testnet", confirmed: true });
+    void cfg; // credentials already inside client; config proven, not re-logged
+  } catch (err: any) {
+    record("config_gate", true, false, undefined, String(err?.message || err));
+    return outcome(true, `config gate: ${err?.message || err}`, null, null, null, null);
+  }
+
+  // ---- Stage 0b: client capability gate (fatal) — never guess ----
+  {
+    const required = ["syncServerTime", "getPositions", "getOpenOrders", "getDualSidePosition",
+      "getWalletBalance", "placeOrder", "setTradingStop", "cancelOrder", "getOrder"] as const;
+    const missing = required.filter((m) => typeof (deps.client as any)[m] !== "function");
+    if (missing.length) {
+      const reason = `client missing required capabilities: ${missing.join(", ")}`;
+      record("client_capabilities", true, false, undefined, reason);
+      return outcome(true, reason, null, null, null, null);
+    }
+    record("client_capabilities", true, true, { checked: required.length });
+  }
+
+  // ---- Stage 1: exclusive lock (fatal) ----
+  const runId = `tn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const run = newRun(`cb_tn_${runId}`, qty, runId);
+  let release: (() => void) | null = null;
+  try {
+    release = acquireLifecycleLock(deps.lockDir || os.tmpdir(), runId, deps.pid ?? process.pid);
+    record("lifecycle_lock", true, true, { runId });
+  } catch (err: any) {
+    record("lifecycle_lock", true, false, undefined, String(err?.message || err));
+    return outcome(true, `lock: ${err?.message || err}`, run, null, null, null);
+  }
+
+  let cleanup: CleanupResult | null = null;
+  let cleanupError: string | null = null;
+  let aborted = false;
+  let abortReason: string | null = null;
+  let preflightPassed = false;
+  let positionModeVerified = false;
+  let walletVerified = false;
+  let dual = false;
+
+  try {
+    // ---- Mandatory prerequisites — ALL fatal and explicitly separated ----
+    await must("server_time_sync", async () => {
+      if (typeof deps.client.syncServerTime !== "function") throw new Error("client lacks syncServerTime");
+      return deps.client.syncServerTime!();
+    });
+
+    const positions = await must("account_positions_read", async () => {
+      if (typeof deps.client.getPositions !== "function") throw new Error("client lacks getPositions");
+      return deps.client.getPositions!(false);
+    });
+
+    const openOrders = await must("open_orders_read", async () => {
+      if (typeof deps.client.getOpenOrders !== "function") throw new Error("client lacks getOpenOrders");
+      return deps.client.getOpenOrders!(symbol);
+    });
+
+    await must("preflight_flat", async () => {
+      assertFlatExposure(positions, openOrders, symbol);
+      preflightPassed = true;
+      return { flat: true };
+    });
+
+    dual = await must("position_mode_read", async () => {
+      if (typeof deps.client.getDualSidePosition !== "function") throw new Error("client lacks getDualSidePosition");
+      // forceRefresh: never accept a stale cached mode for a verification run
+      const mode = await deps.client.getDualSidePosition!(true);
+      if (typeof mode !== "boolean") throw new Error("position mode response was not boolean");
+      return mode;
+    });
+    positionModeVerified = true;
+    run.positionSide = dual ? "LONG" : "BOTH"; // provisional; corrected on entry fill
+
+    await must("wallet_balance", async () => {
+      if (typeof deps.client.getWalletBalance !== "function") throw new Error("client lacks getWalletBalance");
+      const b = await deps.client.getWalletBalance!();
+      if (!b) throw new Error("wallet response was empty");
+      const avail = Number(b?.available ?? b?.total ?? b?.equity ?? 0);
+      if (!Number.isFinite(avail)) throw new Error("wallet balance unreadable");
+      if (avail < 50) throw new LifecycleAbort(`insufficient testnet available balance (${avail} < 50 USDT)`);
+      walletVerified = true;
+      return { equity: b?.equity, available: avail };
+    });
+
+    // Hard prerequisite guard: no future refactor may reach entry without all gates.
+    if (!preflightPassed || !positionModeVerified || !walletVerified) {
+      throw new LifecycleAbort("entry blocked: mandatory prerequisites were not proven");
+    }
+    run.exclusiveWindow = true;
+
+    // ---- Entry (non-fatal: failure skips trading stages, cleanup still runs) ----
+    const order: any = await may("market_entry", async () => {
+      if (!preflightPassed || !positionModeVerified || !walletVerified) {
+        throw new Error("mandatory prerequisites not proven");
+      }
+      run.entryAttempted = true;
+      const res = await deps.client.placeOrder({
+        symbol,
+        side: "Buy",
+        orderType: "Market",
+        qty,
+        positionSide: dual ? "LONG" : "BOTH",
+        clientOrderId: run.clientOrderId,
+      });
+      run.entryOrderId = res.order_id;
+      run.executedQty = Number(res.executed_qty || 0);
+      run.side = "long";
+      run.positionSide = dual ? "LONG" : "BOTH";
+      return { order_id: res.order_id, executed_qty: res.executed_qty, avg_price: res.avg_price };
+    });
+
+    if (order) {
+      const pos: any = await may("position_confirmed", async () => {
+        const positions = await deps.client.getPositions(false);
+        const p = positions.find(
+          (x) =>
+            String(x.symbol || "").toUpperCase() === symbol &&
+            Math.abs(Number(x.size)) > 0 &&
+            (run.positionSide === "BOTH" || String(x.positionSide || "").toUpperCase() === run.positionSide)
+        );
+        if (!p) throw new Error("position not visible after entry");
+        return { side: p.side, size: p.size, entry: p.entry_price, positionSide: p.positionSide };
+      });
+
+      if (pos) {
+        const entry = Number((pos as any).entry) || 0;
+        const side = (pos as any).side;
+        const sl = side === "long" ? entry * 0.97 : entry * 1.03;
+        const tp = side === "long" ? entry * 1.03 : entry * 0.97;
+        await may("protective_sl_tp", async () => {
+          if (typeof deps.client.setTradingStop !== "function") throw new Error("client lacks setTradingStop");
+          const res = await deps.client.setTradingStop!({
+            symbol,
+            positionSide: side,
+            stopLoss: sl,
+            takeProfit: tp,
+            slTriggerBy: "LastPrice",
+            tpTriggerBy: "LastPrice",
+          });
+          trackProtective(run, res);
+          return { sl_order: res.slOrder?.order_id ?? null, tp_order: res.tpOrder?.order_id ?? null, verified: res.verified };
+        });
+
+        await may("open_orders_verify", async () => {
+          const orders = await deps.client.getOpenOrders(symbol);
+          return { open_orders: orders.length, ids: orders.map((o) => o.order_id) };
+        });
+
+        await may("partial_reduce", async () => {
+          const positions = await deps.client.getPositions(false);
+          const p = positions.find(
+            (x) =>
+              String(x.symbol || "").toUpperCase() === symbol &&
+              Math.abs(Number(x.size)) > 0 &&
+              (run.positionSide === "BOTH" || String(x.positionSide || "").toUpperCase() === run.positionSide)
+          );
+          if (!p) throw new Error("no position to reduce");
+          // Reduce only half of THIS RUN's attributable remaining quantity, never
+          // half of an exchange position that may include external exposure.
+          const attributable = Math.min(
+            Math.abs(Number(p.size)),
+            Math.max(0, run.executedQty - run.reduceExecutedQty)
+          );
+          const half = Math.floor((attributable / 2) * 1e6) / 1e6;
+          if (half <= 0) return { skipped: "qty too small to halve" };
+          const res = await deps.client.placeOrder({
+            symbol,
+            side: p.side === "long" ? "Sell" : "Buy",
+            orderType: "Market",
+            qty: half,
+            reduceOnly: true,
+            positionSide: p.positionSide === "BOTH" ? undefined : p.positionSide,
+            clientOrderId: `${run.clientOrderId}_r`.slice(0, 36),
+          });
+          run.reduceOrderIds.push(res.order_id);
+          run.reduceExecutedQty += Number(res.executed_qty || 0);
+          return { reduced_qty: res.executed_qty };
+        });
+      }
+    }
+  } catch (err: any) {
+    if (err instanceof LifecycleAbort) {
+      aborted = true;
+      abortReason = err.message;
+      log(`ABORTED: ${err.message}`);
+    } else {
+      aborted = true;
+      abortReason = `unexpected: ${err?.message || err}`;
+      record("orchestration", true, false, undefined, abortReason);
+    }
+  } finally {
+    // Cleanup runs while the lock is held, but ONLY after this run actually
+    // attempted an entry. A failed prerequisite never reaches cleanup/trading.
+    if (run.entryAttempted) {
+      try {
+        cleanup = await cleanupRun(deps.client, run, symbol);
+        record("emergency_flatten", false, true, cleanup);
+      } catch (err: any) {
+        cleanupError = String(err?.message || err);
+        record("emergency_flatten", false, false, undefined, cleanupError);
+      }
+    }
+  }
+
+  // Final verification only applies after an entry was attempted.
+  if (run.entryAttempted) {
+    await may("final_flat_verify", async () => {
+      const positions = await deps.client.getPositions(false);
+      if (!Array.isArray(positions)) throw new Error("position retrieval returned unreadable data");
+      const open = positions.filter((p) => String(p.symbol || "").toUpperCase() === symbol && Math.abs(Number(p.size)) > 0);
+      const orders = await deps.client.getOpenOrders(symbol);
+      if (!Array.isArray(orders)) throw new Error("open-order retrieval returned unreadable data");
+      const ord = orders.filter((o) => String(o.symbol || "").toUpperCase() === symbol);
+      const trackedIds = new Set<string>([
+        ...run.protectiveOrderIds.map(String),
+        ...run.reduceOrderIds.filter(Boolean).map(String),
+      ]);
+      if (run.entryOrderId) trackedIds.add(String(run.entryOrderId));
+      const trackedLeft = ord.filter((o) => trackedIds.has(String(o.order_id)));
+      if (trackedLeft.length) {
+        throw new Error(`tracked orders still open: ${trackedLeft.map((o) => o.order_id).join(", ")}`);
+      }
+      const ours = open.filter((p) => posSideMatches(p, run));
+      const ourQty = ours.reduce((a, p) => a + Math.abs(Number(p.size)), 0);
+      const allowedExternal = cleanup?.externalResidualQty || 0;
+      if (ourQty > allowedExternal + QTY_EPS) {
+        throw new Error(`residual state: our_positions=${ourQty} allowed_external=${allowedExternal}`);
+      }
+      const unrelated = ord.filter((o) => !trackedIds.has(String(o.order_id)));
+      return { flat_for_run: true, external_positions: open.length - ours.length, open_orders: unrelated.length };
+    });
+  }
+
+  return outcome(aborted, abortReason, run, release, cleanup, cleanupError);
 }

@@ -1,54 +1,70 @@
 # FINAL REGRESSION TEST REPORT
 
-Full re-check after the three patch fixes. Nothing previously verified was weakened.
+**Classification: FIXED AND VERIFIED for automated checks. Exchange and live runtime behavior remain unverified in this patch.**
 
-## Automated checks (actual output)
+## Commands executed after clean install
 
-| Check | Result |
-|---|---|
-| `npm ci` | PASS (478 pkgs) |
-| `npm run lint` / `typecheck` | PASS — 0 TS errors |
-| `npm test` | **114/114 PASS, 0 fail, 0 skipped** |
-| `npm run build` | PASS |
-| `npm run electron:build-main` | PASS |
-| `native/apple-intelligence` `npm run build:native` | PASS (`gyp info ok`) |
-| `scripts/testnet-verify.ts` (read-only) | 6/6 PASS (prior run; client unchanged in read paths) |
-| `scripts/testnet-lifecycle.ts` | **11/11 PASS** re-run AFTER all changes, with new safety gates |
+| Command | Exit | Result |
+|---|---:|---|
+| `npm ci` | 0 | 478 packages installed from `package-lock.json`; 12 audit findings in dev tooling. |
+| `npm run lint` | 0 | 0 TypeScript errors. |
+| `npm run typecheck` | 0 | 0 TypeScript errors. |
+| `npm test` | 0 | 134 tests, 134 pass, 0 fail, 0 skipped. |
+| `npm run build` | 0 | Vite build passed. |
+| `npm run electron:build-main` | 0 | Electron main bundle built. |
+| `cd native/apple-intelligence && npm run build:native` | 0 | Native addon rebuilt; warnings only. |
 
-## Area-by-area regression status
+## Preserved protections rechecked by the existing suite
 
-| Area | Status | Evidence |
-|---|---|---|
-| Credential encryption (safeStorage/machine-derived/env; no plaintext) | FIXED AND VERIFIED | `electron/secretsBackend.ts`, `server/secrets.ts`; 14 credential tests |
-| Credential migration fail-safe + retry + corruption | FIXED AND VERIFIED | this patch; `CREDENTIAL_MIGRATION_VERIFICATION.md` |
-| Daily accounting states + entry gate | FIXED AND VERIFIED | `reconcileDailyAccounting()` states; `executeSignalUnlocked()` rejects non-COMPLETE; `tests/accountingGate.test.ts` (9) |
-| Automatic-entry gate coverage (all pathways) | FIXED AND VERIFIED | `executeSignal` is sole entry to `executeSignalUnlocked`; all entry `placeOrder` calls inside it |
-| Open-order UNKNOWN state | FIXED AND VERIFIED | typed `openOrdersSync`; `open_orders=null` on failure; gate + TopBar surface |
-| Hedge Mode LONG/SHORT isolation | FIXED AND VERIFIED | `binancePrivate.test.ts` hedge suite; client re-fetches `getDualSidePosition` authoritatively |
-| Side-aware position closure | FIXED AND VERIFIED | `closePositionMarket` positionSide scoping tests |
-| Partial fills | FIXED AND VERIFIED | mocked partial-fill tests + real testnet `partial_reduce` |
-| SL/TP lifecycle | FIXED AND VERIFIED | `setTradingStop` verify-before-cancel; Algo API on real testnet |
-| Algo Order API | FIXED AND VERIFIED | real testnet `protective_sl_tp` PASS; merged `openAlgoOrders`; `algo:` cancel routing |
-| Emergency closure | FIXED AND VERIFIED | `closePositionMarket` + kill-switch tests; testnet `emergency_flatten` |
-| Kill switch | FIXED AND VERIFIED | unverifiable-orders count as failure; prior phase tests pass |
-| AI provider attribution (Gemini/Apple/fallback) | FIXED AND VERIFIED | untouched this patch; suites pass |
-| Gemini integration | FIXED AND VERIFIED | unchanged; tests pass |
-| Apple Intelligence integration | FIXED AND VERIFIED | native bridge rebuilt; generate verified Phase 7; unchanged |
-| SQLite persistence/migrations/backup | FIXED AND VERIFIED | Phase 5 suite passes unchanged |
-| Electron security (sandbox, no credential IPC) | FIXED AND VERIFIED | `tests/credentialStorage.test.ts` asserts no ipcMain/contextBridge credential surface |
-| Dashboard functionality | FIXED AND VERIFIED | additive TopBar alerts only; `accountState.sync` fields match |
+- Credential migration and wrong-shape/corrupt vault handling.
+- Electron safeStorage stand-in backend and renderer secret isolation.
+- Daily accounting gate and incomplete-income blocking.
+- Open-order `UNKNOWN` state blocks entry and never becomes zero.
+- Hedge Mode close scoping and opposite-side protection.
+- Side-aware closures and partial-fill handling.
+- Protective order lifecycle and verification.
+- Kill switch refusal when exposure remains.
+- Gemini provider attribution and Apple-to-Gemini fallback attribution.
+- Apple Intelligence provider tests: availability, fallback, markdown JSON, retries, incompleteness, invalid JSON.
+- SQLite persistence, migration, backup, and restart recovery.
+- Electron security checks and existing UI helper tests.
+- New Testnet fail-closed and ownership-safe lifecycle tests.
 
-## New tests added this patch
+## Fail-closed and ownership regression scenarios
 
-- `tests/testnetLifecycle.test.ts` — 11 tests (mocked; no orders sent).
-- `tests/credentialStorage.test.ts` — +5 tests (corrupt vault, wrong shape,
-  all-vs-partial decrypt failure, idempotent restarts); 1 updated for the
-  new throw-on-failure contract.
+All are mocked; no real Binance order was sent.
 
-## Not verified / limitations
+- Flat preflight allows entry.
+- Existing LONG or SHORT position aborts with zero entry orders.
+- Existing regular or Algo order aborts with zero entry orders.
+- Position API timeout, open-order API timeout, position-mode failure, wallet failure, insufficient balance, and server time failure abort with zero entry orders.
+- Position mode is never guessed; non-boolean response aborts.
+- Concurrent runs are blocked; stale lock is recovered; corrupt lock fails closed.
+- Cleanup closes only attributable quantity; external growth is preserved.
+- Entry timeout recovers by exact `clientOrderId`; lookup failure halts as ambiguous.
+- Partial entry and partial reduction are handled with quantity caps.
+- Cleanup verification fails if attributable exposure remains.
+- Unrelated orders and unrelated symbols are never modified.
 
-- Live trading: NOT ENABLED, never tested with real funds — by design.
-- Write-fault injection during migration: prevented by verify-before-write
-  ordering; not fault-injected (FIXED BUT NOT VERIFIED for that narrow path).
-- Electron GUI runtime: not automated (static + build verified).
-- 12 dev-dependency vulnerabilities remain (not shipped).
+## Remaining limitations
+
+- No live Binance USDⓈ-M Futures Testnet run was executed in this patch.
+- Real exchange error payloads, rate limits, and order-state transitions were not exercised.
+- Dev dependency audit findings remain.
+- Packaging with `electron-builder` was not re-run.
+- Passing mocked tests does not prove the system is ready for real funds.
+
+## Acceptance checks
+
+- [x] Failed preflight aborts before order submission.
+- [x] Position-mode failure aborts.
+- [x] Wallet verification failure aborts.
+- [x] No prerequisite failure converts to a safe default.
+- [x] Concurrent Testnet runs are prevented.
+- [x] Cleanup closes only provably attributable exposure.
+- [x] Quantity mismatches halt cleanup verification.
+- [x] Unrelated orders are never cancelled.
+- [x] Ownership ambiguity is reported.
+- [x] Lockfile is present and clean install succeeds.
+- [x] Available automated checks pass.
+- [x] Existing trading safety tests still pass.
