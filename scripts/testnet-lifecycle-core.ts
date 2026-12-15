@@ -7,10 +7,11 @@
  * - Preflight requires a completely flat BTCUSDT account (no positions, no
  *   regular or algo open orders) — anything pre-existing aborts the run.
  * - Cleanup closes ONLY when observed position side and quantity match the
- *   tracked run exactly. Any unexpected exposure or quantity change halts with
+ *   tracked run exactly. Matching quantity does not mathematically prove
+ *   ownership. Any unexpected exposure or quantity change halts with
  *   CLEANUP_AMBIGUOUS and manual recovery instructions. The local lock does
  *   not prevent external/manual trading; use a dedicated isolated Testnet
- *   account and no concurrent trading during a lifecycle run.
+ *   account and stop if that isolation cannot be established.
  */
 
 import fs from "node:fs";
@@ -164,6 +165,9 @@ export function acquireLifecycleLock(lockDir: string, runId: string, pid: number
 
 /** Venue + confirmation + credential sanity. Throws PreflightError on any failure. */
 export function assertTestnetConfig(env: NodeJS.ProcessEnv = process.env): { apiKey: string; apiSecret: string } {
+  // This gate cannot prove account isolation. The operator must use a dedicated
+  // Testnet account, with no manual trading or other automation, and must stop
+  // if isolation cannot be established.
   const venue = (env.CTB_VENUE || "binance-testnet").trim().toLowerCase();
   if (venue !== "binance-testnet") {
     throw new PreflightError(`Refusing to run: CTB_VENUE=${venue} (testnet-only script)`);
@@ -220,14 +224,13 @@ export function trackProtective(run: LifecycleRun, res: { slOrder?: any; tpOrder
 }
 
 /**
- * Cleanup: flatten ONLY the exposure this run created.
+ * Cleanup result and safety contract.
  *
- * Ownership is established by: (a) preflight guaranteed a flat account, so any
- * position on the tracked side at cleanup time was opened by this run; (b) the
- * tracked side must match; (c) size is capped at the tracked executed-minus-
- * reduced quantity. If ownership cannot be established (unexpected side, or a
- * position appears when nothing was executed), it HALTS with instructions —
- * it never closes an ambiguous position.
+ * Matching position quantity does not mathematically prove ownership. Cleanup
+ * therefore requires exact agreement between the observed position side and
+ * the run's tracked executed-minus-reduced quantity. Any unexpected exposure,
+ * unknown direction, multiple matching positions, or uncertain ownership HALTS
+ * with instructions — it never closes an ambiguous position.
  */
 export interface CleanupResult {
   closedQty: number;
@@ -748,17 +751,28 @@ export async function runTestnetLifecycle(deps: LifecycleDeps): Promise<Lifecycl
               (run.positionSide === "BOTH" || String(x.positionSide || "").toUpperCase() === run.positionSide)
           );
           if (!p) throw new Error("no position to reduce");
-          // Reduce only half of THIS RUN's attributable remaining quantity, never
-          // half of an exchange position that may include external exposure.
-          const attributable = Math.min(
-            Math.abs(Number(p.size)),
-            Math.max(0, run.executedQty - run.reduceExecutedQty)
-          );
-          const half = Math.floor((attributable / 2) * 1e6) / 1e6;
+          // Reduce only half of THIS RUN's exact attributable remaining
+          // quantity. A size or direction change means the exchange position
+          // may include external exposure, so skip the reduction and let
+          // ownership-safe cleanup report the ambiguity.
+          const observed = Number(p.size);
+          const expected = Math.max(0, run.executedQty - run.reduceExecutedQty);
+          if (!Number.isFinite(observed) || !run.side) {
+            throw new Error("position quantity or direction unreadable before partial reduce");
+          }
+          if ((run.side === "long" && observed <= 0) || (run.side === "short" && observed >= 0)) {
+            throw new Error(`position direction changed before partial reduce (side=${run.side})`);
+          }
+          if (expected <= 1e-6 || Math.abs(Math.abs(observed) - expected) > 1e-6) {
+            throw new Error(
+              `position quantity mismatch before partial reduce (observed=${Math.abs(observed)} expected=${expected}); skipping automatic reduction`
+            );
+          }
+          const half = Math.floor((expected / 2) * 1e6) / 1e6;
           if (half <= 0) return { skipped: "qty too small to halve" };
           const res = await deps.client.placeOrder({
             symbol,
-            side: p.side === "long" ? "Sell" : "Buy",
+            side: run.side === "long" ? "Sell" : "Buy",
             orderType: "Market",
             qty: half,
             reduceOnly: true,

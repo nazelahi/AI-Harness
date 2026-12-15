@@ -1,5 +1,8 @@
 # PHASE 6 — TEST RESULTS
 
+> **SUPERSEDED HISTORICAL PHASE REPORT — not current verification.**
+> Counts in this report belong to an earlier phase. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 ## Commands
 
 | Suite | Command | Result |

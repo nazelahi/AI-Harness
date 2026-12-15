@@ -15,6 +15,9 @@ import path from "node:path";
 import { closeDb, writeKvToDb } from "../server/db.ts";
 import {
   SecretVault,
+  SecretMigrationError,
+  VaultCorruptError,
+  migrateLegacyVault,
   registerMasterKeyBackend,
   resetSecretKeyCache,
   getSecretMigrationStatus,
@@ -151,6 +154,16 @@ test("credentials: backend returning null falls back to machine-derived (documen
   }
 });
 
+test("credentials: missing legacy key is a normal fresh install", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  const vault = new SecretVault(dir);
+  assert.deepEqual(vault.getAll(), {}, "fresh install with no legacy key has no credentials");
+  vault.setMany({ GEMINI_API_KEY: "fresh-value" });
+  assert.equal(vault.getAll().GEMINI_API_KEY, "fresh-value");
+  assert.ok(!fs.existsSync(path.join(dir, ".master.key")), "fresh install never creates a legacy key");
+});
+
 test("credentials: legacy .master.key + secrets.enc.json migrates without data loss", () => {
   resetSecretKeyCache();
   const dir = tmpDir();
@@ -161,6 +174,7 @@ test("credentials: legacy .master.key + secrets.enc.json migrates without data l
     updated_at: Date.now() / 1000,
     entries: {
       BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "legacy-binance"),
+      BINANCE_API_SECRET: legacyEncrypt(legacyKeyHex, "legacy-secret"),
       GEMINI_API_KEY: legacyEncrypt(legacyKeyHex, "legacy-gemini"),
     },
   };
@@ -169,18 +183,98 @@ test("credentials: legacy .master.key + secrets.enc.json migrates without data l
   const vault = new SecretVault(dir);
   const all = vault.getAll(); // triggers migration
   assert.equal(all.BINANCE_API_KEY, "legacy-binance");
+  assert.equal(all.BINANCE_API_SECRET, "legacy-secret");
   assert.equal(all.GEMINI_API_KEY, "legacy-gemini");
 
   const status = getSecretMigrationStatus();
   assert.equal(status.ok, true);
-  assert.match(status.message || "", /migrated 2 credential/);
+  assert.match(status.message || "", /migrated 3 credential/);
 
   assert.ok(!fs.existsSync(path.join(dir, ".master.key")));
   const retired = fs.readdirSync(dir).filter((f) => f.startsWith(".master.key.migrated-"));
   assert.equal(retired.length, 1);
 
   const vault2 = new SecretVault(dir);
-  assert.equal(vault2.getAll().BINANCE_API_KEY, "legacy-binance");
+  const afterRestart = vault2.getAll();
+  assert.equal(afterRestart.BINANCE_API_KEY, "legacy-binance");
+  assert.equal(afterRestart.BINANCE_API_SECRET, "legacy-secret");
+  assert.equal(afterRestart.GEMINI_API_KEY, "legacy-gemini");
+});
+
+test("credentials: malformed legacy key throws SecretMigrationError, preserves data, and retries after repair", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  const legacyKeyHex = crypto.randomBytes(32).toString("hex");
+  const keyPath = path.join(dir, ".master.key");
+  const vaultPath = path.join(dir, "secrets.enc.json");
+  const badKeyContents = "not-a-valid-hex-key\n";
+  fs.writeFileSync(keyPath, badKeyContents, { mode: 0o600 });
+  const vaultFile: EncryptedVault = {
+    version: 1,
+    updated_at: Date.now() / 1000,
+    entries: { BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "still-encrypted") },
+  };
+  fs.writeFileSync(vaultPath, JSON.stringify(vaultFile, null, 2), { mode: 0o600 });
+  const vaultBefore = fs.readFileSync(vaultPath, "utf8");
+
+  const vault = new SecretVault(dir);
+  for (const call of [() => vault.getAll(), () => vault.setMany({ GEMINI_API_KEY: "new" })]) {
+    assert.throws(call, (e: any) =>
+      e instanceof SecretMigrationError &&
+      /malformed/.test(e.message) &&
+      !e.message.includes("not-a-valid-hex-key")
+    );
+  }
+  assert.equal(fs.readFileSync(vaultPath, "utf8"), vaultBefore, "encrypted vault must stay byte-identical");
+  assert.equal(fs.readFileSync(keyPath, "utf8"), badKeyContents, "malformed key file must be preserved");
+  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith(".master.key.migrated-")).length, 0);
+  assert.equal(getSecretMigrationStatus().ok, false);
+
+  // Repair the key and retry using the same vault instance.
+  fs.writeFileSync(keyPath, legacyKeyHex + "\n", { mode: 0o600 });
+  assert.equal(vault.getAll().BINANCE_API_KEY, "still-encrypted");
+  assert.equal(getSecretMigrationStatus().ok, true);
+});
+
+test("credentials: unreadable legacy key throws SecretMigrationError before reading or writing the vault", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  const keyPath = path.join(dir, ".master.key");
+  fs.mkdirSync(keyPath); // exists, but cannot be read as a key file
+  let readVaultCalled = false;
+  let writeVaultCalled = false;
+  assert.throws(
+    () => migrateLegacyVault(dir, () => { readVaultCalled = true; throw new Error("must not read vault"); }, () => { writeVaultCalled = true; }),
+    (e: any) => e instanceof SecretMigrationError && /unreadable/.test(e.message)
+  );
+  assert.equal(readVaultCalled, false, "vault must not be read when the legacy key is unreadable");
+  assert.equal(writeVaultCalled, false, "vault must not be written when the legacy key is unreadable");
+  assert.ok(fs.statSync(keyPath).isDirectory(), "unreadable key path must remain untouched");
+  assert.ok(!fs.existsSync(path.join(dir, "secrets.enc.json")), "no replacement vault may be created");
+});
+
+test("credentials: existing encrypted vault with missing legacy key fails safely and stays unchanged", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  const legacyKeyHex = crypto.randomBytes(32).toString("hex");
+  const vaultPath = path.join(dir, "secrets.enc.json");
+  const vaultFile: EncryptedVault = {
+    version: 1,
+    updated_at: Date.now() / 1000,
+    entries: {
+      BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "orphaned-binance"),
+      GEMINI_API_KEY: legacyEncrypt(legacyKeyHex, "orphaned-gemini"),
+    },
+  };
+  fs.writeFileSync(vaultPath, JSON.stringify(vaultFile, null, 2), { mode: 0o600 });
+  const before = fs.readFileSync(vaultPath, "utf8");
+  const vault = new SecretVault(dir);
+  assert.throws(
+    () => vault.getAll(),
+    (e: any) => e instanceof VaultCorruptError && /failed decryption/.test(e.message)
+  );
+  assert.equal(fs.readFileSync(vaultPath, "utf8"), before, "orphaned ciphertext must not be replaced");
+  assert.ok(!fs.existsSync(path.join(dir, ".master.key")), "missing legacy key must not be fabricated");
 });
 
 test("credentials: failed migration throws, preserves data, and blocks vault ops", () => {
@@ -214,12 +308,17 @@ test("credentials: failed migration throws, preserves data, and blocks vault ops
   const fixed: EncryptedVault = {
     version: 1,
     updated_at: Date.now() / 1000,
-    entries: { BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "recovered-binance") },
+    entries: {
+      BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "recovered-binance"),
+      GEMINI_API_KEY: legacyEncrypt(legacyKeyHex, "recovered-gemini"),
+    },
   };
   fs.writeFileSync(vaultPath, JSON.stringify(fixed), { mode: 0o600 });
   const all = vault.getAll(); // retries migration automatically
   assert.equal(all.BINANCE_API_KEY, "recovered-binance");
+  assert.equal(all.GEMINI_API_KEY, "recovered-gemini");
   assert.equal(getSecretMigrationStatus().ok, true);
+  assert.equal(new SecretVault(dir).getAll().GEMINI_API_KEY, "recovered-gemini", "credentials stay readable after migration");
 });
 
 test("credentials: corrupt vault file throws instead of returning empty credentials", () => {

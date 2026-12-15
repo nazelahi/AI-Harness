@@ -15,6 +15,9 @@
  *
  * The local lifecycle lock prevents only concurrent executions of this script.
  * It does NOT prevent manual or external trading activity on the account.
+ * Matching position quantity does not mathematically prove ownership. If you
+ * cannot establish this account isolation, do not run the script. If external
+ * activity is detected, cleanup stops with CLEANUP_AMBIGUOUS instead of closing.
  *
  * Run: CONFIRM_TESTNET_LIFECYCLE=YES npx tsx scripts/testnet-lifecycle.ts
  */

@@ -31,6 +31,8 @@ class MockClient implements PrivateClientLike {
   cancelCalls: string[] = [];
   failPlace = false;
   failOrdersFetch = false;
+  failPositions = false;
+  failOpenOrders = false;
   failOrderLookup = false;
   failFinalPositions = false;
   failFinalOrders = false;
@@ -39,13 +41,13 @@ class MockClient implements PrivateClientLike {
 
   async getPositions() {
     this.positionCalls++;
-    if (this.failOrdersFetch) throw new Error("positions fetch failed");
+    if (this.failPositions || this.failOrdersFetch) throw new Error("positions fetch failed");
     if (this.failFinalPositions && this.positionCalls > 1) throw new Error("final positions timeout");
     return this.positions;
   }
   async getOpenOrders(symbol?: string) {
     this.openOrderCalls++;
-    if (this.failOrdersFetch) throw new Error("orders fetch failed");
+    if (this.failOpenOrders || this.failOrdersFetch) throw new Error("orders fetch failed");
     if (this.failFinalOrders && this.openOrderCalls > 1) throw new Error("final orders timeout");
     return this.orders.filter((o) => !symbol || o.symbol === symbol);
   }
@@ -211,6 +213,75 @@ test("lifecycle: any unexpected position quantity difference blocks automatic cl
   }
 });
 
+test("lifecycle: multiple matching or mixed positions are CLEANUP_AMBIGUOUS and block all exchange changes", async () => {
+  const cases: Array<{ label: string; positions: any[]; positionSide: string; side: "long" | "short" }> = [
+    {
+      label: "two LONG positions in One-Way mode",
+      positions: [pos("LONG", 0.002), pos("LONG", 0.002)],
+      positionSide: "BOTH",
+      side: "long",
+    },
+    {
+      label: "two matching positions in Hedge mode",
+      positions: [pos("LONG", 0.002), pos("LONG", 0.002)],
+      positionSide: "LONG",
+      side: "long",
+    },
+    {
+      label: "tracked LONG beside foreign SHORT in Hedge mode",
+      positions: [pos("LONG", 0.002), pos("SHORT", 0.01, -1)],
+      positionSide: "LONG",
+      side: "long",
+    },
+  ];
+  for (const tc of cases) {
+    const c = new MockClient();
+    c.positions = tc.positions;
+    c.orders = [ord("algo:7001")];
+    const run = newRun("cb_tn_multi", 0.002, `runmulti-${tc.label}`);
+    run.executedQty = 0.002;
+    run.side = tc.side;
+    run.positionSide = tc.positionSide;
+    run.entryOrderId = "9001";
+    run.protectiveOrderIds = ["algo:7001"];
+    await assert.rejects(
+      () => cleanupRun(c, run, SYM),
+      (e: any) => e instanceof CleanupAmbiguousError && /CLEANUP_AMBIGUOUS/.test(e.message),
+      tc.label
+    );
+    assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0, `${tc.label}: no close`);
+    assert.equal(c.cancelCalls.length, 0, `${tc.label}: no cancel`);
+    assert.deepEqual(c.positions, tc.positions, `${tc.label}: exposure preserved`);
+    assert.equal(c.orders.length, 1, `${tc.label}: order preserved`);
+  }
+});
+
+test("lifecycle: cleanup retry after an ambiguous result closes only after exact ownership is restored", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.003)]; // external add: ambiguous vs expected 0.002
+  c.orders = [ord("algo:7001")];
+  const run = newRun("cb_tn_retry", 0.002, "runretry");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  run.protectiveOrderIds = ["algo:7001"];
+
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_AMBIGUOUS.*quantity mismatch/);
+  assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0, "first attempt must not close");
+  assert.equal(c.cancelCalls.length, 0, "first attempt must not cancel");
+  assert.equal(c.positions.length, 1, "ambiguous exposure preserved for manual check");
+  assert.equal(c.orders.length, 1, "tracked order preserved for manual check");
+
+  // Operator resolves the excess exposure manually; retry with the same run state.
+  c.positions = [pos("LONG", 0.002)];
+  const res = await cleanupRun(c, run, SYM);
+  assert.equal(res.closedQty, 0.002);
+  assert.equal(c.positions.length, 0);
+  assert.ok(res.cancelledOrders.includes("algo:7001"));
+  assert.equal(c.orders.length, 0);
+});
+
 test("lifecycle: unrelated open orders are NOT cancelled without exclusive ownership", async () => {
   const c = new MockClient();
   const run = newRun("cb_tn_y", 0.002, "runy");
@@ -279,14 +350,26 @@ test("lifecycle: partial entry fill cleans up the partial position", async () =>
   assert.equal(c.positions.length, 0);
 });
 
-test("lifecycle: position query failure propagates (UNKNOWN is not flat)", async () => {
+test("lifecycle: position retrieval failure is CLEANUP_FAILED (UNKNOWN is not flat)", async () => {
   const c = new MockClient();
-  c.failOrdersFetch = true;
+  c.failPositions = true;
   const run = newRun("cb_tn_6", 0.002, "run6");
   run.executedQty = 0.002;
   run.side = "long";
   run.positionSide = "LONG";
-  await assert.rejects(() => cleanupRun(c, run, SYM), /positions fetch failed/);
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_FAILED.*position retrieval failed/);
+});
+
+test("lifecycle: open-order retrieval failure is CLEANUP_FAILED (never zero orders)", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.002)];
+  c.failOpenOrders = true;
+  const run = newRun("cb_tn_ordersfail", 0.002, "runordersfail");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_FAILED.*final verification query failed/);
 });
 
 test("lifecycle: protective orders of this run are cancelled; verification fails if they persist", async () => {

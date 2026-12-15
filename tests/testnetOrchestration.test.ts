@@ -212,7 +212,9 @@ test("orchestration: external position increase mid-run is CLEANUP_AMBIGUOUS and
   assert.match(out.cleanupError || "", /CLEANUP_AMBIGUOUS.*quantity mismatch/);
   assert.equal(out.cleanup?.closedQty ?? 0, 0, "no automatic cleanup close");
   assert.equal(c.placeCalls.filter((o) => String(o.clientOrderId || "").endsWith("_flat")).length, 0);
-  // Exposure remains for manual recovery; only the earlier partial reduction was made.
+  assert.equal(out.steps.find((s) => s.name === "partial_reduce")?.ok, false, "partial reduce must stop on quantity mismatch");
+  assert.equal(c.placeCalls.filter((o) => String(o.clientOrderId || "").endsWith("_r")).length, 0, "no automatic reduction after exposure changes");
+  // Exposure remains for manual recovery; no cleanup close or further reduction was made.
   assert.ok(c.positions.length > 0, "ambiguous exposure preserved");
   const verifyStep = out.steps.find((s) => s.name === "final_flat_verify");
   assert.equal(verifyStep?.ok, false, "final verification cannot succeed after ambiguous cleanup");

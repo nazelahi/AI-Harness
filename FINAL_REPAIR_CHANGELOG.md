@@ -1,5 +1,8 @@
 # FINAL REPAIR CHANGELOG
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> The 99-test count and Testnet claims in this changelog belong to an earlier phase. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 All changes made across Phases 4–7 (working tree vs `39cce6f`, plus commit
 `35e51e4`). Grouped by file.
 

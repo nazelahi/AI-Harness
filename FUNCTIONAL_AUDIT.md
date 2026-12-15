@@ -1,5 +1,8 @@
 # Functional Audit
 
+> **SUPERSEDED HISTORICAL AUDIT — not current verification.**
+> Findings in this early audit may have been repaired or superseded. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 This audit catalogs confirmed defects, incomplete integrations, placeholders, legacy/dead code, and documentation-vs-code drift found by direct source inspection across `server/*`, `src/*`, `electron/*`, `native/*`, `tests/*`, and repository documentation.
 
 ---

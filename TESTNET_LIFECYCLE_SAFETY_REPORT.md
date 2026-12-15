@@ -1,5 +1,8 @@
 # TESTNET LIFECYCLE SAFETY REPORT
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> This file describes an earlier lifecycle implementation and includes claims of real Binance Testnet execution that are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) and [`TESTNET_OWNERSHIP_SAFETY_REPORT.md`](TESTNET_OWNERSHIP_SAFETY_REPORT.md) for current behavior and evidence: 149 mocked tests passed; no Binance Testnet order was executed in the final run.
+
 Files: `scripts/testnet-lifecycle-core.ts` (new), `scripts/testnet-lifecycle.ts`
 (rewritten), `tests/testnetLifecycle.test.ts` (new, 11 mocked tests).
 

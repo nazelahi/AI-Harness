@@ -52,16 +52,40 @@ function sha256Key(material: string): Buffer {
   return crypto.createHash("sha256").update(material).digest();
 }
 
-function readLegacyMasterKey(dir: string): Buffer | null {
+type LegacyMasterKeyState =
+  | { status: "absent" }
+  | { status: "valid"; key: Buffer }
+  | { status: "malformed"; reason: string }
+  | { status: "unreadable"; reason: string };
+
+/**
+ * Distinguish a genuinely absent legacy key from an existing key that is
+ * malformed or unreadable. A damaged key must never look like a fresh install.
+ * Error reasons never include key contents.
+ */
+function readLegacyMasterKey(dir: string): LegacyMasterKeyState {
   const keyPath = path.join(dir, LEGACY_MASTER_KEY_FILE);
+  let stat: fs.Stats;
   try {
-    if (!fs.existsSync(keyPath)) return null;
-    const raw = fs.readFileSync(keyPath, "utf-8").trim();
-    if (/^[0-9a-f]{64}$/i.test(raw)) return Buffer.from(raw, "hex");
-  } catch {
-    // unreadable legacy key -> treat as absent
+    stat = fs.lstatSync(keyPath);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return { status: "absent" };
+    return { status: "unreadable", reason: `legacy master key file cannot be inspected (${err?.code || "I/O error"})` };
   }
-  return null;
+  if (!stat.isFile() && !stat.isSymbolicLink()) {
+    return { status: "unreadable", reason: "legacy master key path is unreadable (not a regular file)" };
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(keyPath, "utf-8");
+  } catch (err: any) {
+    return { status: "unreadable", reason: `legacy master key file cannot be read (${err?.code || "I/O error"})` };
+  }
+  const trimmed = raw.trim();
+  if (!/^[0-9a-f]{64}$/i.test(trimmed)) {
+    return { status: "malformed", reason: "legacy master key file is malformed (expected 64 hexadecimal characters)" };
+  }
+  return { status: "valid", key: Buffer.from(trimmed, "hex") };
 }
 
 /** Best-effort OS machine identifier. Never throws; "" when unavailable. */
@@ -179,8 +203,14 @@ function encryptEntry(key: Buffer, value: string): { iv: string; tag: string; da
  * `.master.key` is gone.
  */
 export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault, writeVault: (v: EncryptedVault) => void): { migrated: boolean; entries: number; error: string | null } {
-  const legacyKey = readLegacyMasterKey(dir);
-  if (!legacyKey) return { migrated: false, entries: 0, error: null };
+  const legacy = readLegacyMasterKey(dir);
+  if (legacy.status === "absent") return { migrated: false, entries: 0, error: null };
+  if (legacy.status !== "valid") {
+    const message = `${legacy.reason}; legacy encrypted credentials were not modified`;
+    migrationStatus = { ok: false, message, at: Date.now() / 1000 };
+    throw new SecretMigrationError(message);
+  }
+  const legacyKey = legacy.key;
 
   try {
     const vault = readVault();

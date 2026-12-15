@@ -1,5 +1,8 @@
 # Baseline Test & Verification Report
 
+> **SUPERSEDED HISTORICAL BASELINE — not current verification.**
+> Counts and status in this baseline describe an early phase. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Generated during Phase 0 read-only audit without modifying source files, dependencies, or configurations.
 
 ---

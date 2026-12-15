@@ -1,5 +1,8 @@
 # FINAL SECURITY AUDIT
 
+> **SUPERSEDED HISTORICAL REFERENCE — not current verification.**
+> This audit predates later credential-migration and Testnet cleanup repairs. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Independent re-verification of the security posture after Phases 4–6 repairs.
 
 ## Authentication & sessions

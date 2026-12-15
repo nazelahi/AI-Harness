@@ -1,5 +1,8 @@
 # PHASE 4 — TEST RESULTS & VERIFICATION REPORT
 
+> **SUPERSEDED HISTORICAL PHASE REPORT — not current verification.**
+> The 63-test count belongs to an earlier phase. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 ## Overview
 Verification of the Phase 4 market-data and quantitative-engine repair: deterministic
 tests on fixed market data covering WebSocket lifecycle, reconnection, stale data,

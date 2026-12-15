@@ -1,5 +1,8 @@
 # FINAL FUNCTIONAL AUDIT
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> The 80-test count and Testnet read-only claims in this audit belong to an earlier phase and are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Independent re-verification of Phase 4–6 claims against the actual source and
 fresh command runs (Phase 7). Nothing below relies on prior reports alone.
 

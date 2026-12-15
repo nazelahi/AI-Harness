@@ -1,5 +1,8 @@
 # FINAL CRITICAL REPAIR — CHANGELOG
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> The 99-test count and the real Binance Testnet order-execution claims in this changelog belong to an earlier phase and are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 tests passed, 0 failed; no Binance Testnet or live order was executed in that run.
+
 Repository: AI Harness / Calibrain
 Branch: `main`
 Scope: Critical repairs only — credential storage, daily-accounting entry gate,

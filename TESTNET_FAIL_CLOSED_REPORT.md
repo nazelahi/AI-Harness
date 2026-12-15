@@ -1,5 +1,8 @@
 # TESTNET FAIL-CLOSED REPORT
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> This report predates the final ownership and partial-reduction repairs. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 mocked tests passed; no Binance Testnet order was executed in the final run.
+
 **Classification: FIXED AND VERIFIED (automated mocked tests only; no live Testnet run was executed).**
 
 ## Files and functions

@@ -1,5 +1,8 @@
 # LATEST REPOSITORY AUDIT
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> The 99-test baseline and real Testnet claims in this audit belong to an earlier commit and are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Scope: full reassessment of AI Harness / Calibrain at commit `e1ebcc0` (+ working
 tree fixes from this pass). Prior phases 1–7 and the Final Critical Repair were
 re-verified against source — not trusted from reports. Baseline: `npm test`

@@ -1,5 +1,8 @@
 # Complete Feature Inventory
 
+> **SUPERSEDED HISTORICAL INVENTORY — not current verification.**
+> Earlier counts and implementation notes are out of date. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative final result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Classification legend (strict):
 - `FULLY_IMPLEMENTED`: Complete end-to-end implementation verified in source (UI/API/engine/persistence where applicable), though live external endpoints may still require runtime integration testing.
 - `PARTIALLY_IMPLEMENTED`: Core flow exists, but key branches, metrics, UI controls, or persistence links are incomplete or bypassed.

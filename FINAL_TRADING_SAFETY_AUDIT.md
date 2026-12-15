@@ -1,5 +1,8 @@
 # FINAL TRADING SAFETY AUDIT
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> Earlier Testnet order-execution claims in this audit are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 mocked tests passed; no Binance Testnet or live order was executed in the final run.
+
 Verification that the application cannot lose money silently, cannot trade on
 stale/fabricated data, and cannot misreport its state. All execution claims are
 backed by deterministic mocked-exchange tests; real testnet evidence is

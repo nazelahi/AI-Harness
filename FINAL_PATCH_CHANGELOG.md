@@ -1,5 +1,8 @@
 # FINAL PATCH CHANGELOG
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> The 114-test count and the real Binance Testnet claim in this file belong to an earlier phase and are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 tests passed, 0 failed; no Binance Testnet or live order was executed in that run.
+
 Scope: three targeted repairs from the latest independent audit — credential
 migration fail-safety, testnet lifecycle ownership safety, reproducible
 installs. No architecture/UI/trading-module changes.

@@ -1,5 +1,8 @@
 # FINAL TEST RESULTS
 
+> **SUPERSEDED HISTORICAL REPORT — not current verification.**
+> This file mixes earlier results (80, 99, and other counts) and earlier claims of real Binance Testnet order execution. Those claims are historical and are not verified by the final repair run. See [`FINAL_VERIFICATION_REPORT.md`](FINAL_VERIFICATION_REPORT.md) for the authoritative result: 149 tests passed, 0 failed; no Binance Testnet or live order was executed in that run.
+
 All commands executed in Phase 7 on the final source tree.
 
 ## Commands & results
