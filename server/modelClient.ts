@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import { MODELS, type ModelSpec, type Settings } from "./config.ts";
-import { appleIntelligenceAvailable, appleIntelligenceGenerate } from "./appleIntelligence.ts";
+import { type ModelSpec, type Settings } from "./config.ts";
+import { appleIntelligenceAvailable, appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { BRACKET_IDS, RETURN_BIN_IDS } from "./quant.ts";
 
 export class RateBudget {
@@ -54,12 +54,24 @@ export function questionIdsFromIssues(issues: string[], required: string[] = [])
   return [...ids];
 }
 
-// Backwards/alias-friendly names for callers and tests.
 export const extractQuestionIds = questionIdsFromIssues;
 export const extractQuestionIdsFromIssues = questionIdsFromIssues;
 export const missingQuestionIds = questionIdsFromIssues;
 
-export function parseSystemOneResponse(raw: any, questions: Record<string, any>): { parsed: Record<string, ParsedAnswer>; issues: string[] } {
+export interface SystemOneResult {
+  raw: any;
+  latencyMs: number;
+  attempts: number;
+  requestedProvider: string;
+  actualProvider: string;
+  actualModel: string;
+  fallbackOccurred: boolean;
+  fallbackReason: string | null;
+  responseStatus: "success" | "error" | "fallback";
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}
+
+export function parseSystemOneResponse(raw: any, questions: Record<string, any>, strict = true): { parsed: Record<string, ParsedAnswer>; issues: string[] } {
   const answers = raw?.answers || raw?.results || raw || {};
   const parsed: Record<string, ParsedAnswer> = {};
   const issues: string[] = [];
@@ -68,6 +80,7 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>)
     const a = answers[qid];
     if (!a || typeof a !== "object") {
       issues.push(`missing ${qid}`);
+      if (strict) continue;
       continue;
     }
     if (q.type === "choice") {
@@ -75,10 +88,22 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>)
       const src = a.probs || a.probabilities || a;
       const probs: Record<string, number> = {};
       let sum = 0;
+      let valid = true;
       for (const id of ids) {
         const v = Number(src[id]);
-        probs[id] = Number.isFinite(v) && v >= 0 ? v : 0;
+        if (!Number.isFinite(v) || v < 0 || v > 1) {
+          issues.push(`${qid}.${id}: non-finite or out-of-range probability ${v}`);
+          valid = false;
+        }
+        probs[id] = Number.isFinite(v) ? v : 0;
         sum += probs[id];
+      }
+      if (Math.abs(sum - 1.0) > 0.01) {
+        issues.push(`${qid}: probability sum ${sum} does not equal 1.0 (tolerance 0.01)`);
+        valid = false;
+      }
+      if (strict && !valid) {
+        continue;
       }
       if (sum <= 0) {
         issues.push(`${qid}: zero probability sum`);
@@ -88,22 +113,22 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>)
       parsed[qid] = { type: "choice", probs };
     } else if (q.type === "noul") {
       let p = Number(a.p ?? a.prob ?? a.probability ?? a.probs?.true ?? a.true);
-      if (!Number.isFinite(p)) {
-        issues.push(`${qid}: invalid probability`);
-        continue;
+      if (!Number.isFinite(p) || p < 0 || p > 1) {
+        issues.push(`${qid}: invalid probability ${p}`);
+        if (strict) continue;
+        p = Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0.5));
       }
-      p = Math.max(0, Math.min(1, p));
       parsed[qid] = { type: "noul", p: Math.round(p * 10000) / 10000 };
     } else if (q.type === "score") {
       let score = Number(a.score ?? a.value ?? a.expected);
       if (!Number.isFinite(score) && Array.isArray(a.probs)) {
         score = a.probs.reduce((acc: number, v: number, idx: number) => acc + Number(v) * idx, 0);
       }
-      if (!Number.isFinite(score)) {
-        issues.push(`${qid}: invalid score`);
-        continue;
+      if (!Number.isFinite(score) || score < 0 || score > 4) {
+        issues.push(`${qid}: invalid score ${score}`);
+        if (strict) continue;
+        score = Math.max(0, Math.min(4, Number.isFinite(score) ? score : 2));
       }
-      score = Math.max(0, Math.min(4, score));
       parsed[qid] = { type: "score", score: Math.round(score * 1000) / 1000 };
     }
   }
@@ -303,18 +328,81 @@ function buildGeminiSchema(questions: Record<string, any>) {
   };
 }
 
+function extractJsonObject(rawText: string): any {
+  const trimmed = String(rawText || "").trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const first = candidate.indexOf("{");
+    const last = candidate.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      return JSON.parse(candidate.slice(first, last + 1));
+    }
+    throw new Error("invalid JSON");
+  }
+}
+
+function compactStateForApple(state: Record<string, any>): Record<string, any> {
+  const clone: Record<string, any> = {};
+  for (const [k, v] of Object.entries(state || {})) {
+    if (k === "historical_base_rates" && v && typeof v === "object") {
+      const { what_this_is: _omit, ...rest } = v;
+      clone[k] = rest;
+    } else if (k === "trade_plan" && v && typeof v === "object") {
+      const { entry: _omit, ...rest } = v;
+      clone[k] = rest;
+    } else if (k === "news_context" && Array.isArray(v)) {
+      clone[k] = v.slice(0, 3).map((n: any) => ({
+        title: String(n.title || "").slice(0, 110),
+        impact: n.impact,
+        sentiment: n.sentiment,
+        age_min: n.age_min,
+      }));
+    } else {
+      clone[k] = v;
+    }
+  }
+  return clone;
+}
+
+function compactQuestionsForApple(questions: Record<string, any>, targetIds: string[]): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const qid of targetIds) {
+    const q = questions[qid];
+    if (!q) continue;
+    out[qid] = {
+      type: q.type,
+      ...(q.instructions ? { instructions: String(q.instructions).slice(0, 220) } : {}),
+      ...(q.criteria && typeof q.criteria === "object" ? { keys: Object.keys(q.criteria) } : {}),
+    };
+  }
+  return out;
+}
+
+export interface ModelClientDeps {
+  appleAvailable?: () => boolean;
+  appleGenerate?: (prompt: string, timeoutMs?: number) => Promise<{ ok: boolean; text: string | null; error: string | null }>;
+}
+
 export class ModelClient {
   settings: Settings;
   private apiKeyOverride?: string;
   private cachedClients = new Map<string, GoogleGenAI>();
+  private appleAvailableFn: () => boolean;
+  private appleGenerateFn: (prompt: string, timeoutMs?: number) => Promise<{ ok: boolean; text: string | null; error: string | null }>;
 
-  constructor(settings: Settings, apiKeyOverride?: string) {
+  constructor(settings: Settings, apiKeyOverride?: string, deps?: ModelClientDeps) {
     this.settings = settings;
     this.apiKeyOverride = apiKeyOverride?.trim() || undefined;
+    this.appleAvailableFn = deps?.appleAvailable ?? appleIntelligenceAvailable;
+    this.appleGenerateFn = deps?.appleGenerate ?? appleIntelligenceGenerate;
   }
 
   private getApiKey(provider: string = this.settings.model_provider): string {
     if (this.apiKeyOverride && provider === "gemini") return this.apiKeyOverride;
+    if (provider === "apple") return this.appleAvailableFn() ? "local" : "";
     return this.settings.getModelApiKey(provider);
   }
 
@@ -352,7 +440,7 @@ export class ModelClient {
     model: string,
     prompt: string,
     questions: Record<string, any>,
-  ): Promise<{ raw: any; latencyMs: number }> {
+  ): Promise<{ raw: any; latencyMs: number; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } }> {
     const t0 = Date.now();
     const isGemini4 = model.startsWith("gemini-4-");
     const response = await ai.models.generateContent({
@@ -377,7 +465,12 @@ export class ModelClient {
     } catch {
       throw new Error(`Gemini returned invalid JSON: ${text.slice(0, 200)}`);
     }
-    return { raw: { answers: parsed }, latencyMs };
+    const usage = response.usageMetadata ? {
+      inputTokens: response.usageMetadata.promptTokenCount,
+      outputTokens: response.usageMetadata.candidatesTokenCount,
+      totalTokens: response.usageMetadata.totalTokenCount,
+    } : undefined;
+    return { raw: { answers: parsed }, latencyMs, usage };
   }
 
   private formatGeminiError(err: any): { msg: string; status: number | undefined; transient: boolean } {
@@ -430,7 +523,7 @@ export class ModelClient {
     state: Record<string, any>,
     questions: Record<string, any>,
     onAttempt?: (attempt: number) => void,
-  ): Promise<{ raw: any; latencyMs: number; attempts: number }> {
+  ): Promise<SystemOneResult> {
     const ai = this.getClient(apiKey);
     const prompt = JSON.stringify({ state, questions });
     const plan: Array<{ model: string; waitMs: number }> = [
@@ -449,7 +542,16 @@ export class ModelClient {
       if (i > 0) onAttempt?.(i + 1);
       try {
         const res = await this.callGeminiOnce(ai, step.model, prompt, questions);
-        return { ...res, attempts: i + 1 };
+        return {
+          ...res,
+          attempts: i + 1,
+          requestedProvider: "gemini",
+          actualProvider: "gemini",
+          actualModel: step.model,
+          fallbackOccurred: false,
+          fallbackReason: null,
+          responseStatus: "success",
+        };
       } catch (err: any) {
         lastInfo = this.formatGeminiError(err);
         const hasNext = i < plan.length - 1;
@@ -469,41 +571,51 @@ export class ModelClient {
     state: Record<string, any>,
     questions: Record<string, any>,
     providerOverride?: string,
-    opts?: { onAttempt?: (attempt: number) => void },
-  ): Promise<{ raw: any; latencyMs: number; attempts?: number }> {
-    const provider = providerOverride || this.provider;
-    if (provider === "apple") {
-      if (!appleIntelligenceAvailable()) {
-        if (this.getApiKey("gemini")) {
-          return this.systemOne(state, questions, "gemini", opts);
+    opts?: { onAttempt?: (attempt: number) => void; noFallback?: boolean },
+  ): Promise<SystemOneResult> {
+    const requestedProvider = providerOverride || this.provider;
+    if (requestedProvider === "apple") {
+      const canFallback = !opts?.noFallback && Boolean(this.getApiKey("gemini"));
+      if (!this.appleAvailableFn()) {
+        if (canFallback) {
+          const fb = await this.systemOne(state, questions, "gemini", opts);
+          return {
+            ...fb,
+            requestedProvider: "apple",
+            fallbackOccurred: true,
+            fallbackReason: appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac",
+            responseStatus: "fallback",
+          };
         }
-        throw new Error("Apple Intelligence is not available on this Mac");
+        throw new Error(appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac");
       }
       const t0 = Date.now();
+      const timeoutMs = Math.max(5000, this.settings.kairos_timeout_s * 1000);
       const required = Object.keys(questions);
+      const compactState = compactStateForApple(state);
       const buildPrompt = (missing: string[] = []) => {
         const targetIds = missing.length ? missing : required;
+        const targetQuestions = compactQuestionsForApple(questions, targetIds);
         return (
           "You are a quantitative perpetual-futures probabilistic forecaster.\n" +
           "Return one valid JSON object only. No markdown, no code fences, no prose, no trailing commas.\n" +
           `You must answer EVERY question id: ${targetIds.join(", ")}.\n` +
           "The top-level object must have exactly one key, \"answers\".\n" +
           "Each answer must use numeric values only, never strings, null, or booleans.\n" +
-          "For choice questions, probs must include every option key from that question's criteria and sum to 1.\n" +
+          "For choice questions, probs must include every option key from that question's keys array and sum to 1.\n" +
           "For noul questions, p must be a number from 0 to 1.\n" +
           "For score questions, score must be a number from 0 to 4.\n" +
-          "Use the question instructions, criteria, historical base rates, and market state.\n" +
-          "Do not omit any required id and do not add extra ids.\n" +
-          "Do not copy placeholder values; compute your own numbers.\n\n" +
-          `Questions:\n${JSON.stringify(questions)}\n\n` +
-          `Market state:\n${JSON.stringify(state)}\n\n` +
+          "Anchor on historical_base_rates, multi-timeframe trend, order flow, order book, and derivatives.\n" +
+          "Do not omit any required id and do not add extra ids.\n\n" +
+          `Questions:\n${JSON.stringify(targetQuestions)}\n\n` +
+          `Market state:\n${JSON.stringify(compactState)}\n\n` +
           `Return {\"answers\":{...}} with all ${targetIds.length} question ids.\n` +
           (missing.length ? `The previous response was missing or invalid for: ${missing.join(", ")}. Return corrected numeric answers for those ids.\n` : "") +
           "Return now:"
         );
       };
 
-      let rawAnswers: any = null;
+      const accumulatedAnswers: Record<string, any> = {};
       let issues: string[] = [];
       let missingIds: string[] = [];
       let lastInvalidText: string | null = null;
@@ -511,57 +623,117 @@ export class ModelClient {
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
           attempts = attempt + 1;
-          const result = await appleIntelligenceGenerate(buildPrompt(missingIds));
+          if (attempt > 0) opts?.onAttempt?.(attempts);
+          const result = await this.appleGenerateFn(buildPrompt(missingIds), timeoutMs);
           if (!result.ok || !result.text) {
             throw new Error(result.error || "Apple Intelligence returned no text");
           }
           let parsed: any;
           try {
-            const rawText = String(result.text).trim();
-            const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-            const jsonText = fenced ? fenced[1].trim() : rawText;
-            parsed = JSON.parse(jsonText);
+            parsed = extractJsonObject(String(result.text));
           } catch {
             lastInvalidText = String(result.text);
             issues = ["invalid JSON"];
-            missingIds = required.slice();
-            rawAnswers = null;
+            missingIds = missingIds.length ? missingIds : required.slice();
             if (attempt < 1) continue;
             break;
           }
           lastInvalidText = null;
-          rawAnswers = parsed?.answers || parsed?.results || parsed;
-          const check = parseSystemOneResponse({ answers: rawAnswers }, questions);
+          const candidateAnswers = parsed?.answers || parsed?.results || parsed;
+          if (candidateAnswers && typeof candidateAnswers === "object" && !Array.isArray(candidateAnswers)) {
+            for (const [k, v] of Object.entries(candidateAnswers)) {
+              if (required.includes(k) && v && typeof v === "object") {
+                accumulatedAnswers[k] = v;
+              }
+            }
+          }
+          const check = parseSystemOneResponse({ answers: accumulatedAnswers }, questions);
           issues = check.issues;
           missingIds = questionIdsFromIssues(issues, required);
           if (issues.length === 0) break;
         }
-        if (lastInvalidText && issues.length > 0) {
+        if (lastInvalidText && issues.length > 0 && Object.keys(accumulatedAnswers).length === 0) {
           throw new Error(`Apple Intelligence returned invalid JSON: ${lastInvalidText.slice(0, 200)}`);
         }
         if (issues.length > 0) {
-          if (this.getApiKey("gemini")) {
-            return this.systemOne(state, questions, "gemini", opts);
+          if (canFallback) {
+            const fb = await this.systemOne(state, questions, "gemini", opts);
+            return {
+              ...fb,
+              requestedProvider: "apple",
+              fallbackOccurred: true,
+              fallbackReason: `Apple Intelligence incomplete/malformed answers: ${issues.join("; ")}`,
+              responseStatus: "fallback",
+            };
+          }
+          if (lastInvalidText) {
+            throw new Error(`Apple Intelligence returned invalid JSON: ${lastInvalidText.slice(0, 200)}`);
           }
           throw new Error(`Apple Intelligence returned incomplete answers: ${issues.join("; ")}`);
         }
-        return { raw: { answers: rawAnswers }, latencyMs: Date.now() - t0, attempts };
+        return {
+          raw: { answers: accumulatedAnswers },
+          latencyMs: Date.now() - t0,
+          attempts,
+          requestedProvider: "apple",
+          actualProvider: "apple",
+          actualModel: "apple-intelligence",
+          fallbackOccurred: false,
+          fallbackReason: null,
+          responseStatus: "success",
+        };
       } catch (err: any) {
-        if (this.getApiKey("gemini")) {
-          return this.systemOne(state, questions, "gemini", opts);
+        if (canFallback) {
+          const fb = await this.systemOne(state, questions, "gemini", opts);
+          return {
+            ...fb,
+            requestedProvider: "apple",
+            fallbackOccurred: true,
+            fallbackReason: String(err?.message || err),
+            responseStatus: "fallback",
+          };
         }
         throw err;
       }
     }
-    if (provider !== "gemini") {
-      throw new Error(`Unsupported model provider: ${provider}`);
+    if (requestedProvider !== "gemini") {
+      throw new Error(`Unsupported model provider: ${requestedProvider}`);
     }
-    const apiKey = this.getApiKey(provider);
+    const apiKey = this.getApiKey(requestedProvider);
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY is not set");
     }
-    const model = this.settings.getModelId(provider);
-    return this.systemOneGemini(apiKey, model, state, questions, opts?.onAttempt);
+    const model = this.settings.getModelId(requestedProvider);
+    const res = await this.systemOneGemini(apiKey, model, state, questions, opts?.onAttempt);
+    return {
+      ...res,
+      requestedProvider: "gemini",
+      actualProvider: "gemini",
+      actualModel: model,
+      fallbackOccurred: false,
+      fallbackReason: null,
+      responseStatus: "success",
+    };
+  }
+
+  private async analyzeNewsWithApple(
+    payload: { tracked_symbols: string[]; headlines: any[] },
+  ): Promise<any> {
+    const prompt =
+      "You are a crypto derivatives news analyst.\n" +
+      "Return one valid JSON object only matching: {\"forecasts\":[{\"id\":\"...\",\"impact\":\"high|medium|low\",\"sentiment\":\"bullish|bearish|neutral|mixed\",\"horizon_min\":60,\"summary\":\"...\",\"affected_symbols\":[{\"symbol\":\"BTCUSDT\",\"direction\":\"bullish|bearish|neutral\",\"confidence\":0.5}]}]}.\n" +
+      "Analyze each headline for short-term perpetual futures impact (horizon_min 15..240) using only tracked_symbols for affected_symbols.\n" +
+      `Input:\n${JSON.stringify(payload)}\nReturn JSON now:`;
+    const timeoutMs = Math.max(8000, this.settings.kairos_timeout_s * 1000);
+    const res = await this.appleGenerateFn(prompt, timeoutMs);
+    if (!res.ok || !res.text) {
+      throw new Error(res.error || "Apple Intelligence returned no news response");
+    }
+    const parsed = extractJsonObject(res.text);
+    if (!parsed || !Array.isArray(parsed.forecasts)) {
+      throw new Error("Apple Intelligence returned invalid news forecasts");
+    }
+    return parsed;
   }
 
   async analyzeNewsHeadlines(
@@ -581,90 +753,107 @@ export class ModelClient {
     }>
   > {
     if (!items.length) return [];
-    const apiKey = this.getApiKey("gemini");
-    if (!apiKey) {
-      throw new Error("GEMINI_API_KEY is not set");
-    }
-    const ai = this.getClient(apiKey);
-    const model = this.settings.getModelId("gemini");
-    const isGemini4 = model.startsWith("gemini-4-");
     const payload = {
       tracked_symbols: trackedSymbols,
       headlines: items.map((it) => ({
         id: it.id,
         source: it.source,
         title: it.title,
-        summary: (it.summary || "").slice(0, 320),
+        summary: (it.summary || "").slice(0, 280),
         matched_symbols: it.symbols || [],
         market_wide: Boolean(it.market_wide),
       })),
     };
 
-    const responseSchema = {
-      type: Type.OBJECT,
-      properties: {
-        forecasts: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              impact: { type: Type.STRING },
-              sentiment: { type: Type.STRING },
-              horizon_min: { type: Type.NUMBER },
-              summary: { type: Type.STRING },
-              affected_symbols: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    symbol: { type: Type.STRING },
-                    direction: { type: Type.STRING },
-                    confidence: { type: Type.NUMBER },
+    const geminiKey = this.getApiKey("gemini");
+    let raw: any = null;
+
+    if (this.provider === "apple") {
+      if (this.appleAvailableFn()) {
+        try {
+          raw = await this.analyzeNewsWithApple(payload);
+        } catch (err) {
+          if (!geminiKey) throw err;
+        }
+      } else if (!geminiKey) {
+        throw new Error(this.settings.modelNotConfiguredMessage("apple"));
+      }
+    }
+
+    if (!raw) {
+      const apiKey = geminiKey;
+      if (!apiKey) {
+        throw new Error("GEMINI_API_KEY is not set");
+      }
+      const ai = this.getClient(apiKey);
+      const model = this.settings.getModelId("gemini");
+      const isGemini4 = model.startsWith("gemini-4-");
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          forecasts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                impact: { type: Type.STRING },
+                sentiment: { type: Type.STRING },
+                horizon_min: { type: Type.NUMBER },
+                summary: { type: Type.STRING },
+                affected_symbols: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      symbol: { type: Type.STRING },
+                      direction: { type: Type.STRING },
+                      confidence: { type: Type.NUMBER },
+                    },
+                    required: ["symbol", "direction", "confidence"],
                   },
-                  required: ["symbol", "direction", "confidence"],
                 },
               },
+              required: ["id", "impact", "sentiment", "horizon_min", "summary", "affected_symbols"],
             },
-            required: ["id", "impact", "sentiment", "horizon_min", "summary", "affected_symbols"],
           },
         },
-      },
-      required: ["forecasts"],
-    };
+        required: ["forecasts"],
+      };
 
-    const runOnce = async (useModel: string) => {
-      const resp = await ai.models.generateContent({
-        model: useModel,
-        contents: JSON.stringify(payload),
-        config: {
-          systemInstruction:
-            "You are a crypto derivatives news analyst. For each headline, assess short-term perpetual futures price impact (impact: 'high'|'medium'|'low', sentiment: 'bullish'|'bearish'|'neutral'|'mixed', horizon_min in 15..240), summarize market implication in one concise sentence, and list affected symbols from tracked_symbols (or BTCUSDT/ETHUSDT for macro crypto events) with direction ('bullish'|'bearish'|'neutral') and confidence in [0,1].",
-          responseMimeType: "application/json",
-          responseSchema,
-          ...(useModel.startsWith("gemini-4-") ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-          abortSignal: AbortSignal.timeout(Math.max(8000, this.settings.kairos_timeout_s * 1000)),
-        },
-      });
-      const text = resp.text?.trim();
-      if (!text) throw new Error("Gemini returned an empty news response");
-      return JSON.parse(text);
-    };
+      const runOnce = async (useModel: string) => {
+        const resp = await ai.models.generateContent({
+          model: useModel,
+          contents: JSON.stringify(payload),
+          config: {
+            systemInstruction:
+              "You are a crypto derivatives news analyst. For each headline, assess short-term perpetual futures price impact (impact: 'high'|'medium'|'low', sentiment: 'bullish'|'bearish'|'neutral'|'mixed', horizon_min in 15..240), summarize market implication in one concise sentence, and list affected symbols from tracked_symbols (or BTCUSDT/ETHUSDT for macro crypto events) with direction ('bullish'|'bearish'|'neutral') and confidence in [0,1].",
+            responseMimeType: "application/json",
+            responseSchema,
+            ...(useModel.startsWith("gemini-4-") ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            abortSignal: AbortSignal.timeout(Math.max(8000, this.settings.kairos_timeout_s * 1000)),
+          },
+        });
+        const text = resp.text?.trim();
+        if (!text) throw new Error("Gemini returned an empty news response");
+        return JSON.parse(text);
+      };
 
-    let raw: any;
-    try {
-      raw = await runOnce(model);
-    } catch (err: any) {
-      const info = this.formatGeminiError(err);
-      if (info.transient) {
-        await new Promise((r) => setTimeout(r, 900));
-        try {
-          raw = await runOnce(isGemini4 ? "gemini-3.5-flash-lite" : model);
-        } catch (retryErr: any) {
-          throw new Error(this.formatGeminiError(retryErr).msg);
+      try {
+        raw = await runOnce(model);
+      } catch (err: any) {
+        const info = this.formatGeminiError(err);
+        if (info.transient) {
+          await new Promise((r) => setTimeout(r, 900));
+          try {
+            raw = await runOnce(isGemini4 ? "gemini-3.5-flash-lite" : model);
+          } catch (retryErr: any) {
+            throw new Error(this.formatGeminiError(retryErr).msg);
+          }
+        } else {
+          throw new Error(info.msg);
         }
-      } else {
-        throw new Error(info.msg);
       }
     }
 
@@ -705,8 +894,12 @@ export class ModelClient {
 
   async testModel(provider = "gemini") {
     if (provider === "apple") {
-      if (!appleIntelligenceAvailable()) {
-        return { ok: false, provider: "apple", error: "Apple Intelligence is not available on this Mac" };
+      if (!this.appleAvailableFn()) {
+        return {
+          ok: false,
+          provider: "apple",
+          error: appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac",
+        };
       }
       const questions = {
         direction: {
@@ -717,7 +910,7 @@ export class ModelClient {
       };
       const state = { instrument: "BTCUSDT", last_price: 95000, note: "connectivity check" };
       try {
-        const { raw, latencyMs } = await this.systemOne(state, questions, "apple");
+        const { raw, latencyMs } = await this.systemOne(state, questions, "apple", { noFallback: true });
         return { ok: true, provider: "apple", model: "apple-intelligence", latency_ms: latencyMs, sample: raw };
       } catch (err: any) {
         return { ok: false, provider: "apple", error: String(err?.message || err) };
@@ -739,7 +932,7 @@ export class ModelClient {
     };
     const state = { instrument: "BTCUSDT", last_price: 95000, note: "connectivity check" };
     try {
-      const { raw, latencyMs } = await this.systemOne(state, questions, provider);
+      const { raw, latencyMs } = await this.systemOne(state, questions, provider, { noFallback: true });
       return { ok: true, provider, model: this.settings.getModelId(provider), latency_ms: latencyMs, sample: raw };
     } catch (err: any) {
       return { ok: false, provider, error: String(err?.message || err) };

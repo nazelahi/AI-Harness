@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, post } from "@/lib/api";
 import { loadNews } from "@/lib/data";
-import { setState, useStore, useVenue, safeHref } from "@/lib/store";
+import { setState, useModelLabel, useStore, useVenue, safeHref } from "@/lib/store";
 import { dt, fx, isNum, sg, short, ud, age } from "@/lib/format";
 import { openDecision } from "./Monitor";
 import { ExpandBtn, PhIcon, Sym } from "./ui";
@@ -413,7 +413,7 @@ export function TradesView() {
   const runTitle = curRun ? `Run #${curRun.id} · ${curRun.name}` : run ? `Run ${run}` : "all runs";
   return (
     <main className="view on">
-      <section className="pnl" style={{ marginBottom: 10, overflow: "visible" }}>
+      <section className="pnl mb-2_5" style={{ overflow: "visible" }}>
         <div className="ph"><PhIcon code="RUNS" />Test run<span className="ph-r">PnL from Binance closed-PnL · signals and skill from market labels</span></div>
         {runs ? <RunPicker runs={runs.runs} overall={runs.overall} sel={run} onSel={setRun} /> : <div className="empty">Loading runs…</div>}
       </section>
@@ -479,6 +479,7 @@ export function TradesView() {
 export function NewsView() {
   const n = useStore((s) => s.news);
   const configured = useStore((s) => s.ov?.kairos?.configured);
+  const modelLabel = useModelLabel();
   const [busy, setBusy] = useState(false);
   const [symF, setSymF] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -519,7 +520,7 @@ export function NewsView() {
   return (
     <main className="view on">
       <div className="toolbar">
-        <b><PhIcon code="NEWS" size={18} />Market News &amp; Gemini Catalyst Signals</b>
+        <b><PhIcon code="NEWS" size={18} />Market News &amp; {modelLabel} Catalyst Signals</b>
         <select value={symF} onChange={(e) => setSymF(e.target.value)} aria-label="Filter news by symbol">
           <option value="">All markets</option>
           {syms.map((s) => <option key={s} value={s}>{short(s)}</option>)}
@@ -528,7 +529,7 @@ export function NewsView() {
         <span className="grow" />
         <button className="btn" type="button" onClick={() => loadNews().catch(() => {})}><RefreshCw size={14} strokeWidth={1.7} aria-hidden="true" />Refresh</button>
         <button className="btn primary" type="button" disabled={busy || !configured} onClick={analyze}
-          data-tip={configured ? "Analyze latest headlines with Gemini and inject high/medium catalysts into symbol forecasts" : "Configure GEMINI_API_KEY in Keys or Secrets to enable"}>
+          data-tip={configured ? `Analyze latest headlines with ${modelLabel} and inject high/medium catalysts into symbol forecasts` : "Configure GEMINI_API_KEY in Keys or enable Apple Intelligence on macOS 26+"}>
           <Sparkles size={14} strokeWidth={1.7} aria-hidden="true" />{busy ? "Analyzing…" : "Analyze headlines"}
         </button>
       </div>
@@ -568,7 +569,7 @@ export function NewsView() {
 
       <div className="grid-eval">
         <section className="pnl span2">
-          <div className="ph"><PhIcon code="CAT" /><span className="ph-title">Gemini event catalysts</span><span className="ph-r">{forecasts.length ? `${forecasts.length} analyzed · injected into 4h context` : "awaiting headlines"}<ExpandBtn /></span></div>
+          <div className="ph"><PhIcon code="CAT" /><span className="ph-title">{modelLabel} event catalysts</span><span className="ph-r">{forecasts.length ? `${forecasts.length} analyzed · injected into 4h context` : "awaiting headlines"}<ExpandBtn /></span></div>
           <div className="pb tight">
             {forecasts.length ? (
               <div className="table-scroll">
@@ -585,8 +586,7 @@ export function NewsView() {
                           {(f.affected_symbols || []).map((a: any) => (
                             <span
                               key={a.symbol}
-                              className={`tag ${sentTag(a.direction)}`}
-                              style={{ marginRight: 4, cursor: "pointer" }}
+                              className={`tag ${sentTag(a.direction)} mr-1_5 cursor-pointer`}
                               onClick={() => setSymF(symF === a.symbol ? "" : a.symbol)}
                             >
                               <Sym symbol={a.symbol} size={11} /> {Math.round((a.confidence || 0) * 100)}%
@@ -621,7 +621,7 @@ export function NewsView() {
                         <td className="muted">{h.published_ts ? dt(h.published_ts) : ""}</td>
                         <td className="amb">{h.source}</td>
                         <td className="wrap">
-                          {fc && <span className={`tag ${sentTag(fc.sentiment)}`} style={{ marginRight: 6 }}>{fc.impact} · {fc.sentiment}</span>}
+                          {fc && <span className={`tag ${sentTag(fc.sentiment)} mr-1_5`}>{fc.impact} · {fc.sentiment}</span>}
                           {href ? <a href={href} target="_blank" rel="noopener noreferrer" style={{ color: "var(--text)" }}>{h.title}</a> : h.title}{" "}
                           {h.symbols.map((s: string) => (
                             <span
@@ -737,7 +737,7 @@ export function LogView() {
           <RefreshCw size={13} strokeWidth={1.7} aria-hidden="true" />Refresh
         </button>
       </div>
-      {err && <div className="warnbox" style={{ marginBottom: 10 }}>{err}</div>}
+      {err && <div className="warnbox mb-2_5">{err}</div>}
       {!diag && !err ? (
         <div className="empty">Loading diagnostics…</div>
       ) : diag && tab !== "events" && (() => {

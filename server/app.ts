@@ -11,13 +11,13 @@ import {
   isLocalDirectRequest,
   securityHeadersMiddleware,
 } from "./auth.ts";
-import { BinanceError, BinancePrivateClient } from "./binancePrivate.ts";
+import { BinanceError, BinancePrivateClient, BinanceValidationError } from "./binancePrivate.ts";
 import { MAX_SYMBOLS, universeCandidates, validateSymbols } from "./binancePublic.ts";
 import { Settings, TF_PROFILES, VENUES, keyHint, saveEnv } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
-import { appleIntelligenceAvailable, appleIntelligenceGenerate } from "./appleIntelligence.ts";
+import { appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
 
 const PUSH_MS = 100;
 const SYMBOL_RE = /^[A-Z0-9]{4,24}$/;
@@ -72,18 +72,6 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     res.json({ ok: true, app: "calibrain-harness", pid: process.pid });
   });
 
-  app.get("/api/apple-intelligence/status", (_req, res) => {
-    res.json({ available: appleIntelligenceAvailable(), platform: process.platform });
-  });
-
-  app.post("/api/apple-intelligence/generate", requireRateLimit(modelLimiter, "apple_generate"), async (req, res) => {
-    const prompt = String(req.body?.prompt || "").trim();
-    if (!prompt) return res.status(400).json({ error: "prompt is required" });
-    const result = await appleIntelligenceGenerate(prompt);
-    if (!result.ok) return res.status(502).json(result);
-    return res.json(result);
-  });
-
   app.get("/api/auth/status", (req, res) => {
     res.json(auth.getStatus(req));
   });
@@ -125,6 +113,26 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   // Protect all remaining /api/* endpoints and /stream for remote access
   app.use("/api", requireAuth);
+
+  app.get("/api/apple-intelligence/status", (_req, res) => {
+    res.json(appleIntelligenceStatus());
+  });
+
+  app.post("/api/apple-intelligence/generate", requireRateLimit(modelLimiter, "apple_generate"), async (req, res) => {
+    const prompt = String(req.body?.prompt || "").trim();
+    if (!prompt) return res.status(400).json({ error: "prompt is required" });
+    if (prompt.length > 32_000) return res.status(400).json({ error: "prompt exceeds 32,000 character limit" });
+    const timeoutMs = Math.max(5000, engine.s.kairos_timeout_s * 1000);
+    const result = await appleIntelligenceGenerate(prompt, timeoutMs);
+    if (!result.ok) {
+      return res.status(502).json({
+        ok: false,
+        text: null,
+        error: redactSecrets(String(result.error || "Apple Intelligence generation failed")),
+      });
+    }
+    return res.json(result);
+  });
 
   app.post("/api/auth/change", requireRateLimit(authLimiter, "auth_change"), (req, res) => {
     try {
@@ -441,7 +449,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/news/analyze", requireRateLimit(modelLimiter, "news_analyze"), async (_req, res) => {
-    if (!engine.kairos.configured) return res.status(400).json({ error: `${engine.s.model_spec.keyEnv} is not set` });
+    if (!engine.kairos.configured) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
     try {
       const analyzed = await engine.analyzeLatestNews(6);
       return res.json({ ok: true, analyzed, headlines: engine.store.context.news.slice(0, 60), forecasts: engine.newsForecasts });
@@ -548,6 +556,34 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (!engine.privateClient) return res.status(400).json({ error: `no Binance ${engine.s.venue} keys configured` });
     const symbol = String(req.body?.symbol || "").trim().toUpperCase();
     if (!SYMBOL_RE.test(symbol)) return res.status(400).json({ error: "valid symbol is required" });
+
+    const rawSide = req.body?.side;
+    let side: "long" | "short" | undefined;
+    if (rawSide !== undefined && rawSide !== null && String(rawSide).trim() !== "") {
+      const s = String(rawSide).trim().toLowerCase();
+      if (s !== "long" && s !== "short") {
+        return res.status(400).json({ error: "side must be 'long' or 'short'" });
+      }
+      side = s;
+    }
+
+    const rawPosSide = req.body?.position_side ?? req.body?.positionSide;
+    let positionSide: "BOTH" | "LONG" | "SHORT" | undefined;
+    if (rawPosSide !== undefined && rawPosSide !== null && String(rawPosSide).trim() !== "") {
+      const ps = String(rawPosSide).trim().toUpperCase();
+      if (ps !== "BOTH" && ps !== "LONG" && ps !== "SHORT") {
+        return res.status(400).json({ error: "position_side must be BOTH, LONG, or SHORT" });
+      }
+      positionSide = ps;
+    }
+
+    if (
+      (side === "long" && positionSide === "SHORT") ||
+      (side === "short" && positionSide === "LONG")
+    ) {
+      return res.status(400).json({ error: "side conflicts with position_side" });
+    }
+
     if (engine.s.venue === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
       return res.status(400).json({
         error: "Remote live position closure requires confirm_live=true",
@@ -555,10 +591,37 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       });
     }
     try {
-      const ok = await engine.closePosition(symbol, "manual");
-      auditSecurity(req, "warn", `Manual close requested for ${symbol} (closed=${ok})`, symbol);
-      return res.json({ closed: ok });
+      const ok = await engine.closePosition(symbol, "manual", { side, positionSide });
+      auditSecurity(
+        req,
+        ok ? "warn" : "critical",
+        `Manual close requested for ${symbol}${side ? ` (${side})` : ""} (closed=${ok})`,
+        symbol
+      );
+      const matchingFailure = !ok
+        ? engine.emergencyFailures.find(
+            (f) => !f.resolved && f.symbol === symbol && (!side || !f.side || f.side === side)
+          )?.error ||
+          engine.trades.find(
+            (t) =>
+              t.symbol === symbol &&
+              (t.status === "open" || t.status === "opening") &&
+              (!side || t.side === side) &&
+              t.close_error
+          )?.close_error ||
+          null
+        : null;
+      return res.json({
+        closed: ok,
+        symbol,
+        side: side ?? null,
+        position_side: positionSide ?? null,
+        ...(matchingFailure ? { error: redactSecrets(matchingFailure) } : {}),
+      });
     } catch (err: any) {
+      if (err instanceof BinanceValidationError) {
+        return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+      }
       return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
     }
   });
@@ -570,15 +633,29 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         live_confirmation_required: true,
       });
     }
-    await engine.killAll("dashboard kill switch");
-    auditSecurity(req, "critical", `Emergency kill switch activated on ${engine.s.venue}`);
-    res.json({ killed: true, trading_enabled: engine.s.trading_enabled, halted_reason: engine.haltedReason });
+    const result = await engine.killAll("dashboard kill switch");
+    auditSecurity(
+      req,
+      result.verified_flat ? "warn" : "critical",
+      `Emergency kill switch activated on ${engine.s.venue} (verified_flat=${result.verified_flat}, remaining=${result.remaining_positions.length})`
+    );
+    res.json({
+      ok: result.ok,
+      killed: result.killed,
+      verified_flat: result.verified_flat,
+      cancelled_orders: result.cancelled_orders,
+      closed_positions: result.closed_positions,
+      remaining_positions: result.remaining_positions,
+      failures: result.failures,
+      trading_enabled: result.trading_enabled,
+      halted_reason: result.halted_reason,
+    });
   });
 
   app.post("/api/decide", requireRateLimit(modelLimiter, "decide"), async (req, res) => {
     const sym = String(req.body?.symbol || "").trim().toUpperCase();
     if (!SYMBOL_RE.test(sym) || !engine.store.state[sym]) return res.status(404).json({ error: "unknown symbol" });
-    if (!engine.kairos.configured) return res.status(400).json({ error: `${engine.s.model_spec.keyEnv} is not set` });
+    if (!engine.kairos.configured) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
     try {
       const row = await engine.decide(sym, Boolean(req.body?.probe), { manual: true });
       return res.json(row ? engine.decisionView(row) : { skipped: true });
@@ -627,6 +704,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       "risk_per_trade_pct",
       "allow_short",
       "max_positions",
+      "max_same_side",
+      "max_open_risk_pct",
+      "max_notional_usdt",
+      "max_symbol_exposure_usdt",
+      "max_leverage",
+      "daily_loss_limit_pct",
+      "max_drawdown_pct",
+      "max_consec_losses",
+      "signal_max_age_s",
+      "max_signal_drift_bp",
       "exploration_mode",
       "explore_min_lean_r",
       "explore_risk_pct",
@@ -800,6 +887,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       equity: engine.accountState?.wallet?.equity ?? null,
       available: engine.accountState?.wallet?.available ?? null,
     };
+    const appleSt = appleIntelligenceStatus();
     res.json({
       storage: "vault",
       open_trades: openTrades,
@@ -809,6 +897,11 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         requests_last_hour: engine.budget.used(),
         budget_per_hour: engine.budget.perHour,
         managed_by_env: true,
+      },
+      apple: {
+        ...appleSt,
+        configured: appleSt.available,
+        model_id: s.getModelId("apple"),
       },
       active_model: s.model_provider,
       binance: activeInfo,

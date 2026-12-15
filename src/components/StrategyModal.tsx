@@ -633,7 +633,7 @@ export function StrategyModal({
               {onlyChanged ? "Showing modified" : `Modified (${changed.length})`}
             </button>
           )}
-          <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5 }}>
+          <span className="ml-auto text-xs-muted">
             Slippage source: {costs?.source?.stop_slip === "measured" ? `measured (${costs.source.measured_stops} stops)` : "default prior"}
           </span>
         </div>
@@ -707,7 +707,7 @@ export function StrategyModal({
             Close
           </button>
           {changed.length > 0 && (
-            <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5 }}>
+            <span className="ml-auto text-xs-muted">
               Modified: {changed.map((f) => f.label).join(" · ")}
             </span>
           )}

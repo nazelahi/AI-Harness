@@ -503,3 +503,193 @@ test("BinancePrivateStream handles listen-key renewal, listenKeyExpired reconnec
   assert.equal(deleteCalls >= 1, true);
   assert.equal(stream.getHealth().connected, false);
 });
+
+test("placeOrder handles failed order lookup cleanly (uncertain error, NO blind retry) and -4116 duplicate clientOrderId", async () => {
+  // 1. Timeout on POST + 502 on GET /order -> must throw uncertain=true and NEVER re-POST
+  let postCount1 = 0;
+  const mockFetchLookupFail: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: false });
+    if (method === "POST" && url.includes("/fapi/v1/order")) {
+      postCount1++;
+      return jsonResponse({ code: -1007, msg: "Timeout waiting for response" }, 504);
+    }
+    if (method === "GET" && url.includes("/fapi/v1/order")) {
+      return jsonResponse({ code: -1001, msg: "Gateway lookup failed" }, 502);
+    }
+    return jsonResponse({});
+  };
+
+  const client1 = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetchLookupFail });
+  await assert.rejects(
+    () =>
+      client1.placeOrder(
+        { symbol: "BTCUSDT", side: "Buy", orderType: "Market", qty: 0.01, refPrice: 60000, clientOrderId: "cb_uncertain_1" },
+        SAMPLE_FILTERS
+      ),
+    (err) => err instanceof BinanceError && err.uncertain === true && err.retryable === false && !!err.lookupError
+  );
+  assert.equal(postCount1, 1, "failed lookup must NEVER trigger blind re-POST");
+
+  // 2. Duplicate clientOrderId (-4116) -> recovers exchange order via getOrder without duplicate POST
+  let postCount2 = 0;
+  const mockFetchDup: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: false });
+    if (method === "POST" && url.includes("/fapi/v1/order")) {
+      postCount2++;
+      return jsonResponse({ code: -4116, msg: "ClientOrderId is duplicated." }, 400);
+    }
+    if (method === "GET" && url.includes("/fapi/v1/order")) {
+      return jsonResponse({
+        orderId: 778899,
+        clientOrderId: "cb_dup_4116",
+        symbol: "BTCUSDT",
+        side: "BUY",
+        type: "LIMIT",
+        origQty: "0.010",
+        executedQty: "0.010",
+        avgPrice: "59950",
+        status: "FILLED",
+      });
+    }
+    return jsonResponse({});
+  };
+
+  const client2 = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetchDup });
+  const recovered = await client2.placeOrder(
+    { symbol: "BTCUSDT", side: "Buy", orderType: "Limit", qty: 0.01, price: 59950, clientOrderId: "cb_dup_4116" },
+    SAMPLE_FILTERS
+  );
+  assert.equal(postCount2, 1);
+  assert.equal(recovered.order_id, "778899");
+  assert.equal(recovered.status, "Filled");
+});
+
+test("Hedge Mode closePositionMarket scopes closure/cancels by positionSide, rejects ambiguous close, and preserves stops on partial close", async () => {
+  const positions = [
+    { symbol: "BTCUSDT", positionSide: "LONG", positionAmt: "0.040", entryPrice: "60000", markPrice: "60200", unRealizedProfit: "8" },
+    { symbol: "BTCUSDT", positionSide: "SHORT", positionAmt: "-0.030", entryPrice: "60500", markPrice: "60200", unRealizedProfit: "9" },
+  ];
+  const openOrders = [
+    { orderId: 1001, symbol: "BTCUSDT", side: "SELL", positionSide: "LONG", type: "STOP_MARKET", stopPrice: "59500.0", closePosition: true, status: "NEW" },
+    { orderId: 2001, symbol: "BTCUSDT", side: "BUY", positionSide: "SHORT", type: "STOP_MARKET", stopPrice: "61200.0", closePosition: true, status: "NEW" },
+  ];
+  const postedOrders: string[] = [];
+  const cancelledIds: string[] = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: true });
+    if (url.includes("/fapi/v2/positionRisk")) return jsonResponse(positions);
+    if (method === "GET" && url.includes("/fapi/v1/openOrders")) return jsonResponse(openOrders);
+    if (method === "DELETE" && url.includes("/fapi/v1/order")) {
+      const m = url.match(/orderId=([^&]+)/);
+      if (m) {
+        cancelledIds.push(m[1]);
+        const idx = openOrders.findIndex((o) => String(o.orderId) === m[1]);
+        if (idx >= 0) openOrders.splice(idx, 1);
+      }
+      return jsonResponse({ status: "CANCELED" });
+    }
+    if (method === "POST" && url.includes("/fapi/v1/order")) {
+      const body = String(init?.body || "");
+      postedOrders.push(body);
+      if (body.includes("positionSide=LONG")) {
+        // First close of LONG leaves partial 0.010; second closes remaining 0.010
+        const longPos = positions.find((p) => p.positionSide === "LONG")!;
+        if (Number(longPos.positionAmt) > 0.02) {
+          longPos.positionAmt = "0.010";
+          return jsonResponse({ orderId: 9001, symbol: "BTCUSDT", side: "SELL", positionSide: "LONG", type: "MARKET", origQty: "0.040", executedQty: "0.030", avgPrice: "60190", status: "PARTIALLY_FILLED" });
+        }
+        longPos.positionAmt = "0";
+        return jsonResponse({ orderId: 9002, symbol: "BTCUSDT", side: "SELL", positionSide: "LONG", type: "MARKET", origQty: "0.010", executedQty: "0.010", avgPrice: "60180", status: "FILLED" });
+      }
+    }
+    return jsonResponse({});
+  };
+
+  const client = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetch });
+
+  // 1. Ambiguous close without side when both LONG & SHORT exist must throw
+  await assert.rejects(
+    () => client.closePositionMarket("BTCUSDT", SAMPLE_FILTERS),
+    (err) => err instanceof BinanceValidationError && /Ambiguous/.test(err.message)
+  );
+
+  // 2. Partial close of LONG with preserveStopsIfPartial=true must KEEP LONG stop 1001 and NEVER touch SHORT stop 2001
+  const partialRes = await client.closePositionMarket("BTCUSDT", SAMPLE_FILTERS, "cb_part_long", {
+    preferredSide: "long",
+    positionSide: "LONG",
+    preserveStopsIfPartial: true,
+  });
+  assert.equal(partialRes.closed, false);
+  assert.equal(partialRes.remainingSize, 0.01);
+  assert.deepEqual(cancelledIds, [], "protective stops must stay active during partial close");
+  assert.match(postedOrders[0], /positionSide=LONG/);
+  assert.doesNotMatch(postedOrders[0], /reduceOnly=true/);
+
+  // 3. Full close of remaining LONG cancels ONLY LONG stop 1001 and leaves SHORT position + SHORT stop 2001 untouched
+  const fullRes = await client.closePositionMarket("BTCUSDT", SAMPLE_FILTERS, "cb_full_long", {
+    preferredSide: "long",
+    positionSide: "LONG",
+    preserveStopsIfPartial: true,
+  });
+  assert.equal(fullRes.closed, true);
+  assert.equal(fullRes.remainingSize, 0);
+  assert.deepEqual(cancelledIds, ["1001"]);
+  assert.equal(openOrders.length, 1);
+  assert.equal(openOrders[0].orderId, 2001);
+});
+
+test("BinancePrivateStream preserves tradeId, positionSide, and reduceOnly on ORDER_TRADE_UPDATE", async () => {
+  const sockets: MockWebSocket[] = [];
+  const executions: any[] = [];
+  const orders: any[] = [];
+  const mockFetch: typeof fetch = async () => jsonResponse({ listenKey: "lk_ps_test" });
+
+  const stream = new BinancePrivateStream(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com", private_ws: "wss://stream.binancefuture.com/ws" },
+    {
+      onStatus: () => {},
+      onWallet: () => {},
+      onExecution: (rows) => executions.push(...rows),
+      onOrder: (rows) => orders.push(...rows),
+      onPosition: () => {},
+    },
+    {
+      fetchImpl: mockFetch,
+      wsFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws as any;
+      },
+      renewIntervalMs: 60_000,
+      pingIntervalMs: 60_000,
+    }
+  );
+  await stream.start();
+  sockets[0].open();
+  sockets[0].emit(
+    "message",
+    Buffer.from(
+      JSON.stringify({
+        e: "ORDER_TRADE_UPDATE",
+        o: { s: "BTCUSDT", i: 555, c: "cb_ps", t: 987654, ps: "SHORT", R: true, S: "BUY", o: "MARKET", X: "PARTIALLY_FILLED", l: "0.02", L: "60100", z: "0.02", ap: "60100", n: "0.6", N: "USDT", rp: "5.2" },
+      })
+    )
+  );
+  assert.equal(executions.length, 1);
+  assert.equal(executions[0].tradeId, "987654");
+  assert.equal(executions[0].positionSide, "SHORT");
+  assert.equal(executions[0].reduceOnly, true);
+  assert.equal(orders[0].positionSide, "SHORT");
+  assert.equal(orders[0].reduceOnly, true);
+  stream.stop();
+});
+

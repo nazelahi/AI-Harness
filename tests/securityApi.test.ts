@@ -434,3 +434,77 @@ test("POST /api/symbols enforces MAX_SYMBOLS and computes symmetrize RPH budget 
     await srv.close();
   }
 });
+
+test("POST /api/close validates side/position_side and POST /api/kill refuses killed=true when exposure remains", async () => {
+  const srv = await startTestServer({ envToken: "exec-api-secret" });
+  try {
+    const headers = {
+      "x-forwarded-for": "198.51.100.88",
+      "x-forwarded-host": "exec.example.test",
+      host: "exec.example.test",
+      Authorization: "Bearer exec-api-secret",
+      "content-type": "application/json",
+    };
+
+    const closeCalls: any[] = [];
+    const remaining: any[] = [{ symbol: "BTCUSDT", side: "short", positionSide: "SHORT", size: 0.04, entry_price: 60000, mark_price: 60000, unrealised_pnl: 0 }];
+    srv.eng.privateClient = {
+      getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 0, currency: "USDT" }),
+      getPositions: async () => [...remaining],
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [],
+      cancelAll: async () => ({ cancelledSymbols: [] }),
+      closePositionMarket: async (symbol: string, _f: any, _cid: string, opts: any) => {
+        closeCalls.push({ symbol, opts });
+        if (opts?.preferredSide === "long") {
+          return { closed: true, remainingSize: 0, order: { order_id: "cls_l", avg_price: 60000 }, prevPosition: { symbol, side: "long", positionSide: "LONG", size: 0.02, mark_price: 60000, unrealised_pnl: 0 } };
+        }
+        return { closed: false, remainingSize: 0.04, order: null, prevPosition: { symbol, side: "short", positionSide: "SHORT", size: 0.04, mark_price: 60000, unrealised_pnl: 0 } };
+      },
+    } as any;
+
+    // 1. Invalid side or mismatched side/position_side returns 400
+    const badSide = await fetch(`${srv.baseUrl}/api/close`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ symbol: "BTCUSDT", side: "sideways" }),
+    });
+    assert.equal(badSide.status, 400);
+
+    const conflictSide = await fetch(`${srv.baseUrl}/api/close`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ symbol: "BTCUSDT", side: "long", position_side: "SHORT" }),
+    });
+    assert.equal(conflictSide.status, 400);
+
+    // 2. Targeted LONG close forwards side/positionSide and returns metadata
+    const okLong = await fetch(`${srv.baseUrl}/api/close`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ symbol: "BTCUSDT", side: "long", position_side: "LONG" }),
+    });
+    assert.equal(okLong.status, 200);
+    const okJson: any = await okLong.json();
+    assert.equal(okJson.closed, true);
+    assert.equal(okJson.side, "long");
+    assert.equal(okJson.position_side, "LONG");
+    assert.equal(closeCalls[0]?.opts?.preferredSide, "long");
+
+    // 3. Kill switch returns verified_flat=false & killed=false when exposure remains
+    const killRes = await fetch(`${srv.baseUrl}/api/kill`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(killRes.status, 200);
+    const killJson: any = await killRes.json();
+    assert.equal(killJson.killed, false);
+    assert.equal(killJson.verified_flat, false);
+    assert.equal(killJson.remaining_positions.length, 1);
+    assert.ok(killJson.failures.length >= 1);
+  } finally {
+    await srv.close();
+  }
+});
+

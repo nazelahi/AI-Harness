@@ -28,7 +28,7 @@ const DEFAULT_PANEL_AREAS: Record<string, string> = {
 export function MonitorView({ hidden }: { hidden: boolean }) {
   const decisions = useStore((s) => s.decisions);
   const latestDec = decisions[0];
-  const [logCollapsed, setLogCollapsed] = useState(false);
+  const [logCollapsed, setLogCollapsed] = useState(true);
   const [panelAreas, setPanelAreas] = useState<Record<string, string>>(() => {
     if (typeof window === "undefined") return DEFAULT_PANEL_AREAS;
     try {
@@ -397,7 +397,16 @@ function KairosPanel() {
       <>
         <div className="sig-hero flat">
           <span className="sig-act flat"><Minus size={20} strokeWidth={1.8} aria-hidden="true" />Waiting</span>
-          <div className="sig-meta"><b>No signal yet</b><span className="muted">{ov?.kairos.configured ? `${ov.kairos.label} is asked on every closed ${ov.settings.decision_tf_minutes}m bar. Ask now asks straight away.` : "Configure GEMINI_API_KEY in Secrets to start receiving signals."}</span></div>
+          <div className="sig-meta">
+            <b>No signal yet</b>
+            <span className="muted">
+              {ov?.kairos.configured
+                ? `${ov.kairos.label} is asked on every closed ${ov.settings.decision_tf_minutes}m bar. Ask now asks straight away.`
+                : ov?.kairos.provider === "apple"
+                  ? ov?.settings?.models?.apple?.reason || "Enable Apple Intelligence in macOS System Settings or switch to Gemini in Keys."
+                  : "Configure GEMINI_API_KEY in Keys or Secrets to start receiving signals."}
+            </span>
+          </div>
         </div>
         {pv?.meta && <dl className="facts">
           <div><dt>Next stop</dt><dd>{fx(pv.meta.sl_bp / 100, 2)}%</dd></div><div><dt>Next target</dt><dd>{fx(pv.meta.tp_bp / 100, 2)}%</dd></div><div><dt>Horizon</dt><dd>{pv.meta.horizon_min} min</dd></div>
@@ -451,7 +460,7 @@ function KairosPanel() {
       <div className={`sig-hero ${act}`}>
         <span className={`sig-act ${act}`}><ActIcon size={20} strokeWidth={1.8} aria-hidden="true" />{d.action ? d.action[0].toUpperCase() + d.action.slice(1) : "—"}</span>
         <div className="sig-meta">
-          <b>{d.action === "flat" ? "No trade on this bar" : `${d.action === "long" ? "Long" : "Short"} signal`}{d.exploration && <span className="tag xp" style={{ marginLeft: 8 }} data-tip="Exploration trade: strict gates would have stayed flat">explore</span>}</b>
+          <b>{d.action === "flat" ? "No trade on this bar" : `${d.action === "long" ? "Long" : "Short"} signal`}{d.exploration && <span className="tag xp ml-2" data-tip="Exploration trade: strict gates would have stayed flat">explore</span>}</b>
           <span className="muted">setup {fx(d.setup_quality, 2)} of 4, asked {age(Date.now() / 1000 - d.ts)} ago</span>
         </div>
       </div>
@@ -483,15 +492,25 @@ function Account() {
   const now = useNow();
   const a = ov?.account, w = a?.wallet || {};
   const vn = venueOf(ov?.settings);
-  const closePos = (sym: string) => {
+  const closePos = (sym: string, side?: string, positionSide?: string) => {
+    const ps = positionSide && positionSide !== "BOTH" ? positionSide : undefined;
+    const label = ps ? `${sym} (${ps})` : side ? `${sym} (${side})` : sym;
     openConfirm({
-      title: `Close ${sym}`,
-      message: `Market-close ${sym} on ${vn.label} (reduce-only)?`,
-      confirmLabel: `Close ${short(sym)}`,
+      title: `Close ${label}`,
+      message: `Market-close ${label} on ${vn.label} (reduce-only)?`,
+      confirmLabel: `Close ${short(sym)}${ps ? ` ${ps}` : ""}`,
       danger: true,
       onConfirm: async () => {
-        await post("/api/close", { symbol: sym, ...(vn.isLive ? { confirm_live: true } : {}) });
+        const res = await post("/api/close", {
+          symbol: sym,
+          ...(side ? { side } : {}),
+          ...(ps ? { position_side: ps } : {}),
+          ...(vn.isLive ? { confirm_live: true } : {}),
+        });
         await loadOverview();
+        if (res?.closed === false) {
+          throw new Error(res?.error || `${label} still has remaining exposure on exchange; check Positions.`);
+        }
       },
     });
   };
@@ -499,36 +518,72 @@ function Account() {
     <span data-tip={vn.realism ? "Equity is shown as Binance reports it; trade P&L is re-booked at real-market cost" : undefined}>
       <span className="drag-handle" title="Drag header to swap panel">⠿</span>
       {vn.isLive ? "Live Futures" : "Testnet"} account
-      {a?.halted_reason && <span className="tag err" style={{ marginLeft: 8 }}>HALTED</span>}
+      {a?.halted_reason && <span className="tag err ml-2">HALTED</span>}
     </span>
   );
   if (!a) return <><Ph code="PRTU">{title}</Ph><div className="pb scroll"><div className="empty">{ov?.executor_error || `No Binance ${vn.name} keys yet.`} <button className="mini" onClick={() => setState({ modal: { kind: "keys" } })}>Add keys</button></div></div></>;
   const st = ov.settings;
   const positions = Array.isArray(a.positions) ? a.positions : [];
+  const emergencyFailures = Array.isArray(a.emergency_failures) ? a.emergency_failures : [];
+  const uncertainOrders = Array.isArray(a.uncertain_orders) ? a.uncertain_orders : [];
+  const bd = a.daily_pnl_breakdown;
+  const rk = a.risk;
+  const pnlSub = bd
+    ? `real ${sg(bd.realized_pnl)} · fee ${sg(bd.commissions)} · fund ${sg(bd.funding_fees)}${bd.income_complete ? "" : " · INCOMPLETE"}`
+    : a.cost_realism
+      ? `booked, realism −${fx(a.realism_adj_today ?? 0)}, halts at −${st.daily_loss_limit_pct}%`
+      : `halts at −${st.daily_loss_limit_pct}%`;
   const cells: [string, React.ReactNode, string][] = [
-    ["Equity", fx(w.equity), "USDT, unified account"], ["Available", fx(w.available), "USDT"],
+    ["Equity", fx(w.equity), rk ? `DD ${fx(rk.drawdown_pct, 1)}% (peak ${fx(rk.peak_equity)})` : "USDT, unified account"],
+    ["Available", fx(w.available), "USDT"],
     ["Unrealised", <span key="u" className={ud(w.unrealized_pnl)}>{sg(w.unrealized_pnl)}</span>, "USDT"],
-    ["Today P&L", <span key="d" className={ud(a.daily_pnl)}>{sg(a.daily_pnl)}</span>,
-      a.cost_realism ? `booked, realism −${fx(a.realism_adj_today ?? 0)}, halts at −${st.daily_loss_limit_pct}%` : `halts at −${st.daily_loss_limit_pct}%`],
+    ["Today P&L", <span key="d" className={ud(a.daily_pnl)}>{sg(a.daily_pnl)}{bd && !bd.income_complete ? " ⚠" : ""}</span>, pnlSub],
     ["Positions", <span key="p">{positions.length}/{st.max_positions} <button className="mini" onClick={() => setPosCap()} data-tip="Change the max number of open positions. Applies to new entries only.">Cap</button></span>, `${a.open_orders} open orders`],
-    ["Risk per trade", `${st.exploration_mode ? Math.min(st.explore_risk_pct, st.risk_per_trade_pct) : st.risk_per_trade_pct}%`, `entry cap ${st.max_entry_slip_bp} bp, up to ${st.max_leverage}× leverage`],
+    ["Risk per trade", `${st.exploration_mode ? Math.min(st.explore_risk_pct, st.risk_per_trade_pct) : st.risk_per_trade_pct}%`, `entry cap ${st.max_entry_slip_bp} bp, up to ${st.max_leverage}× leverage${rk?.consecutive_losses ? ` · ${rk.consecutive_losses}L streak` : ""}`],
   ];
   return (
     <>
       <Ph code="PRTU" right={a.last_sync ? `${a.private_stream ? "streaming" : "polling"}, synced ${age(now / 1000 - a.last_sync)} ago` : ""}>{title}</Ph>
       <div className="pb tight scroll acct-body">
         <div className="acct-grid">{cells.map(([l, n, s]) => <div className="cell" key={l} data-tip={`${l}: ${s}`}><div className="l">{l}</div><div className="n">{n}</div><div className="s">{s}</div></div>)}</div>
+        {(emergencyFailures.length > 0 || uncertainOrders.length > 0 || (bd && bd.warning && !bd.income_complete)) && (
+          <div className="keymsg bad" style={{ margin: "6px 0" }}>
+            {bd && bd.warning && !bd.income_complete && (
+              <div>
+                <b>Daily PnL history incomplete:</b> {bd.warning}
+              </div>
+            )}
+            {emergencyFailures.length > 0 && (
+              <div>
+                <b>Emergency closure issue ({emergencyFailures.length}):</b>{" "}
+                {emergencyFailures.map((f: any) => `${f.symbol} (${f.position_side || f.side || "?"}): ${f.error}`).join("; ")}
+              </div>
+            )}
+            {uncertainOrders.length > 0 && (
+              <div>
+                <b>Uncertain order recovery ({uncertainOrders.length}):</b>{" "}
+                {uncertainOrders.map((u: any) => `${u.symbol} (${u.side})`).join(", ")}
+              </div>
+            )}
+          </div>
+        )}
         <div className="pos-head"><PhIcon code="PST" /><span>Positions</span><span className="muted">{positions.length ? `${positions.length} open` : ""}</span></div>
         {positions.length ? (
           <ul className="pos-list">
             {positions.map((x: any) => (
-              <li key={x.symbol} className="pos">
+              <li key={`${x.symbol}:${x.positionSide || x.side}`} className="pos">
                 <div className="pos-l1">
                   <Sym symbol={x.symbol} size={18} />
-                  <span className={`tag ${x.side}`}>{x.side}</span>
+                  <span className={`tag ${x.side}`}>{x.positionSide && x.positionSide !== "BOTH" ? x.positionSide : x.side}</span>
                   <span className="pos-sz muted">{x.size}</span>
                   <b className={`pos-pnl ${ud(x.upnl)}`}>{sg(x.upnl)}</b>
-                  <button className="mini" onClick={() => closePos(x.symbol)} aria-label={`Close ${short(x.symbol)}`}>Close</button>
+                  <button
+                    className="mini"
+                    onClick={() => closePos(x.symbol, x.side, x.positionSide)}
+                    aria-label={`Close ${short(x.symbol)}${x.positionSide && x.positionSide !== "BOTH" ? ` ${x.positionSide}` : ""}`}
+                  >
+                    Close
+                  </button>
                 </div>
                 <div className="pos-l2">
                   <span><i>entry</i> {x.entry}</span><span><i>mark</i> {x.mark}</span>

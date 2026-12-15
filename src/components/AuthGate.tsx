@@ -205,8 +205,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 {claimStep === "confirm" && (
                   <button
                     type="button"
-                    className="pin-link"
-                    style={{ marginLeft: "auto" }}
+                    className="pin-link ml-auto"
                     onClick={() => {
                       setClaimStep("enter");
                       setConfirmPin("");
@@ -296,13 +295,13 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
             </div>
 
             {err && (
-              <div className="keymsg bad" role="alert" style={{ marginTop: 10 }}>
+              <div className="keymsg bad mt-2_5" role="alert">
                 {cooldown > 0 ? `Too many failed attempts — retry in ${cooldown}s` : err}
               </div>
             )}
 
             <div className="pin-footer">
-              <span className="muted" style={{ fontSize: 11.5 }}>
+              <span className="text-xs-muted">
                 {busy
                   ? "Verifying…"
                   : cooldown > 0

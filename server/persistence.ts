@@ -2,6 +2,40 @@ import fs from "node:fs";
 import path from "node:path";
 import { readKvFromDb, syncSnapshotToDb } from "./db.ts";
 
+export interface PersistedIncomeRecord {
+  id: string;
+  tran_id: string;
+  time: number;
+  symbol: string;
+  income_type: string;
+  income: number;
+  asset: string;
+  manual?: boolean;
+}
+
+export interface PersistedRiskState {
+  day_key: string;
+  day_start_ts: number;
+  day_start_equity: number | null;
+  day_start_unrealized_pnl: number;
+  day_realized_pnl: number;
+  day_bot_realized_pnl: number;
+  day_manual_pnl: number;
+  day_commissions: number;
+  day_funding_fees: number;
+  day_other_adjustments: number;
+  day_transfers: number;
+  income_complete: boolean;
+  income_warning: string | null;
+  last_income_sync_ms: number | null;
+  seen_income_ids: string[];
+  income_ledger: PersistedIncomeRecord[];
+  peak_equity: number;
+  max_drawdown_pct: number;
+  consecutive_losses: number;
+  halt_origin: "daily_loss" | "drawdown" | "consec_losses" | "reconciliation" | "order" | "halt" | null;
+}
+
 export interface PersistedEngineState {
   version: 1;
   saved_at: number;
@@ -27,6 +61,8 @@ export interface PersistedEngineState {
     overrides: Record<string, boolean>;
     report: Record<string, any>;
   };
+  emergency_failures?: any[];
+  risk_state?: PersistedRiskState;
 }
 
 export interface PersistenceDiagnostics {

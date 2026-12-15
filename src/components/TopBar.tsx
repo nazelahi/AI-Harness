@@ -338,8 +338,14 @@ function onKill() {
     confirmLabel: "Stop all and close positions",
     danger: true,
     onConfirm: async () => {
-      await post("/api/kill", v.isLive ? { confirm_live: true } : {});
+      const res = await post("/api/kill", v.isLive ? { confirm_live: true } : {});
       await loadOverview();
+      if (!res?.verified_flat) {
+        const details = Array.isArray(res?.failures) && res.failures.length
+          ? res.failures.join("\n")
+          : `${res?.remaining_positions?.length ?? "Unknown"} position(s) may still be open.`;
+        throw new Error(`Kill switch did not verify flat:\n${details}`);
+      }
     },
   });
 }
@@ -436,17 +442,17 @@ export function ControlBar() {
   );
 }
 
-/** Active forecasting model indicator (Gemini). */
+/** Active forecasting model indicator; click to configure or switch providers. */
 function ModelSwitch() {
   const st = useStore((s) => s.ov?.settings);
   if (!st?.models) return null;
   const m = st.models[st.model_provider] || Object.values<any>(st.models)[0];
   if (!m) return null;
   return (
-    <span className="ctl" data-tip={`${m.label} (${m.model_id}) via ${m.vendor}`}>
+    <span className="ctl" data-tip={`${m.label} (${m.model_id}) via ${m.vendor} · Click to configure or switch model`}>
       <span className="ctl-l">Model</span>
       <span className="seg">
-        <button type="button" className="on" style={{ cursor: "default" }}>
+        <button type="button" className="on" onClick={() => setState({ modal: { kind: "keys" } })}>
           <ModelLogo provider={st.model_provider} size={15} />{m.label}
         </button>
       </span>
@@ -474,9 +480,22 @@ export function Alerts({ onRetry }: { onRetry?: () => void }) {
     const v = venueOf(ov.settings);
     if (!ov.kairos.configured) {
       a.push(
-        ov.kairos.provider === "gemini"
-          ? <div key="k" className="alert"><b>Gemini key not configured.</b> Market data is live; configure GEMINI_API_KEY in Keys or Secrets to enable forecasts.<a href="#" onClick={keys}>Add key</a></div>
-          : <div key="k" className="alert"><b>{ov.kairos.label || "Model"} key not set.</b> Market data is live; no decisions are made yet.<a href="#" onClick={keys}>Add key</a></div>
+        ov.kairos.provider === "apple" ? (
+          <div key="k" className="alert">
+            <b>Apple Intelligence unavailable.</b> {ov.settings?.models?.apple?.reason || "Requires macOS 26+ with Apple Intelligence enabled."}
+            <a href="#" onClick={keys}>Model setup</a>
+          </div>
+        ) : ov.kairos.provider === "gemini" ? (
+          <div key="k" className="alert">
+            <b>Gemini key not configured.</b> Market data is live; configure GEMINI_API_KEY in Keys or Secrets to enable forecasts.
+            <a href="#" onClick={keys}>Add key</a>
+          </div>
+        ) : (
+          <div key="k" className="alert">
+            <b>{ov.kairos.label || "Model"} not configured.</b> Market data is live; no decisions are made yet.
+            <a href="#" onClick={keys}>Configure</a>
+          </div>
+        )
       );
     }
     if (ov.kairos.last_error) a.push(<div key="ke" className="alert crit"><b>{ov.kairos.label || "Model"} error.</b> {ov.kairos.last_error}</div>);
@@ -535,7 +554,7 @@ export function StatusLine() {
         <Dot c={sock.connected && stale !== null && stale < 3 ? "ok" : sock.connected ? "warn" : "bad"} />Stream <b>{sock.connected ? "live" : "down"}</b>
         {sock.latencyMs !== null && <> <b>{sock.latencyMs.toFixed(0)}</b> ms</>}
       </span>
-      <span><Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour} req/h</span>
+      <span><Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : k.provider === "apple" ? "unavailable" : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour} req/h</span>
       <span><Dot c={privDot} />{v.short} WS <b>{privState}</b>{a?.last_sync ? ` sync ${age(now / 1000 - a.last_sync)}` : ""}</span>
       {ov.run && <span data-tip={ov.run.name}>Run <b>{ov.run.id}</b></span>}
       <span>Mode <b className={modeCls}>{modeLabel}</b>{st.exploration_mode && <b style={{ color: "var(--accent)" }}>+ explore</b>}</span>

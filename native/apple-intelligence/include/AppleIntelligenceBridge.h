@@ -5,7 +5,9 @@
 
 @interface AppleIntelligenceBridge : NSObject
 + (BOOL)isAvailable;
++ (NSString *)unavailableReason;
 + (NSString *)generate:(NSString *)prompt error:(NSError **)error;
++ (NSString *)generate:(NSString *)prompt timeoutSeconds:(NSTimeInterval)timeoutSeconds error:(NSError **)error;
 @end
 
 #endif

@@ -181,7 +181,7 @@ function HelpModal() {
   const rows: [string, string][] = [
     ["BTC · ETH · SOL …", "Load a symbol into chart, model signal, book and stats"], ["ASK", "Ask the active model now for the loaded symbol (1 request)"],
     ["PRB", "Ask + repeat & mirror consistency probes (4 requests)"], ["1M 5M 15M 1H 4H", "Chart timeframe (view only)"],
-    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Gemini (gemini-3.5-flash-lite) powers all bar-close and manual forecasts"],
+    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Gemini or on-device Apple Intelligence (macOS 26+) powers all bar-close and manual forecasts"],
     ["UNIV", "Choose the symbols the bot watches and trades"], ["STRAT", "Strategy: brackets, entries, mirror averaging, triggers, filters, sizing"],
     ["CONFIG · VENUE", "Every other setting: venue (Binance Futures / Testnet), costs, risk, gates, execution, model budget"],
     ["MON EVAL VALID TRD NEWS LOG", "Switch screen (F1 F2 F6 F3 F4 F5)"], ["KEYS · HELP", "API keys · this list"], ["/", "Focus the symbol / command field from anywhere"],
@@ -236,7 +236,7 @@ function TfModal({ tf }: { tf: string }) {
         </div>
         <p className="muted" style={{ margin: "8px 0 0" }}>Takes effect at the next {nxt.label} bar close. Open positions keep their original time-stop. Every decision is stamped with its timeframe, so EVAL can compare them separately. Saved to settings.</p>
         {over && <div className="warnbox"><b className="amb">Budget.</b> {nxt.label} needs ~{nxt.required_rph} requests/hour but the cap is {budget}. With the current cap, about {Math.round(100 * (1 - budget / nxt.required_rph))}% of bars would be skipped.</div>}
-        {tf === "1" && <div className="warnbox"><b className="amb">1m note.</b> Gemini answers in ~3–8 s, so 1m entries land a few seconds into the next bar, and the 40bp stop floor means fees are ~0.37R per trade.</div>}
+        {tf === "1" && <div className="warnbox"><b className="amb">1m note.</b> The model typically answers in a few seconds, so 1m entries land shortly into the next bar, and the 40bp stop floor means fees are ~0.37R per trade.</div>}
         {err && <div className="keymsg bad">{err}</div>}
       </div>
       <div className="keyactions" style={{ margin: "8px 10px" }}>

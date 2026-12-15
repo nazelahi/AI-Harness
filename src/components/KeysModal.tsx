@@ -556,7 +556,7 @@ function OperatorPinCard() {
   );
 }
 
-function ModelProviderCard({ onSaved }: { onSaved: () => void }) {
+function ModelProviderCard({ openTrades, onSaved }: { openTrades: number; onSaved: () => void }) {
   const models = useStore((s) => s.ov?.settings?.models || {});
   const activeModel = useStore((s) => s.ov?.settings?.model_provider || "gemini");
   const [busy, setBusy] = useState<string | null>(null);
@@ -602,40 +602,49 @@ function ModelProviderCard({ onSaved }: { onSaved: () => void }) {
       subtitle={`Active: ${models?.[activeModel]?.label || activeModel}`}
       statusText={models?.[activeModel]?.configured ? "Ready" : "Needs setup"}
       statusTone={models?.[activeModel]?.configured ? "ok" : "warn"}
-      defaultOpen={false}
+      defaultOpen={activeModel === "apple" || !models?.[activeModel]?.configured}
     >
-      <p>Choose the forecasting model. Apple Intelligence runs on this Mac and needs no API key.</p>
+      <p>Choose the forecasting model. Apple Intelligence runs locally on macOS 26+ and needs no API key.</p>
       <div className="keys-stack" style={{ gap: 8 }}>
-        {Object.entries(models || {}).map(([provider, m]: [string, any]) => (
-          <div key={provider} className="keys-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <ModelLogo provider={provider} size={20} />
-            <div style={{ flex: 1, minWidth: 160 }}>
-              <b>{m?.label || provider}</b>
-              <div className="muted" style={{ fontSize: 12 }}>
-                {m?.vendor || ""} · {m?.configured ? "Ready" : "Not available"}
+        {Object.entries(models || {}).map(([provider, m]: [string, any]) => {
+          const isLockedByTrades = openTrades > 0 && activeModel !== provider;
+          const statusSub = m?.configured
+            ? provider === "apple"
+              ? "Ready (on-device)"
+              : "Ready"
+            : m?.reason || (provider === "gemini" ? "API key not set" : "Not available");
+          return (
+            <div key={provider} className="keys-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <ModelLogo provider={provider} size={20} />
+              <div style={{ flex: 1, minWidth: 160 }}>
+                <b>{m?.label || provider}</b>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {m?.vendor || ""} · {statusSub}
+                </div>
               </div>
+              <button
+                className="btn sm"
+                type="button"
+                disabled={busy !== null || activeModel === provider || !m?.configured || isLockedByTrades}
+                data-tip={isLockedByTrades ? `Close ${openTrades} open trade(s) before switching model` : undefined}
+                onClick={() => switchModel(provider)}
+              >
+                {activeModel === provider ? "In use" : "Use"}
+              </button>
+              <button
+                className="btn sm"
+                type="button"
+                disabled={busy !== null || !m?.configured}
+                onClick={() => testModel(provider)}
+              >
+                {busy === `test:${provider}` ? "Testing…" : "Test"}
+              </button>
             </div>
-            <button
-              className="btn sm"
-              type="button"
-              disabled={busy !== null || activeModel === provider || !m?.configured}
-              onClick={() => switchModel(provider)}
-            >
-              {activeModel === provider ? "In use" : "Use"}
-            </button>
-            <button
-              className="btn sm"
-              type="button"
-              disabled={busy !== null || !m?.configured}
-              onClick={() => testModel(provider)}
-            >
-              {busy === `test:${provider}` ? "Testing…" : "Test"}
-            </button>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {msg && (
-        <div className={`keys-banner ${msg.ok ? "ok" : "bad"}`} role="status" style={{ marginTop: 10 }}>
+        <div className={`keys-banner ${msg.ok ? "ok" : "bad"}`} role="status">
           {msg.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
           <span>{msg.text}</span>
         </div>
@@ -714,10 +723,18 @@ export function KeysModal({
           <div className="keys-hero">
             <div className="keys-hcard">
               <div className="keys-htop">
-                <span>Gemini AI Model</span>
-                <b className={gem.set ? "up" : "amb"}>{gem.set ? `Saved ${gem.hint || ""}` : "Missing key"}</b>
+                <span>{activeModel === "apple" ? "Apple Intelligence" : "Gemini AI Model"}</span>
+                {activeModel === "apple" ? (
+                  <b className={k?.apple?.configured ? "up" : "amb"}>
+                    {k?.apple?.configured ? "On-device Ready" : "Unavailable"}
+                  </b>
+                ) : (
+                  <b className={gem.set ? "up" : "amb"}>{gem.set ? `Saved ${gem.hint || ""}` : "Missing key"}</b>
+                )}
               </div>
-              <div className="keys-hmain">{gem.model_id || "gemini-3.5-flash-lite"}</div>
+              <div className="keys-hmain">
+                {activeModel === "apple" ? "apple-intelligence (macOS)" : gem.model_id || "gemini-3.5-flash-lite"}
+              </div>
               <div className="keys-qrow">
                 <div className="keys-qbar">
                   <div style={{ width: `${quotaPct}%` }} />
@@ -761,7 +778,7 @@ export function KeysModal({
           </div>
 
           <div className="keys-stack">
-            <ModelProviderCard onSaved={saved} />
+            <ModelProviderCard openTrades={openTrades} onSaved={saved} />
             <GeminiCard k={k} active={activeModel === "gemini"} onSaved={saved} />
             <BinanceCard
               venue="binance"

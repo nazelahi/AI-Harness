@@ -26,15 +26,30 @@ export class BinanceError extends Error {
   httpStatus?: number;
   retryable: boolean;
   path?: string;
+  uncertain: boolean;
+  lookupError?: string;
 
-  constructor(code: number, message: string, opts: { httpStatus?: number; retryable?: boolean; path?: string } = {}) {
+  constructor(
+    code: number,
+    message: string,
+    opts: { httpStatus?: number; retryable?: boolean; path?: string; uncertain?: boolean; lookupError?: string } = {}
+  ) {
     super(`Binance Error ${code}: ${redactSecrets(message)}`);
     this.name = "BinanceError";
     this.code = code;
     this.httpStatus = opts.httpStatus;
     this.retryable = Boolean(opts.retryable);
     this.path = opts.path;
+    this.uncertain = Boolean(opts.uncertain);
+    this.lookupError = opts.lookupError;
   }
+}
+
+export function isBinanceOrderNotFoundError(err: unknown): boolean {
+  if (!(err instanceof BinanceError)) return false;
+  if (err.code === -2013) return true;
+  const msg = String(err.message || "");
+  return /order does not exist|unknown order/i.test(msg);
 }
 
 export class BinanceValidationError extends Error {
@@ -114,6 +129,14 @@ export interface NormalizedPosition {
   take_profit: number | null;
   sl_order_id: string | null;
   tp_order_id: string | null;
+  sl_qty?: number | null;
+  sl_close_position?: boolean;
+  sl_reduce_only?: boolean;
+  tp_qty?: number | null;
+  tp_close_position?: boolean;
+  tp_reduce_only?: boolean;
+  sl_orders_count?: number;
+  tp_orders_count?: number;
 }
 
 export interface ClosedPnlRow {
@@ -127,6 +150,35 @@ export interface ClosedPnlRow {
   fill_count: number;
   created_at: number;
   updated_ms: number;
+  positionSide?: "BOTH" | "LONG" | "SHORT";
+  side?: "Buy" | "Sell";
+}
+
+export interface NormalizedIncomeRow {
+  id: string;
+  tran_id: string;
+  symbol: string;
+  income_type: string;
+  income: number;
+  asset: string;
+  time: number;
+  info: string;
+  trade_id: string;
+}
+
+export interface IncomeHistoryResult {
+  rows: NormalizedIncomeRow[];
+  complete: boolean;
+  truncated: boolean;
+  warning: string | null;
+}
+
+export interface LeverageBracketTier {
+  bracket: number;
+  initialLeverage: number;
+  notionalCap: number;
+  notionalFloor: number;
+  maintMarginRatio: number;
 }
 
 export function stepDecimals(step: string | number | undefined): number {
@@ -401,18 +453,44 @@ export function normalizeBinanceOrder(o: any): NormalizedOrder {
   };
 }
 
+export function normalizeBinanceIncomeRow(raw: any): NormalizedIncomeRow {
+  const symbol = String(raw?.symbol || "").toUpperCase();
+  const incomeType = String(raw?.incomeType || raw?.income_type || "UNKNOWN").toUpperCase();
+  const income = Number(raw?.income ?? 0);
+  const asset = String(raw?.asset || "USDT").toUpperCase();
+  const time = Number(raw?.time || 0);
+  const tranId = raw?.tranId != null ? String(raw.tranId).trim() : raw?.tran_id != null ? String(raw.tran_id).trim() : "";
+  const tradeId = raw?.tradeId != null ? String(raw.tradeId).trim() : raw?.trade_id != null ? String(raw.trade_id).trim() : "";
+  const info = String(raw?.info || "").trim();
+  const id = tranId
+    ? `tran:${tranId}`
+    : `inc:${time}:${incomeType}:${symbol}:${asset}:${income}:${tradeId}:${info}`;
+  return {
+    id,
+    tran_id: tranId,
+    symbol,
+    income_type: incomeType,
+    income: Number.isFinite(income) ? income : 0,
+    asset,
+    time: Number.isFinite(time) ? time : 0,
+    info,
+    trade_id: tradeId,
+  };
+}
+
 export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] = []): NormalizedPosition[] {
-  const slMap = new Map<string, NormalizedOrder>();
-  const tpMap = new Map<string, NormalizedOrder>();
+  const slListMap = new Map<string, NormalizedOrder[]>();
+  const tpListMap = new Map<string, NormalizedOrder[]>();
   for (const ord of openOrders) {
     const posSide = ord.positionSide && ord.positionSide !== "BOTH" ? ord.positionSide : "BOTH";
     const keyed = `${ord.symbol}:${posSide}`;
     if (ord.raw_type === "STOP_MARKET" || ord.raw_type === "STOP" || ord.order_type === "StopMarket") {
-      if (!slMap.has(keyed)) slMap.set(keyed, ord);
-      if (!slMap.has(ord.symbol)) slMap.set(ord.symbol, ord);
+      slListMap.set(keyed, [...(slListMap.get(keyed) || []), ord]);
+      if (posSide !== "BOTH") slListMap.set(ord.symbol, [...(slListMap.get(ord.symbol) || []), ord]);
+      else slListMap.set(ord.symbol, [...(slListMap.get(ord.symbol) || []), ord]);
     } else if (ord.raw_type === "TAKE_PROFIT_MARKET" || ord.raw_type === "TAKE_PROFIT" || ord.order_type === "TakeProfitMarket") {
-      if (!tpMap.has(keyed)) tpMap.set(keyed, ord);
-      if (!tpMap.has(ord.symbol)) tpMap.set(ord.symbol, ord);
+      tpListMap.set(keyed, [...(tpListMap.get(keyed) || []), ord]);
+      tpListMap.set(ord.symbol, [...(tpListMap.get(ord.symbol) || []), ord]);
     }
   }
 
@@ -425,9 +503,23 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
       const entry = Number(p.entryPrice || 0);
       const mark = Number(p.markPrice || entry || 0);
       const size = Math.abs(amt);
+      const expectedExitSide: "Buy" | "Sell" = side === "long" ? "Sell" : "Buy";
       const key = `${p.symbol}:${positionSide}`;
-      const slOrd = slMap.get(key) || (positionSide === "BOTH" ? slMap.get(p.symbol) : undefined);
-      const tpOrd = tpMap.get(key) || (positionSide === "BOTH" ? tpMap.get(p.symbol) : undefined);
+      const matchSideOrder = (o: NormalizedOrder) => {
+        if (positionSide !== "BOTH") {
+          if (o.positionSide && o.positionSide !== "BOTH") return o.positionSide === positionSide;
+          return o.side === expectedExitSide;
+        }
+        return !o.positionSide || o.positionSide === "BOTH" || o.side === expectedExitSide;
+      };
+      const slOrders = (slListMap.get(key) || (positionSide === "BOTH" ? slListMap.get(p.symbol) : []) || []).filter(matchSideOrder);
+      const tpOrders = (tpListMap.get(key) || (positionSide === "BOTH" ? tpListMap.get(p.symbol) : []) || []).filter(matchSideOrder);
+      const pickBest = (list: NormalizedOrder[]) =>
+        list.find((o) => o.close_position) ||
+        list.find((o) => Math.abs((o.qty || 0) - size) <= Math.max(1e-9, size * 0.005)) ||
+        list[0];
+      const slOrd = pickBest(slOrders);
+      const tpOrd = pickBest(tpOrders);
       return {
         symbol: String(p.symbol),
         side,
@@ -444,6 +536,14 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
         take_profit: tpOrd?.stop_price ?? null,
         sl_order_id: slOrd?.order_id ?? null,
         tp_order_id: tpOrd?.order_id ?? null,
+        sl_qty: slOrd ? slOrd.qty : null,
+        sl_close_position: slOrd ? Boolean(slOrd.close_position) : false,
+        sl_reduce_only: slOrd ? Boolean(slOrd.reduce_only) : false,
+        tp_qty: tpOrd ? tpOrd.qty : null,
+        tp_close_position: tpOrd ? Boolean(tpOrd.close_position) : false,
+        tp_reduce_only: tpOrd ? Boolean(tpOrd.reduce_only) : false,
+        sl_orders_count: slOrders.length,
+        tp_orders_count: tpOrders.length,
       };
     });
 }
@@ -461,6 +561,8 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       fills: number;
       firstTime: number;
       lastTime: number;
+      positionSide?: "BOTH" | "LONG" | "SHORT";
+      side?: "Buy" | "Sell";
     }
   >();
 
@@ -475,6 +577,15 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
     // Skip pure opening fills (realizedPnl === 0) unless already grouped with a closing fill
     if (realized === 0 && !byOrder.has(oid)) continue;
 
+    const psRaw = String(t.positionSide || "").toUpperCase();
+    const posSide = (psRaw === "LONG" || psRaw === "SHORT" ? psRaw : psRaw === "BOTH" ? "BOTH" : undefined) as
+      | "BOTH"
+      | "LONG"
+      | "SHORT"
+      | undefined;
+    const rawSide = String(t.side || "").toUpperCase();
+    const ordSide = rawSide === "BUY" ? "Buy" : rawSide === "SELL" ? "Sell" : undefined;
+
     const cur = byOrder.get(oid) || {
       symbol: String(t.symbol || ""),
       order_id: oid,
@@ -485,6 +596,8 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       fills: 0,
       firstTime: ts,
       lastTime: ts,
+      positionSide: posSide,
+      side: ordSide,
     };
     cur.qty += qty;
     cur.quote += qty * px;
@@ -493,6 +606,8 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
     cur.fills += 1;
     cur.firstTime = Math.min(cur.firstTime, ts);
     cur.lastTime = Math.max(cur.lastTime, ts);
+    if (!cur.positionSide && posSide) cur.positionSide = posSide;
+    if (!cur.side && ordSide) cur.side = ordSide;
     byOrder.set(oid, cur);
   }
 
@@ -508,6 +623,8 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       fill_count: g.fills,
       created_at: g.firstTime,
       updated_ms: g.lastTime,
+      ...(g.positionSide ? { positionSide: g.positionSide } : {}),
+      ...(g.side ? { side: g.side } : {}),
     }))
     .sort((a, b) => b.updated_ms - a.updated_ms);
 }
@@ -515,6 +632,7 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
 export class BinancePrivateClient {
   private timeOffsetMs = 0;
   private dualSidePosition: boolean | null = null;
+  private bracketCache = new Map<string, { fetchedAt: number; tiers: LeverageBracketTier[] }>();
   private apiKey: string;
   private apiSecret: string;
   private venueSpec: { private_rest: string; name?: string };
@@ -620,17 +738,32 @@ export class BinancePrivateClient {
     }
   }
 
-  async getWalletBalance(): Promise<{ total: number; available: number; equity: number; unrealized_pnl: number; currency: string }> {
+  async getWalletBalance(): Promise<{
+    total: number;
+    available: number;
+    equity: number;
+    unrealized_pnl: number;
+    initial_margin?: number;
+    maint_margin?: number;
+    max_withdraw?: number;
+    currency: string;
+  }> {
     const acc = await this.request("GET", "/fapi/v2/account");
     const walletBal = Number(acc.totalWalletBalance ?? 0);
     const marginBal = Number(acc.totalMarginBalance ?? walletBal);
     const available = Number(acc.availableBalance ?? 0);
     const unrealized = Number(acc.totalUnrealizedProfit ?? 0);
+    const initialMargin = acc.totalInitialMargin != null ? Number(acc.totalInitialMargin) : undefined;
+    const maintMargin = acc.totalMaintMargin != null ? Number(acc.totalMaintMargin) : undefined;
+    const maxWithdraw = acc.maxWithdrawAmount != null ? Number(acc.maxWithdrawAmount) : undefined;
     return {
       total: walletBal,
       available,
       equity: marginBal || walletBal + unrealized,
       unrealized_pnl: unrealized,
+      ...(initialMargin != null && Number.isFinite(initialMargin) ? { initial_margin: initialMargin } : {}),
+      ...(maintMargin != null && Number.isFinite(maintMargin) ? { maint_margin: maintMargin } : {}),
+      ...(maxWithdraw != null && Number.isFinite(maxWithdraw) ? { max_withdraw: maxWithdraw } : {}),
       currency: "USDT",
     };
   }
@@ -657,7 +790,7 @@ export class BinancePrivateClient {
       const res = await this.request("GET", "/fapi/v1/order", params);
       return normalizeBinanceOrder(res);
     } catch (err: any) {
-      if (err instanceof BinanceError && (err.code === -2013 || err.httpStatus === 400)) {
+      if (isBinanceOrderNotFoundError(err)) {
         return null;
       }
       throw err;
@@ -669,6 +802,123 @@ export class BinancePrivateClient {
     if (symbol) params.symbol = symbol.toUpperCase();
     const res = await this.request("GET", "/fapi/v1/userTrades", params);
     return aggregateClosedPnl(res || []);
+  }
+
+  async getIncomeHistory(opts: {
+    symbol?: string;
+    incomeType?: string;
+    startTime?: number;
+    endTime?: number;
+    limit?: number;
+    maxPages?: number;
+  } = {}): Promise<IncomeHistoryResult> {
+    const limit = Math.min(1000, Math.max(1, Math.trunc(opts.limit ?? 1000)));
+    const maxPages = Math.min(20, Math.max(1, Math.trunc(opts.maxPages ?? 5)));
+    const dedup = new Map<string, NormalizedIncomeRow>();
+    let cursorStart = opts.startTime;
+    let complete = true;
+    let truncated = false;
+    let warning: string | null = null;
+
+    for (let page = 0; page < maxPages; page++) {
+      const params: Record<string, any> = { limit };
+      if (opts.symbol) params.symbol = opts.symbol.toUpperCase();
+      if (opts.incomeType) params.incomeType = opts.incomeType;
+      if (cursorStart != null) params.startTime = Math.trunc(cursorStart);
+      if (opts.endTime != null) params.endTime = Math.trunc(opts.endTime);
+
+      let batchRaw: any[];
+      try {
+        const res = await this.request("GET", "/fapi/v1/income", params);
+        if (!Array.isArray(res)) {
+          return {
+            rows: Array.from(dedup.values()).sort((a, b) => a.time - b.time),
+            complete: false,
+            truncated: false,
+            warning: "Unexpected non-array response from Binance /fapi/v1/income",
+          };
+        }
+        batchRaw = res;
+      } catch (err: any) {
+        if (page === 0) throw err;
+        complete = false;
+        truncated = true;
+        warning = `Income pagination interrupted on page ${page + 1}: ${redactSecrets(String(err?.message || err))}`;
+        break;
+      }
+
+      const normalized = batchRaw.map(normalizeBinanceIncomeRow);
+      let maxTime = cursorStart ?? 0;
+      let addedThisPage = 0;
+      for (const row of normalized) {
+        if (!dedup.has(row.id)) {
+          dedup.set(row.id, row);
+          addedThisPage++;
+        }
+        if (row.time > maxTime) maxTime = row.time;
+      }
+
+      if (normalized.length < limit) {
+        break;
+      }
+      if (page === maxPages - 1) {
+        complete = false;
+        truncated = true;
+        warning = `Income history reached page limit (${maxPages * limit} records); historical totals may be incomplete`;
+        break;
+      }
+      if (maxTime <= (cursorStart ?? 0) && addedThisPage === 0) {
+        complete = false;
+        truncated = true;
+        warning = "Income history cursor stalled without progress; treating history as incomplete";
+        break;
+      }
+      cursorStart = maxTime + 1;
+    }
+
+    return {
+      rows: Array.from(dedup.values()).sort((a, b) => a.time - b.time),
+      complete,
+      truncated,
+      warning,
+    };
+  }
+
+  async getSymbolLeverageBracket(
+    symbol: string,
+    notionalUsdt = 0
+  ): Promise<{ maxLeverage: number; notionalCap: number; maintMarginRatio: number } | null> {
+    const upper = symbol.toUpperCase();
+    const cached = this.bracketCache.get(upper);
+    let tiers: LeverageBracketTier[] | undefined =
+      cached && Date.now() - cached.fetchedAt < 60_000 ? cached.tiers : undefined;
+    if (!tiers) {
+      const res = await this.request("GET", "/fapi/v1/leverageBracket", { symbol: upper });
+      const entry = Array.isArray(res) ? res.find((x: any) => String(x?.symbol || "").toUpperCase() === upper) || res[0] : res;
+      const rawBrackets = Array.isArray(entry?.brackets) ? entry.brackets : [];
+      const parsedTiers: LeverageBracketTier[] = rawBrackets
+        .map((b: any) => ({
+          bracket: Number(b.bracket || 1),
+          initialLeverage: Number(b.initialLeverage || 0),
+          notionalCap: Number(b.notionalCap || Infinity),
+          notionalFloor: Number(b.notionalFloor || 0),
+          maintMarginRatio: Number(b.maintMarginRatio || 0),
+        }))
+        .filter((t: LeverageBracketTier) => t.initialLeverage > 0)
+        .sort((a: LeverageBracketTier, b: LeverageBracketTier) => a.notionalFloor - b.notionalFloor);
+      tiers = parsedTiers;
+      this.bracketCache.set(upper, { fetchedAt: Date.now(), tiers: parsedTiers });
+    }
+    if (!tiers || !tiers.length) return null;
+    const target = Math.max(0, Number(notionalUsdt) || 0);
+    const matched =
+      tiers.find((t) => target >= t.notionalFloor && target <= t.notionalCap) ||
+      tiers[0];
+    return {
+      maxLeverage: matched.initialLeverage,
+      notionalCap: matched.notionalCap,
+      maintMarginRatio: matched.maintMarginRatio,
+    };
   }
 
   async setLeverage(symbol: string, leverage: number): Promise<any> {
@@ -702,6 +952,26 @@ export class BinancePrivateClient {
 
     const { params, clientOrderId } = buildBinanceOrderParams({ ...order, positionSide }, filters, dualSide);
 
+    const lookupExisting = async (origErr: BinanceError): Promise<NormalizedOrder | null> => {
+      try {
+        return await this.getOrder(params.symbol, { clientOrderId });
+      } catch (lookupErr: any) {
+        const lookupMsg = redactSecrets(String(lookupErr?.message || lookupErr));
+        this.onDiagnostic?.(
+          "binance_order_uncertain",
+          `Order lookup unavailable for ${params.symbol} (${clientOrderId}): ${lookupMsg}; refusing blind retry`,
+          "error"
+        );
+        throw new BinanceError(origErr.code, `${origErr.message} (order lookup unavailable: ${lookupMsg})`, {
+          httpStatus: origErr.httpStatus,
+          retryable: false,
+          path: origErr.path,
+          uncertain: true,
+          lookupError: lookupMsg,
+        });
+      }
+    };
+
     try {
       const res = await this.request("POST", "/fapi/v1/order", params);
       return normalizeBinanceOrder(res);
@@ -711,16 +981,47 @@ export class BinancePrivateClient {
         await this.getDualSidePosition(true);
         return this.placeOrder(order, filters, false);
       }
-      // Idempotent recovery: if request timed out or returned 5xx, check exchange by clientOrderId BEFORE retrying!
-      if (err instanceof BinanceError && err.retryable) {
-        this.onDiagnostic?.("binance_order_uncertain", `Uncertain order ${params.symbol} (${clientOrderId}), reconciling before retry`, "warn");
-        const existing = await this.getOrder(params.symbol, { clientOrderId }).catch(() => null);
+
+      // Duplicate clientOrderId (-4116): look up authoritative order state instead of retrying
+      if (err instanceof BinanceError && err.code === -4116) {
+        this.onDiagnostic?.("binance_order_dup", `Duplicate clientOrderId ${params.symbol} (${clientOrderId}); reconciling via getOrder`, "warn");
+        const existing = await lookupExisting(err);
         if (existing) {
           return existing;
         }
-        // Not found on exchange -> safe to retry once with the exact same clientOrderId
-        const retryRes = await this.request("POST", "/fapi/v1/order", params);
-        return normalizeBinanceOrder(retryRes);
+        throw new BinanceError(-4116, `Duplicate clientOrderId ${clientOrderId} returned not found on lookup`, {
+          httpStatus: err.httpStatus,
+          retryable: false,
+          path: err.path,
+          uncertain: true,
+        });
+      }
+
+      // Idempotent recovery: if request timed out or returned 5xx, check exchange by clientOrderId BEFORE retrying.
+      // Never interpret an unavailable order lookup as proof the order does not exist.
+      if (err instanceof BinanceError && err.retryable) {
+        this.onDiagnostic?.("binance_order_uncertain", `Uncertain order ${params.symbol} (${clientOrderId}), reconciling before retry`, "warn");
+        const existing = await lookupExisting(err);
+        if (existing) {
+          return existing;
+        }
+        // Confirmed not found (-2013) -> safe to retry once with identical clientOrderId
+        try {
+          const retryRes = await this.request("POST", "/fapi/v1/order", params);
+          return normalizeBinanceOrder(retryRes);
+        } catch (retryErr: any) {
+          if (retryErr instanceof BinanceError && (retryErr.retryable || retryErr.code === -4116)) {
+            const afterRetry = await lookupExisting(retryErr);
+            if (afterRetry) return afterRetry;
+            throw new BinanceError(retryErr.code, `${retryErr.message} (uncertain after retry)`, {
+              httpStatus: retryErr.httpStatus,
+              retryable: false,
+              path: retryErr.path,
+              uncertain: true,
+            });
+          }
+          throw retryErr;
+        }
       }
       this.onDiagnostic?.("binance_order_error", `${params.symbol} ${params.side} ${params.type} failed: ${err?.message || err}`, "error");
       throw err;
@@ -813,10 +1114,15 @@ export class BinancePrivateClient {
       );
     }
 
-    // Verify newly placed protective orders actually exist in openOrders
+    // Verify newly placed protective orders actually exist in openOrders (scoped to positionSide in Hedge Mode)
+    const dualSide = await this.getDualSidePosition().catch(() => false);
     const open = await this.getOpenOrders(symbol);
-    const matchesOrder = (o: NormalizedOrder, target: NormalizedOrder) =>
-      o.order_id === target.order_id || (Boolean(target.client_order_id) && o.client_order_id === target.client_order_id);
+    const matchesOrder = (o: NormalizedOrder, target: NormalizedOrder) => {
+      const idMatch = o.order_id === target.order_id || (Boolean(target.client_order_id) && o.client_order_id === target.client_order_id);
+      if (!idMatch) return false;
+      if (!dualSide || !o.positionSide || o.positionSide === "BOTH") return true;
+      return o.positionSide === hedgePosSide;
+    };
     const hasSl = !slOrder || open.some((o) => matchesOrder(o, slOrder!));
     const hasTp = !tpOrder || open.some((o) => matchesOrder(o, tpOrder!));
     return { slOrder, tpOrder, verified: hasSl && hasTp };
@@ -833,9 +1139,13 @@ export class BinancePrivateClient {
   }): Promise<{ slOrder: NormalizedOrder | null; tpOrder: NormalizedOrder | null; verified: boolean }> {
     const symbol = params.symbol.toUpperCase();
     const positions = await this.getPositions(true);
-    const pos = positions.find(
+    const matching = positions.filter(
       (p) => p.symbol === symbol && (!params.positionSide || p.side === params.positionSide)
     );
+    if (!params.positionSide && matching.length > 1) {
+      throw new BinanceValidationError(`Ambiguous setTradingStop on ${symbol}: multiple position sides open; specify positionSide`);
+    }
+    const pos = matching[0];
     if (!pos || pos.size <= 0) {
       throw new BinanceError(-2026, `Cannot set SL/TP: no open position on ${symbol}`, { path: "/fapi/v1/order" });
     }
@@ -932,11 +1242,37 @@ export class BinancePrivateClient {
     symbol: string,
     filters?: InstrumentFilters,
     clientOrderId?: string,
-    preferredSide?: "long" | "short"
+    sideOrOpts?:
+      | "long"
+      | "short"
+      | {
+          preferredSide?: "long" | "short";
+          positionSide?: "BOTH" | "LONG" | "SHORT";
+          preserveStopsIfPartial?: boolean;
+        }
   ): Promise<{ closed: boolean; order: NormalizedOrder | null; remainingSize: number; prevPosition: NormalizedPosition | null }> {
     const upper = symbol.toUpperCase();
+    const opts = typeof sideOrOpts === "string" ? { preferredSide: sideOrOpts } : sideOrOpts || {};
+    const targetPosSide = opts.positionSide;
+    const targetSide =
+      opts.preferredSide || (targetPosSide === "LONG" ? "long" : targetPosSide === "SHORT" ? "short" : undefined);
+
     const positions = await this.getPositions(false);
-    const pos = positions.find((p) => p.symbol === upper && (!preferredSide || p.side === preferredSide)) || null;
+    const matching = positions.filter((p) => {
+      if (p.symbol !== upper) return false;
+      if (targetSide && p.side !== targetSide) return false;
+      if (targetPosSide && targetPosSide !== "BOTH" && p.positionSide && p.positionSide !== "BOTH") {
+        return p.positionSide === targetPosSide;
+      }
+      return true;
+    });
+    if (!targetSide && (!targetPosSide || targetPosSide === "BOTH") && matching.length > 1) {
+      throw new BinanceValidationError(
+        `Ambiguous close on ${upper}: both LONG and SHORT positions are open; specify side/positionSide`
+      );
+    }
+
+    const pos = matching[0] || null;
     if (!pos || pos.size <= 0) {
       return { closed: false, order: null, remainingSize: 0, prevPosition: null };
     }
@@ -955,24 +1291,34 @@ export class BinancePrivateClient {
       filters
     );
 
-    // Cancel leftover protective/closing orders only for this position side (safe in Hedge Mode)
-    const remainingOpen = await this.getOpenOrders(upper).catch(() => []);
-    for (const o of remainingOpen) {
-      const sameSide =
-        pos.positionSide !== "BOTH"
-          ? o.positionSide === pos.positionSide
-          : o.side === closeSide || o.close_position || o.reduce_only;
-      if (sameSide) {
-        await this.cancelOrder(upper, o.order_id).catch((err) => {
-          this.onDiagnostic?.("binance_cleanup", `Post-close cancel(${upper} ${o.order_id}) failed: ${err?.message || err}`, "warn");
-        });
+    const after = await this.getPositions(false);
+    const remPos = after.find((p) => {
+      if (p.symbol !== upper || p.side !== pos.side) return false;
+      if (pos.positionSide && pos.positionSide !== "BOTH" && p.positionSide && p.positionSide !== "BOTH") {
+        return p.positionSide === pos.positionSide;
+      }
+      return true;
+    });
+    const rem = remPos?.size ?? 0;
+
+    // Cancel leftover protective/closing orders only for THIS position side, and preserve stops on partial close when requested
+    if (rem <= 0 || !opts.preserveStopsIfPartial) {
+      const remainingOpen = await this.getOpenOrders(upper).catch(() => []);
+      for (const o of remainingOpen) {
+        const sameSide =
+          pos.positionSide !== "BOTH"
+            ? o.positionSide === pos.positionSide
+            : o.side === closeSide || o.close_position || o.reduce_only;
+        if (sameSide) {
+          await this.cancelOrder(upper, o.order_id).catch((err) => {
+            this.onDiagnostic?.("binance_cleanup", `Post-close cancel(${upper} ${o.order_id}) failed: ${err?.message || err}`, "warn");
+          });
+        }
       }
     }
 
-    const after = await this.getPositions(false);
-    const rem = after.find((p) => p.symbol === upper && p.side === pos.side)?.size ?? 0;
     return {
-      closed: rem <= 0,
+      closed: rem <= 0 && order.status !== "Rejected",
       order,
       remainingSize: rem,
       prevPosition: pos,
@@ -1269,11 +1615,14 @@ export class BinancePrivateStream {
             const o = msg.o;
             if (o) {
               const status = normalizeBinanceOrderStatus(String(o.X || ""));
+              const ps = (o.ps === "LONG" || o.ps === "SHORT" ? o.ps : "BOTH") as "BOTH" | "LONG" | "SHORT";
               const execRow = {
                 symbol: String(o.s || ""),
                 orderId: String(o.i || ""),
                 clientOrderId: String(o.c || ""),
+                tradeId: String(o.t || ""),
                 side: o.S === "BUY" ? "Buy" : "Sell",
+                positionSide: ps,
                 orderType: mapOrderTypeToDisplay(String(o.o || "")),
                 status,
                 lastQty: Number(o.l || 0),
@@ -1296,6 +1645,9 @@ export class BinancePrivateStream {
                     symbol: String(o.s || ""),
                     orderId: String(o.i || ""),
                     clientOrderId: String(o.c || ""),
+                    side: o.S === "BUY" ? "Buy" : "Sell",
+                    positionSide: ps,
+                    reduceOnly: Boolean(o.R),
                     orderStatus: status,
                     rawStatus: String(o.X || ""),
                     cumExecQty: Number(o.z || 0),

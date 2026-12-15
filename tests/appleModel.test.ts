@@ -1,39 +1,67 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { mock } from "node:test";
+import { createApp } from "../server/app.ts";
+import { AuthManager } from "../server/auth.ts";
+import { Settings } from "../server/config.ts";
+import { closeDb } from "../server/db.ts";
+import { Engine } from "../server/engine.ts";
+import { ModelClient, type ModelClientDeps } from "../server/modelClient.ts";
 
 const COMPLETE_ANSWERS = {
   direction: { p: 0.6 },
+};
+
+const MULTI_ANSWERS = {
+  direction: { p: 0.62 },
+  big_move: { p: 0.35 },
 };
 
 const QUESTIONS = {
   direction: { type: "noul" },
 };
 
-mock.module("@google/genai", {
-  namedExports: {
-    GoogleGenAI: class {
-      constructor(_opts: any) {}
-      models = {
-        generateContent: async (_args: any) => ({
-          text: JSON.stringify(COMPLETE_ANSWERS),
-        }),
-      };
-    },
-    ThinkingLevel: { LOW: "LOW" },
-    Type: { NUMBER: "NUMBER", OBJECT: "OBJECT", ARRAY: "ARRAY", STRING: "STRING" },
-  },
-});
+const MULTI_QUESTIONS = {
+  direction: { type: "noul" },
+  big_move: { type: "noul" },
+};
 
-mock.module("../server/appleIntelligence.ts", {
-  namedExports: {
-    appleIntelligenceAvailable: () => (globalThis as any).__appleAvailable ?? true,
-    appleIntelligenceGenerate: async (prompt: string) => {
-      const g = globalThis as any;
-      g.__applePrompts = g.__applePrompts || [];
-      g.__applePrompts.push(prompt);
-      const scenario = g.__appleScenario || "complete";
-      const n = g.__applePrompts.length;
+function makeSettings(geminiKey: boolean) {
+  const settings = new Settings();
+  settings.model_provider = "apple";
+  const orig = settings.getModelApiKey.bind(settings);
+  settings.getModelApiKey = (p: string) => (p === "gemini" ? (geminiKey ? "test-key" : "") : orig(p));
+  return settings;
+}
+
+function makeMockGemini(payload: any = COMPLETE_ANSWERS) {
+  return {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify(payload),
+      }),
+    },
+  };
+}
+
+function makeClient(
+  opts: { geminiKey?: boolean; appleAvailable?: boolean; scenario?: string; geminiPayload?: any } = {},
+) {
+  const prompts: string[] = [];
+  const timeouts: Array<number | undefined> = [];
+  const geminiCalls: number[] = [];
+  const settings = makeSettings(Boolean(opts.geminiKey));
+  const scenario = opts.scenario || "complete";
+
+  const deps: ModelClientDeps = {
+    appleAvailable: () => opts.appleAvailable ?? true,
+    appleGenerate: async (prompt: string, timeoutMs?: number) => {
+      prompts.push(prompt);
+      timeouts.push(timeoutMs);
+      const n = prompts.length;
       if (scenario === "unavailable") {
         return { ok: false, text: null, error: "Apple Intelligence is not available on this Mac" };
       }
@@ -43,11 +71,20 @@ mock.module("../server/appleIntelligence.ts", {
       if (scenario === "markdown") {
         return { ok: true, text: "```json\n" + JSON.stringify({ answers: COMPLETE_ANSWERS }) + "\n```", error: null };
       }
+      if (scenario === "prose") {
+        return { ok: true, text: `Here is your forecast:\n${JSON.stringify({ answers: COMPLETE_ANSWERS })}\nDone.`, error: null };
+      }
       if (scenario === "incomplete") {
         if (n === 1) {
           return { ok: true, text: JSON.stringify({ answers: {} }), error: null };
         }
         return { ok: true, text: JSON.stringify({ answers: COMPLETE_ANSWERS }), error: null };
+      }
+      if (scenario === "partial_merge") {
+        if (n === 1) {
+          return { ok: true, text: JSON.stringify({ answers: { direction: MULTI_ANSWERS.direction } }), error: null };
+        }
+        return { ok: true, text: JSON.stringify({ answers: { big_move: MULTI_ANSWERS.big_move } }), error: null };
       }
       if (scenario === "alwaysincomplete") {
         return { ok: true, text: JSON.stringify({ answers: {} }), error: null };
@@ -61,92 +98,187 @@ mock.module("../server/appleIntelligence.ts", {
       if (scenario === "alwaysinvalidjson") {
         return { ok: true, text: "not json", error: null };
       }
+      if (scenario === "news") {
+        return {
+          ok: true,
+          text: JSON.stringify({
+            forecasts: [
+              {
+                id: "h1",
+                impact: "high",
+                sentiment: "bullish",
+                horizon_min: 90,
+                summary: "Spot ETF inflows support BTC short-term bid.",
+                affected_symbols: [{ symbol: "BTCUSDT", direction: "bullish", confidence: 0.78 }],
+              },
+            ],
+          }),
+          error: null,
+        };
+      }
       return { ok: true, text: JSON.stringify({ answers: COMPLETE_ANSWERS }), error: null };
     },
-  },
-});
+  };
 
-const { ModelClient } = await import("../server/modelClient.ts");
-const { Settings } = await import("../server/config.ts");
+  const client = new ModelClient(settings, undefined, deps);
+  (client as any).cachedClients.set("test-key", {
+    models: {
+      generateContent: async () => {
+        geminiCalls.push(Date.now());
+        return makeMockGemini(opts.geminiPayload).models.generateContent();
+      },
+    },
+  });
 
-function makeSettings(geminiKey: boolean) {
-  const settings = new Settings();
-  settings.model_provider = "apple";
-  const orig = settings.getModelApiKey.bind(settings);
-  settings.getModelApiKey = (p: string) => (p === "gemini" ? (geminiKey ? "test-key" : "") : orig(p));
-  return settings;
-}
-
-function reset(scenario: string, appleAvailable = true, geminiKey = "") {
-  const g = globalThis as any;
-  g.__appleScenario = scenario;
-  g.__appleAvailable = appleAvailable;
-  g.__applePrompts = [];
-  if (geminiKey) process.env.GEMINI_API_KEY = geminiKey;
-  else delete process.env.GEMINI_API_KEY;
+  return { client, settings, prompts, timeouts, geminiCalls };
 }
 
 test("apple unavailable with no gemini key throws", async () => {
-  reset("unavailable", false, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
-  await assert.rejects(() => client.systemOne({}, QUESTIONS), /Apple Intelligence is not available on this Mac/);
+  const { client } = makeClient({ geminiKey: false, appleAvailable: false, scenario: "unavailable" });
+  await assert.rejects(() => client.systemOne({}, QUESTIONS), /Apple Intelligence|macOS/);
 });
 
 test("apple unavailable falls back to gemini when key present", async () => {
-  reset("unavailable", false, "test-key");
-  const settings = makeSettings(true);
-  const client = new ModelClient(settings);
+  const { client, geminiCalls } = makeClient({ geminiKey: true, appleAvailable: false, scenario: "unavailable" });
   const res = await client.systemOne({}, QUESTIONS);
   assert.ok(res.raw.answers.direction);
+  assert.equal(geminiCalls.length, 1);
 });
 
 test("apple generation failure falls back to gemini when key present", async () => {
-  reset("fail", true, "test-key");
-  const settings = makeSettings(true);
-  const client = new ModelClient(settings);
+  const { client, geminiCalls } = makeClient({ geminiKey: true, appleAvailable: true, scenario: "fail" });
   const res = await client.systemOne({}, QUESTIONS);
   assert.ok(res.raw.answers.direction);
+  assert.equal(geminiCalls.length, 1);
 });
 
-test("apple markdown-wrapped JSON is parsed", async () => {
-  reset("markdown", true, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
-  const res = await client.systemOne({}, QUESTIONS);
-  assert.ok(res.raw.answers.direction);
+test("testModel('apple') does not fall back to gemini when apple fails", async () => {
+  const { client, geminiCalls } = makeClient({ geminiKey: true, appleAvailable: true, scenario: "fail" });
+  const res = await client.testModel("apple");
+  assert.equal(res.ok, false);
+  assert.equal(geminiCalls.length, 0);
 });
 
-test("apple incomplete answers retry then succeed", async () => {
-  reset("incomplete", true, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
-  const res = await client.systemOne({}, QUESTIONS);
-  const prompts = (globalThis as any).__applePrompts;
+test("apple markdown-wrapped and prose-wrapped JSON are parsed", async () => {
+  const md = makeClient({ appleAvailable: true, scenario: "markdown" });
+  const r1 = await md.client.systemOne({}, QUESTIONS);
+  assert.equal(r1.raw.answers.direction.p, 0.6);
+
+  const prose = makeClient({ appleAvailable: true, scenario: "prose" });
+  const r2 = await prose.client.systemOne({}, QUESTIONS);
+  assert.equal(r2.raw.answers.direction.p, 0.6);
+});
+
+test("apple incomplete answers retry then succeed and report attempt callback", async () => {
+  const { client, prompts, timeouts } = makeClient({ appleAvailable: true, scenario: "incomplete" });
+  const attemptsSeen: number[] = [];
+  const res = await client.systemOne({}, QUESTIONS, undefined, {
+    onAttempt: (a) => attemptsSeen.push(a),
+  });
   assert.equal(prompts.length, 2);
+  assert.deepEqual(attemptsSeen, [2]);
+  assert.ok(timeouts[0] && timeouts[0] >= 5000);
   assert.ok(res.raw.answers.direction);
+});
+
+test("apple partial answers across retry are merged instead of overwritten", async () => {
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "partial_merge" });
+  const res = await client.systemOne({}, MULTI_QUESTIONS);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /big_move/);
+  assert.equal(res.raw.answers.direction.p, 0.62);
+  assert.equal(res.raw.answers.big_move.p, 0.35);
 });
 
 test("apple incomplete answers with no gemini key throws", async () => {
-  reset("alwaysincomplete", true, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
+  const { client } = makeClient({ geminiKey: false, appleAvailable: true, scenario: "alwaysincomplete" });
   await assert.rejects(() => client.systemOne({}, QUESTIONS), /Apple Intelligence returned incomplete answers/);
 });
 
 test("apple invalid JSON retries then succeeds", async () => {
-  reset("invalidjson", true, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "invalidjson" });
   const res = await client.systemOne({}, QUESTIONS);
-  const prompts = (globalThis as any).__applePrompts;
   assert.equal(prompts.length, 2);
   assert.ok(res.raw.answers.direction);
 });
 
 test("apple invalid JSON with no gemini key throws", async () => {
-  reset("alwaysinvalidjson", true, "");
-  const settings = makeSettings(false);
-  const client = new ModelClient(settings);
+  const { client } = makeClient({ geminiKey: false, appleAvailable: true, scenario: "alwaysinvalidjson" });
   await assert.rejects(() => client.systemOne({}, QUESTIONS), /Apple Intelligence returned invalid JSON/);
+});
+
+test("analyzeNewsHeadlines works locally with apple provider without GEMINI_API_KEY", async () => {
+  const { client, geminiCalls } = makeClient({ geminiKey: false, appleAvailable: true, scenario: "news" });
+  const out = await client.analyzeNewsHeadlines(
+    [{ id: "h1", source: "CoinDesk", title: "BTC ETF sees record inflows", symbols: ["BTCUSDT"], published_ts: 1700000000 }],
+    ["BTCUSDT", "ETHUSDT"],
+  );
+  assert.equal(geminiCalls.length, 0);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].impact, "high");
+  assert.equal(out[0].sentiment, "bullish");
+  assert.equal(out[0].affected_symbols[0].symbol, "BTCUSDT");
+});
+
+test("/api/apple-intelligence endpoints enforce remote auth and prompt validation", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-apple-api-"));
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  const prevTrustProxy = process.env.CALIBRAIN_TRUST_PROXY;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  process.env.CALIBRAIN_TRUST_PROXY = "1";
+  closeDb();
+
+  const settings = new Settings();
+  settings.symbols = ["BTCUSDT"];
+  const eng = new Engine(settings, { persistenceDir: dir });
+  const auth = new AuthManager({ authFilePath: path.join(dir, "auth.json"), signingSecret: "apple-test-secret" });
+  const { app } = createApp(eng, { auth });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const fwd = { "x-forwarded-for": "198.51.100.80", "x-forwarded-host": "apple.example.test", host: "apple.example.test" };
+
+    // Unauthenticated remote requests must receive 401
+    const unauthStatus = await fetch(`${baseUrl}/api/apple-intelligence/status`, { headers: fwd });
+    assert.equal(unauthStatus.status, 401);
+
+    const unauthGen = await fetch(`${baseUrl}/api/apple-intelligence/generate`, {
+      method: "POST",
+      headers: { ...fwd, "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "hello" }),
+    });
+    assert.equal(unauthGen.status, 401);
+
+    // Localhost requests succeed and enforce prompt validation
+    const localStatus = await fetch(`${baseUrl}/api/apple-intelligence/status`);
+    assert.equal(localStatus.status, 200);
+    const statusJson: any = await localStatus.json();
+    assert.equal(typeof statusJson.available, "boolean");
+    assert.equal(typeof statusJson.platform, "string");
+
+    const emptyPrompt = await fetch(`${baseUrl}/api/apple-intelligence/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "   " }),
+    });
+    assert.equal(emptyPrompt.status, 400);
+
+    const hugePrompt = await fetch(`${baseUrl}/api/apple-intelligence/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "x".repeat(32005) }),
+    });
+    assert.equal(hugePrompt.status, 400);
+  } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    if (prevTrustProxy !== undefined) process.env.CALIBRAIN_TRUST_PROXY = prevTrustProxy;
+    else delete process.env.CALIBRAIN_TRUST_PROXY;
+    await new Promise<void>((r) => server.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

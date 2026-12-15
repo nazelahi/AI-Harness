@@ -663,3 +663,606 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function makeTestDecision(id: number, symbol: string, action: "long" | "short", price: number) {
+  return {
+    id,
+    run_id: 1,
+    ts: Date.now() / 1000,
+    symbol,
+    decision_tf: "5",
+    model_provider: "gemini",
+    action,
+    price,
+    sl_bp: 50,
+    tp_bp: 100,
+    horizon_min: 15,
+    latency_ms: 40,
+    error_kind: null,
+    error_msg: null,
+    issues_json: [],
+    parsed_json: null,
+    decision_json: { ev_long_r: action === "long" ? 0.3 : -0.2, ev_short_r: action === "short" ? 0.3 : -0.2 },
+    state_json: null,
+    label_json: null,
+    attempts: 1,
+    probe: null,
+    probe_of: null,
+    qset_version: "perp-v2",
+  };
+}
+
+test("Phase 1: Hedge Mode simultaneous LONG/SHORT, LONG-only & SHORT-only closures, partial closure guard, and full verified closure", async () => {
+  const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    s.symbols = ["BTCUSDT"];
+    s.entry_mode = "taker";
+    s.max_positions = 4;
+    s.max_same_side = 2;
+    s.risk_per_trade_pct = 0.5;
+    s.max_open_risk_pct = 5;
+    s.max_notional_usdt = 5000;
+    s.max_leverage = 5;
+    s.trading_enabled = true;
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    (eng.feed as any).pollVenueTicker = async () => {};
+    const st = eng.store.get("BTCUSDT");
+    st.ticker = { lastPrice: 50000 };
+    st.ticker_ts = Date.now() / 1000;
+
+    // Stateful mocked Hedge Mode exchange
+    let orderSeq = 100;
+    const exchangePositions: any[] = [];
+    const closedRows: any[] = [];
+    let forcePartialOnShort = false;
+    let tamperVerification = false;
+
+    eng.privateClient = {
+      getDualSidePosition: async () => true,
+      getWalletBalance: async () => ({ total: 5000, available: 4500, equity: 5000, unrealized_pnl: 0, currency: "USDT" }),
+      getPositions: async () => exchangePositions.map((p) => ({ ...p })),
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [...closedRows],
+      setLeverage: async () => {},
+      cancelAll: async () => ({ cancelledSymbols: [] }),
+      placeOrder: async (ord: any) => {
+        const oid = String(++orderSeq);
+        const posSide = ord.positionSide || (ord.side === "Buy" ? "LONG" : "SHORT");
+        const side = posSide === "LONG" ? "long" : "short";
+        const px = ord.refPrice || 50000;
+        const qty = Number(ord.qty);
+        exchangePositions.push({
+          symbol: ord.symbol,
+          side,
+          positionSide: posSide,
+          size: qty,
+          entry_price: px,
+          mark_price: px,
+          unrealised_pnl: 0,
+          stop_loss: null,
+          take_profit: null,
+        });
+        return {
+          order_id: oid,
+          client_order_id: ord.clientOrderId,
+          symbol: ord.symbol,
+          side: ord.side,
+          positionSide: posSide,
+          order_type: "Market",
+          qty,
+          executed_qty: qty,
+          avg_price: px,
+          status: "Filled",
+        };
+      },
+      placeProtectiveOrders: async ({ symbol, positionSide, stopLoss, takeProfit }: any) => {
+        const p = exchangePositions.find((x) => x.symbol === symbol && x.positionSide === positionSide);
+        if (p) {
+          p.stop_loss = stopLoss;
+          p.take_profit = takeProfit;
+        }
+        return {
+          slOrder: { order_id: `sl_${positionSide}` },
+          tpOrder: { order_id: `tp_${positionSide}` },
+          verified: true,
+        };
+      },
+      closePositionMarket: async (symbol: string, _filters: any, _cid: string, opts: any = {}) => {
+        const idx = exchangePositions.findIndex(
+          (p) =>
+            p.symbol === symbol &&
+            (!opts.preferredSide || p.side === opts.preferredSide) &&
+            (!opts.positionSide || opts.positionSide === "BOTH" || p.positionSide === opts.positionSide)
+        );
+        if (idx < 0) return { closed: false, remainingSize: 0, order: null, prevPosition: null };
+        const prev = { ...exchangePositions[idx] };
+        if (prev.positionSide === "SHORT" && forcePartialOnShort) {
+          const rem = Number((prev.size / 2).toFixed(4));
+          exchangePositions[idx].size = rem;
+          return {
+            closed: false,
+            remainingSize: rem,
+            order: { order_id: `cls_part_${prev.positionSide}`, avg_price: 50010, executed_qty: prev.size - rem, status: "PartiallyFilled" },
+            prevPosition: prev,
+          };
+        }
+        if (prev.positionSide === "SHORT" && tamperVerification) {
+          // Simulates exchange claiming closed in order response while getPositions(false) still reports remaining size!
+          const rem = Number((prev.size / 4).toFixed(4));
+          exchangePositions[idx].size = rem;
+          return {
+            closed: true,
+            remainingSize: 0,
+            order: { order_id: `cls_tamper`, avg_price: 50000, executed_qty: prev.size - rem, status: "Filled" },
+            prevPosition: prev,
+          };
+        }
+        exchangePositions.splice(idx, 1);
+        closedRows.unshift({
+          symbol,
+          order_id: `cls_${prev.positionSide}`,
+          positionSide: prev.positionSide,
+          exit_price: 50100,
+          exec_qty: prev.size,
+          closed_pnl: 12,
+          open_fee: 0,
+          close_fee: 0.4,
+          fill_count: 1,
+          updated_ms: Date.now(),
+        });
+        return {
+          closed: true,
+          remainingSize: 0,
+          order: { order_id: `cls_${prev.positionSide}`, avg_price: 50100, executed_qty: prev.size, status: "Filled" },
+          prevPosition: prev,
+        };
+      },
+    } as any;
+
+    // 1. Open simultaneous LONG and SHORT on BTCUSDT
+    await (eng as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(makeTestDecision(2, "BTCUSDT", "short", 50000));
+
+    const openTrades = eng.trades.filter((t) => t.status === "open");
+    assert.equal(openTrades.length, 2, "must allow simultaneous LONG and SHORT in Hedge Mode");
+    const longTr = openTrades.find((t) => t.side === "long")!;
+    const shortTr = openTrades.find((t) => t.side === "short")!;
+    assert.equal(longTr.position_side, "LONG");
+    assert.equal(shortTr.position_side, "SHORT");
+    assert.equal(eng.accountState?.positions.length, 2);
+
+    // 2. LONG-only closure leaves SHORT open locally and on exchange
+    const longClosed = await eng.closePosition("BTCUSDT", "manual", { side: "long", positionSide: "LONG" });
+    assert.equal(longClosed, true);
+    assert.equal(longTr.status, "closed");
+    assert.equal(shortTr.status, "open", "SHORT local trade MUST stay open when closing LONG");
+    assert.equal(exchangePositions.length, 1);
+    assert.equal(exchangePositions[0].positionSide, "SHORT");
+
+    // 3. Partial closure on SHORT refuses to mark local trade closed & updates remaining qty
+    forcePartialOnShort = true;
+    const shortPart = await eng.closePosition("BTCUSDT", "manual", { side: "short", positionSide: "SHORT" });
+    assert.equal(shortPart, false);
+    assert.equal(shortTr.status, "open", "partial close must NOT mark trade closed");
+    assert.equal(shortTr.qty, exchangePositions[0].size);
+    assert.ok(shortTr.close_error?.includes("incomplete"));
+
+    // 4. Independent getPositions check catches discrepancy even if closePositionMarket reported closed=true
+    forcePartialOnShort = false;
+    tamperVerification = true;
+    const shortTamper = await eng.closePosition("BTCUSDT", "manual", { side: "short", positionSide: "SHORT" });
+    assert.equal(shortTamper, false);
+    assert.equal(shortTr.status, "open", "must NEVER mark trade closed while getPositions reports exposure");
+    assert.equal(shortTr.qty, exchangePositions[0].size);
+
+    // 5. Verified full SHORT closure succeeds and clears close_error
+    tamperVerification = false;
+    const shortFull = await eng.closePosition("BTCUSDT", "manual", { side: "short", positionSide: "SHORT" });
+    assert.equal(shortFull, true);
+    assert.equal(shortTr.status, "closed");
+    assert.equal(shortTr.close_error, null);
+    assert.equal(exchangePositions.length, 0);
+  } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1: Uncertain order submission preserves provisional trade, halts, and recovers reliably on restart", async () => {
+  const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    s.symbols = ["BTCUSDT"];
+    s.entry_mode = "taker";
+    s.trading_enabled = true;
+    s.max_positions = 2;
+
+    const eng1 = new Engine(s, { persistenceDir: dir });
+    (eng1.feed as any).pollVenueTicker = async () => {};
+    eng1.store.get("BTCUSDT").ticker = { lastPrice: 50000 };
+    eng1.store.get("BTCUSDT").ticker_ts = Date.now() / 1000;
+
+    let placeAttempts = 0;
+    eng1.privateClient = {
+      getDualSidePosition: async () => false,
+      getWalletBalance: async () => ({ total: 2000, available: 1800, equity: 2000, unrealized_pnl: 0, currency: "USDT" }),
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [],
+      setLeverage: async () => {},
+      placeOrder: async () => {
+        placeAttempts++;
+        const err: any = new Error("Binance Error -1007: Timeout and order lookup failed");
+        err.uncertain = true;
+        err.retryable = false;
+        err.code = -1007;
+        throw err;
+      },
+    } as any;
+
+    await (eng1 as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000));
+    assert.equal(placeAttempts, 1, "uncertain order must NOT be retried blindly");
+    assert.equal(eng1.s.trading_enabled, false);
+    assert.ok(eng1.haltedReason?.includes("Uncertain order submission"));
+    const uncertainTr = eng1.trades.find((t) => t.symbol === "BTCUSDT")!;
+    assert.ok(uncertainTr, "provisional trade must be preserved, NOT deleted");
+    assert.equal(uncertainTr.status, "opening");
+    assert.equal(uncertainTr.order_state, "uncertain");
+    assert.ok(uncertainTr.client_order_id);
+
+    // Flush & reboot a fresh Engine (simulates crash recovery from harness-state.json)
+    eng1.persistence.flushNow();
+
+    const eng2 = new Engine(new Settings(), { persistenceDir: dir });
+    assert.equal(eng2.reconciliationPending, true);
+    let lookupAvailable = false;
+    let protectedSide: any = null;
+    eng2.privateClient = {
+      getOrder: async (_sym: string, q: any) => {
+        if (!lookupAvailable) throw new Error("Exchange order lookup 503");
+        return {
+          order_id: "rec_777",
+          client_order_id: q.clientOrderId,
+          symbol: "BTCUSDT",
+          side: "Buy",
+          order_type: "Market",
+          qty: uncertainTr.requested_qty,
+          executed_qty: uncertainTr.requested_qty,
+          avg_price: 50050,
+          status: "Filled",
+        };
+      },
+      placeProtectiveOrders: async ({ positionSide }: any) => {
+        protectedSide = positionSide;
+        return { slOrder: { order_id: "sl_rec" }, tpOrder: { order_id: "tp_rec" }, verified: true };
+      },
+    } as any;
+
+    // 1. Lookup unavailable -> MUST NOT mark unfilled; stays uncertain & halted
+    const rFail = await eng2.reconcileWithExchange(
+      { total: 2000, available: 1800, equity: 2000, unrealized_pnl: 0 },
+      [],
+      [],
+      []
+    );
+    const t2 = eng2.trades.find((t) => t.id === uncertainTr.id)!;
+    assert.equal(t2.status, "opening", "unavailable lookup MUST NOT mark uncertain order unfilled");
+    assert.equal(t2.order_state, "uncertain");
+    assert.equal(eng2.reconciliationPending, true);
+    assert.ok(rFail.discrepancies.some((d) => d.includes("lookup failed")));
+
+    // 2. Subsequent lookup succeeds with exchange Filled + position -> restores open trade cleanly & places protection
+    lookupAvailable = true;
+    await eng2.reconcileWithExchange(
+      { total: 2000, available: 1800, equity: 2000, unrealized_pnl: 0 },
+      [{ symbol: "BTCUSDT", side: "long", positionSide: "BOTH", size: uncertainTr.requested_qty, entry_price: 50050, mark_price: 50050, unrealised_pnl: 0, stop_loss: null, take_profit: null }],
+      [],
+      []
+    );
+    assert.equal(t2.status, "open");
+    assert.equal(t2.order_id, "rec_777");
+    assert.equal(t2.entry_price, 50050);
+    assert.equal(t2.position_side, "BOTH");
+    assert.ok(protectedSide === "long" || protectedSide === "BOTH");
+    assert.equal(eng2.reconciliationPending, false);
+  } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1: Partial fill + duplicate execution frame + cancellation locks filled qty and ensures protection", async () => {
+  const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const s = new Settings();
+    s.symbols = ["BTCUSDT"];
+    const eng = new Engine(s, { persistenceDir: dir });
+    let protCalls = 0;
+    let lastProtQty: number | null = null;
+    eng.privateClient = {
+      getPositions: async () => [{ symbol: "BTCUSDT", side: "long", positionSide: "BOTH", size: 0.06, entry_price: 50020, mark_price: 50050, unrealised_pnl: 1.8, stop_loss: null, take_profit: null }],
+      getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 1.8, currency: "USDT" }),
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [],
+      placeProtectiveOrders: async ({ symbol }: any) => {
+        protCalls++;
+        const tr = eng.trades.find((t) => t.symbol === symbol && t.status === "open");
+        lastProtQty = tr?.qty ?? null;
+        return { slOrder: { order_id: "sl_pf" }, tpOrder: { order_id: "tp_pf" }, verified: true };
+      },
+    } as any;
+
+    const tr: any = {
+      id: 10,
+      run_id: 1,
+      decision_id: 1,
+      symbol: "BTCUSDT",
+      side: "long",
+      position_side: "BOTH",
+      mode: "strict",
+      status: "opening",
+      order_state: "new",
+      entry_mode: "maker_then_taker",
+      opened_ts: Date.now() / 1000,
+      closed_ts: null,
+      ref_price: 50000,
+      decision_price: 50000,
+      entry_price: 50000,
+      exit_price: null,
+      requested_qty: 0.1,
+      qty: 0,
+      notional: 0,
+      risk_usd: 25,
+      ev_r: 0.2,
+      sl_price: 49750,
+      tp_price: 50500,
+      exchange_sl_price: null,
+      horizon_min: 15,
+      horizon_ts: Date.now() / 1000 + 900,
+      fees: 0,
+      pnl_usdt: null,
+      realized_pnl: null,
+      r_multiple: null,
+      r_mult: null,
+      close_reason: null,
+      entry_slip_bp: 0,
+      exit_slip_bp: null,
+      exit_fills: null,
+      entry_wait_ms: 0,
+      entry_latency_ms: 50,
+      order_id: "mk_100",
+      client_order_id: "cb_mk_100",
+      sl_order_id: null,
+      tp_order_id: null,
+      reconciled: false,
+      protection_verified: false,
+    };
+    eng.trades.push(tr);
+
+    // 1. Two WS partial fills + duplicate of first fill tradeId
+    eng.handlePrivateExecution([
+      { symbol: "BTCUSDT", orderId: "mk_100", clientOrderId: "cb_mk_100", tradeId: "tid_1", side: "Buy", positionSide: "BOTH", status: "PartiallyFilled", lastQty: 0.04, lastPrice: 50000, execQty: 0.04, execPrice: 50000, execFee: 0.4 },
+      { symbol: "BTCUSDT", orderId: "mk_100", clientOrderId: "cb_mk_100", tradeId: "tid_1", side: "Buy", positionSide: "BOTH", status: "PartiallyFilled", lastQty: 0.04, lastPrice: 50000, execQty: 0.04, execPrice: 50000, execFee: 0.4 },
+      { symbol: "BTCUSDT", orderId: "mk_100", clientOrderId: "cb_mk_100", tradeId: "tid_2", side: "Buy", positionSide: "BOTH", status: "PartiallyFilled", lastQty: 0.02, lastPrice: 50060, execQty: 0.06, execPrice: 50020, execFee: 0.2 },
+    ]);
+
+    assert.equal(tr.status, "open");
+    assert.equal(tr.order_state, "partially_filled");
+    assert.equal(tr.qty, 0.06);
+    assert.equal(tr.entry_price, 50020);
+    assert.equal(tr.fees, 0.6, "duplicate tradeId tid_1 MUST NOT double-count entry fee");
+
+    // 2. Remainder of resting order is Cancelled on WS -> transitions order_state to cancelled, preserves filled qty, triggers protection
+    eng.handlePrivateOrder([
+      { symbol: "BTCUSDT", orderId: "mk_100", clientOrderId: "cb_mk_100", positionSide: "BOTH", orderStatus: "Cancelled", cumExecQty: 0.06, avgPrice: 50020 },
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(tr.status, "open");
+    assert.equal(tr.order_state, "cancelled");
+    assert.equal(tr.qty, 0.06);
+    assert.equal(protCalls >= 1, true);
+    assert.equal(lastProtQty, 0.06);
+    assert.equal(tr.protection_verified, true);
+  } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1: Protective failure triggers side-targeted emergency close; failed emergency close halts & surfaces visibly; killAll verifies exposure", async () => {
+  const dir = makeTempDir();
+  const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    s.symbols = ["BTCUSDT", "ETHUSDT"];
+    s.entry_mode = "taker";
+    s.max_positions = 4;
+    s.trading_enabled = true;
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    (eng.feed as any).pollVenueTicker = async () => {};
+    eng.store.get("BTCUSDT").ticker = { lastPrice: 50000 };
+    eng.store.get("BTCUSDT").ticker_ts = Date.now() / 1000;
+    eng.store.get("ETHUSDT").ticker = { lastPrice: 3000 };
+    eng.store.get("ETHUSDT").ticker_ts = Date.now() / 1000;
+
+    // Pre-existing SHORT position on BTCUSDT in Hedge Mode that MUST NOT be disturbed
+    const exchangePositions: any[] = [
+      { symbol: "BTCUSDT", side: "short", positionSide: "SHORT", size: 0.05, entry_price: 50100, mark_price: 50000, unrealised_pnl: 5, stop_loss: 50500, take_profit: 49500 },
+    ];
+    eng.trades.push({
+      id: 50,
+      run_id: 1,
+      decision_id: 50,
+      symbol: "BTCUSDT",
+      side: "short",
+      position_side: "SHORT",
+      mode: "strict",
+      status: "open",
+      order_state: "filled",
+      entry_mode: "taker",
+      opened_ts: Date.now() / 1000 - 60,
+      closed_ts: null,
+      ref_price: 50100,
+      decision_price: 50100,
+      entry_price: 50100,
+      exit_price: null,
+      requested_qty: 0.05,
+      qty: 0.05,
+      notional: 2505,
+      risk_usd: 20,
+      ev_r: 0.2,
+      sl_price: 50500,
+      tp_price: 49500,
+      exchange_sl_price: 50500,
+      horizon_min: 15,
+      horizon_ts: Date.now() / 1000 + 840,
+      fees: 1,
+      pnl_usdt: null,
+      realized_pnl: null,
+      r_multiple: null,
+      r_mult: null,
+      close_reason: null,
+      entry_slip_bp: 0,
+      exit_slip_bp: null,
+      exit_fills: null,
+      entry_wait_ms: 0,
+      entry_latency_ms: 50,
+      order_id: "short_ok",
+      client_order_id: "cb_short_ok",
+      sl_order_id: "sl_short",
+      tp_order_id: "tp_short",
+      reconciled: true,
+      protection_verified: true,
+    });
+
+    const targetedCloses: any[] = [];
+    let allowEmergencyClose = true;
+    let secondaryOrderCalled = false;
+
+    eng.privateClient = {
+      getDualSidePosition: async () => true,
+      getWalletBalance: async () => ({ total: 5000, available: 4500, equity: 5000, unrealized_pnl: 5, currency: "USDT" }),
+      getPositions: async () => exchangePositions.map((p) => ({ ...p })),
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [],
+      setLeverage: async () => {},
+      cancelAll: async () => ({ cancelledSymbols: ["BTCUSDT"] }),
+      placeOrder: async (ord: any) => {
+        if (ord.symbol === "ETHUSDT") secondaryOrderCalled = true;
+        const qty = Number(ord.qty);
+        exchangePositions.push({
+          symbol: ord.symbol,
+          side: "long",
+          positionSide: "LONG",
+          size: qty,
+          entry_price: 50000,
+          mark_price: 50000,
+          unrealised_pnl: 0,
+        });
+        return {
+          order_id: `long_unprot_${Date.now()}`,
+          client_order_id: ord.clientOrderId,
+          symbol: ord.symbol,
+          side: ord.side,
+          positionSide: "LONG",
+          order_type: "Market",
+          qty,
+          executed_qty: qty,
+          avg_price: 50000,
+          status: "Filled",
+        };
+      },
+      placeProtectiveOrders: async () => {
+        throw new Error("STOP_MARKET rejected: price would trigger immediately");
+      },
+      closePositionMarket: async (symbol: string, _f: any, _cid: string, opts: any = {}) => {
+        targetedCloses.push({ symbol, opts });
+        const idx = exchangePositions.findIndex(
+          (p) => p.symbol === symbol && (!opts.preferredSide || p.side === opts.preferredSide)
+        );
+        if (idx < 0) return { closed: false, remainingSize: 0, order: null, prevPosition: null };
+        const prev = { ...exchangePositions[idx] };
+        if (!allowEmergencyClose) {
+          return { closed: false, remainingSize: prev.size, order: null, prevPosition: prev };
+        }
+        exchangePositions.splice(idx, 1);
+        return { closed: true, remainingSize: 0, order: { order_id: "em_cls", avg_price: 49990, status: "Filled" }, prevPosition: prev };
+      },
+    } as any;
+
+    // 1. Protective failure triggers targeted emergency close of BTCUSDT LONG ONLY (SHORT remains intact!)
+    await (eng as any).executeSignal(makeTestDecision(101, "BTCUSDT", "long", 50000));
+    assert.equal(targetedCloses.length, 1);
+    assert.equal(targetedCloses[0].opts.preferredSide, "long");
+    assert.equal(targetedCloses[0].opts.positionSide, "LONG");
+    assert.equal(exchangePositions.length, 1);
+    assert.equal(exchangePositions[0].positionSide, "SHORT", "emergency close MUST NOT close unaffected SHORT leg");
+    assert.equal(eng.trades.find((t) => t.id === 50)?.status, "open");
+
+    // 2. When emergency close FAILS on unprotected LONG: failure is visible in state, trade stays open, and new entries are blocked
+    allowEmergencyClose = false;
+    eng.haltedReason = null;
+    eng.s.trading_enabled = true;
+    await (eng as any).executeSignal(makeTestDecision(102, "BTCUSDT", "long", 50000));
+
+    assert.ok(eng.emergencyFailures.some((f) => !f.resolved && f.symbol === "BTCUSDT" && f.side === "long"));
+    assert.ok((eng.accountState?.emergency_failures?.length ?? 0) >= 1);
+    assert.ok(eng.haltedReason, "new entries MUST be halted after failed emergency close");
+    assert.equal(eng.s.trading_enabled, false);
+
+    // Reconciliation must NOT clear halt while unresolved emergency failure remains
+    await eng.reconcileWithExchange(
+      { total: 5000, available: 4500, equity: 5000, unrealized_pnl: 0 },
+      exchangePositions,
+      [],
+      []
+    );
+    assert.ok(eng.haltedReason);
+
+    // New signal on ETHUSDT must be blocked while halted / emergency failure unresolved
+    eng.s.trading_enabled = true;
+    await (eng as any).executeSignal(makeTestDecision(103, "ETHUSDT", "long", 3000));
+    assert.equal(secondaryOrderCalled, false);
+
+    // 3. Kill switch stops active maker timers and returns verified_flat=false when remaining positions cannot close
+    const timerHandle = setTimeout(() => {}, 60_000);
+    (eng as any).makerTimers.set(999, timerHandle);
+    const killRes = await eng.killAll("test kill remaining");
+    assert.equal((eng as any).makerTimers.size, 0, "kill switch must clear all maker timers immediately");
+    assert.equal(eng.s.trading_enabled, false);
+    assert.equal(killRes.killed, false);
+    assert.equal(killRes.verified_flat, false);
+    assert.equal(killRes.remaining_positions.length, exchangePositions.length);
+    assert.ok(killRes.failures.length >= 1);
+    assert.equal(eng.trades.find((t) => t.id === 50)?.status, "open", "remaining position trade must NOT be marked closed");
+  } finally {
+    closeDb();
+    if (prevDataDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDataDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

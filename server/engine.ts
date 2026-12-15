@@ -1,16 +1,26 @@
 import {
+  BinanceError,
   BinancePrivateClient,
   BinancePrivateStream,
+  BinanceValidationError,
   formatStep,
   generateClientOrderId,
   parseInstrumentFilters,
+  roundStepNum,
   type InstrumentFilters,
+  type NormalizedIncomeRow,
   type PrivateStreamHealth,
 } from "./binancePrivate.ts";
 import { BinancePublicFeed } from "./binancePublic.ts";
 import { MODELS, STRATEGY_CHOICES, STRATEGY_ENV_MAP, Settings, binanceKeyEnvNames, saveEnv, type VenueName } from "./config.ts";
+import { appleIntelligenceAvailable, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { ContextFeed } from "./contextFeed.ts";
-import { StatePersistence, type PersistedEngineState } from "./persistence.ts";
+import {
+  StatePersistence,
+  type PersistedEngineState,
+  type PersistedIncomeRecord,
+  type PersistedRiskState,
+} from "./persistence.ts";
 import { redactSecrets } from "./secrets.ts";
 import {
   ModelClient,
@@ -19,6 +29,7 @@ import {
   parseSystemOneResponse,
   symmetrizeParsed,
   type ParsedAnswer,
+  type SystemOneResult,
 } from "./modelClient.ts";
 import {
   BRACKET_IDS,
@@ -120,6 +131,10 @@ export interface TradeRecord {
   entry_latency_ms: number | null;
   order_id?: string | null;
   client_order_id?: string | null;
+  position_side?: "BOTH" | "LONG" | "SHORT";
+  order_state?: "submitting" | "new" | "partially_filled" | "filled" | "cancelled" | "rejected" | "expired" | "uncertain";
+  entry_exec_keys?: string[];
+  ws_entry_fee?: number;
   sl_order_id?: string | null;
   tp_order_id?: string | null;
   be_moved?: boolean;
@@ -128,6 +143,32 @@ export interface TradeRecord {
   exchange_sl_price?: number | null;
   reconciled?: boolean;
   protection_verified?: boolean;
+  close_error?: string | null;
+  emergency_closed?: boolean;
+}
+
+export interface EmergencyFailureRecord {
+  id: number;
+  ts: number;
+  symbol: string;
+  side: "long" | "short" | null;
+  position_side: "BOTH" | "LONG" | "SHORT";
+  context: "protective_order_failure" | "emergency_close" | "managed_exit" | "kill_switch" | "manual_close";
+  remaining_size: number;
+  error: string;
+  resolved: boolean;
+}
+
+export interface KillResult {
+  ok: boolean;
+  killed: boolean;
+  verified_flat: boolean;
+  cancelled_orders: number;
+  closed_positions: number;
+  remaining_positions: Array<{ symbol: string; side: string; positionSide: string; size: number }>;
+  failures: string[];
+  trading_enabled: boolean;
+  halted_reason: string | null;
 }
 
 export interface EventRecord {
@@ -322,12 +363,53 @@ export class Engine {
   backfillState = new Map<string, { running: boolean; done: number; total: number; skipped: number; error: string | null; waiting: boolean }>();
 
   accountState: {
-    wallet: { equity: number; available: number; unrealized_pnl: number };
+    wallet: {
+      equity: number;
+      available: number;
+      unrealized_pnl: number;
+      initial_margin?: number;
+      maint_margin?: number;
+    };
     daily_pnl: number;
+    daily_pnl_complete?: boolean;
+    daily_pnl_breakdown?: {
+      day_key: string;
+      baseline_equity: number | null;
+      realized_pnl: number;
+      bot_realized_pnl: number;
+      manual_pnl: number;
+      unrealized_pnl: number;
+      unrealized_delta: number;
+      commissions: number;
+      funding_fees: number;
+      other_adjustments: number;
+      transfers: number;
+      equity_delta: number | null;
+      income_complete: boolean;
+      warning: string | null;
+      last_income_sync_ms: number | null;
+    };
+    risk?: {
+      peak_equity: number;
+      drawdown_pct: number;
+      max_drawdown_pct: number;
+      consecutive_losses: number;
+      halt_origin: string | null;
+    };
     realism_adj_today: number;
     cost_realism: boolean;
     positions: any[];
     external_positions?: any[];
+    emergency_failures?: EmergencyFailureRecord[];
+    uncertain_orders?: Array<{
+      id: number;
+      symbol: string;
+      side: "long" | "short";
+      position_side: string;
+      client_order_id: string | null;
+      order_id: string | null;
+      opened_ts: number;
+    }>;
     open_orders: number;
     last_sync: number | null;
     private_stream: boolean;
@@ -340,6 +422,8 @@ export class Engine {
   haltedReason: string | null = null;
   reconciliationPending = false;
   externalPositions: any[] = [];
+  emergencyFailures: EmergencyFailureRecord[] = [];
+  riskState: PersistedRiskState;
   privateStream: BinancePrivateStream | null = null;
   privateStreamConnected = false;
   privateStreamHealth: PrivateStreamHealth | null = null;
@@ -349,6 +433,8 @@ export class Engine {
   private nextId = { run: 1, dec: 1, trade: 1, event: 1, reading: 1, diag: 1 };
   private timers: ReturnType<typeof setInterval>[] = [];
   private makerTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private makerReconciling = new Set<number>();
+  private protectionInFlight = new Set<number>();
   private lastDecidedBarT = new Map<string, number>();
   private backfillAbort = new Set<string>();
   private closingSymbols = new Set<string>();
@@ -379,6 +465,7 @@ export class Engine {
 
   constructor(settings: Settings, opts: { persistenceDir?: string } = {}) {
     this.s = settings;
+    this.riskState = this.createEmptyRiskState(Date.now());
     this.persistence = new StatePersistence(opts.persistenceDir);
     this.store = new MarketStore(settings.symbols);
     this.feed = new BinancePublicFeed(this.store, settings.venue_spec.public_rest, {
@@ -470,9 +557,72 @@ export class Engine {
     return rec;
   }
 
-  haltTrading(reason: string, category: DiagnosticRecord["category"] = "halt", symbol: string | null = null): void {
+  private createEmptyRiskState(nowMs = Date.now()): PersistedRiskState {
+    const d = new Date(nowMs);
+    const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    return {
+      day_key: d.toISOString().slice(0, 10),
+      day_start_ts: Math.floor(dayStartMs / 1000),
+      day_start_equity: null,
+      day_start_unrealized_pnl: 0,
+      day_realized_pnl: 0,
+      day_bot_realized_pnl: 0,
+      day_manual_pnl: 0,
+      day_commissions: 0,
+      day_funding_fees: 0,
+      day_other_adjustments: 0,
+      day_transfers: 0,
+      income_complete: false,
+      income_warning: null,
+      last_income_sync_ms: null,
+      seen_income_ids: [],
+      income_ledger: [],
+      peak_equity: 0,
+      max_drawdown_pct: 0,
+      consecutive_losses: 0,
+      halt_origin: null,
+    };
+  }
+
+  private normalizeRiskState(raw: any, nowMs = Date.now()): PersistedRiskState {
+    const empty = this.createEmptyRiskState(nowMs);
+    if (!raw || typeof raw !== "object") return empty;
+    return {
+      ...empty,
+      day_key: typeof raw.day_key === "string" && raw.day_key ? raw.day_key : empty.day_key,
+      day_start_ts: typeof raw.day_start_ts === "number" && Number.isFinite(raw.day_start_ts) ? raw.day_start_ts : empty.day_start_ts,
+      day_start_equity: typeof raw.day_start_equity === "number" && Number.isFinite(raw.day_start_equity) ? raw.day_start_equity : null,
+      day_start_unrealized_pnl: Number(raw.day_start_unrealized_pnl) || 0,
+      day_realized_pnl: Number(raw.day_realized_pnl) || 0,
+      day_bot_realized_pnl: Number(raw.day_bot_realized_pnl) || 0,
+      day_manual_pnl: Number(raw.day_manual_pnl) || 0,
+      day_commissions: Number(raw.day_commissions) || 0,
+      day_funding_fees: Number(raw.day_funding_fees) || 0,
+      day_other_adjustments: Number(raw.day_other_adjustments) || 0,
+      day_transfers: Number(raw.day_transfers) || 0,
+      income_complete: Boolean(raw.income_complete),
+      income_warning: typeof raw.income_warning === "string" ? raw.income_warning : null,
+      last_income_sync_ms: typeof raw.last_income_sync_ms === "number" && Number.isFinite(raw.last_income_sync_ms) ? raw.last_income_sync_ms : null,
+      seen_income_ids: Array.isArray(raw.seen_income_ids) ? raw.seen_income_ids.map(String).slice(-2000) : [],
+      income_ledger: Array.isArray(raw.income_ledger) ? raw.income_ledger.slice(-1000) : [],
+      peak_equity: Number(raw.peak_equity) || 0,
+      max_drawdown_pct: Number(raw.max_drawdown_pct) || 0,
+      consecutive_losses: Math.max(0, Math.trunc(Number(raw.consecutive_losses) || 0)),
+      halt_origin: raw.halt_origin ?? null,
+    };
+  }
+
+  haltTrading(
+    reason: string,
+    category: DiagnosticRecord["category"] = "halt",
+    symbol: string | null = null,
+    haltOrigin?: PersistedRiskState["halt_origin"]
+  ): void {
     const clean = redactSecrets(reason);
     this.haltedReason = clean;
+    this.riskState.halt_origin =
+      haltOrigin ??
+      (category === "reconciliation" || category === "order" ? category : "halt");
     this.s.trading_enabled = false;
     this.recordDiagnostic(category, "critical", `TRADING HALTED: ${clean}`, symbol);
     this.emit("event", this.recordEvent("error", "trading_halt", clean, symbol));
@@ -496,6 +646,12 @@ export class Engine {
       news_forecasts: this.newsForecasts.slice(0, 150),
       readings: Array.from(this.readingsMap.entries()).map(([k, list]) => [k, list.slice(-1000)]),
       calibrator: this.calibrator,
+      emergency_failures: this.emergencyFailures.slice(0, 100),
+      risk_state: {
+        ...this.riskState,
+        seen_income_ids: this.riskState.seen_income_ids.slice(-2000),
+        income_ledger: this.riskState.income_ledger.slice(-1000),
+      },
     };
   }
 
@@ -512,6 +668,9 @@ export class Engine {
       if (Array.isArray(snap.readings)) {
         this.readingsMap = new Map(snap.readings);
       }
+      if (Array.isArray(snap.emergency_failures)) {
+        this.emergencyFailures = snap.emergency_failures;
+      }
       if (snap.calibrator?.weights) {
         this.calibrator = {
           ...this.calibrator,
@@ -519,25 +678,54 @@ export class Engine {
           weights: { ...this.calibrator.weights, ...snap.calibrator.weights },
         };
       }
-      const todayKey = new Date().toISOString().slice(0, 10);
-      if (snap.day_key === todayKey && snap.halted_reason) {
-        this.haltedReason = snap.halted_reason;
+      const nowMs = Date.now();
+      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+      if (snap.risk_state) {
+        this.riskState = this.normalizeRiskState(snap.risk_state, nowMs);
+        if (this.riskState.day_key !== todayKey) {
+          this.rolloverRiskUtcDay(null, nowMs);
+        }
+      } else {
+        this.riskState = this.createEmptyRiskState(nowMs);
+      }
+      if (snap.halted_reason) {
+        const isSameDay = snap.day_key === todayKey;
+        const isLegacyDaily = /^Daily loss limit/i.test(String(snap.halted_reason));
+        const carryNonDaily =
+          this.riskState.halt_origin === "drawdown" ||
+          this.riskState.halt_origin === "consec_losses" ||
+          this.riskState.halt_origin === "order" ||
+          this.riskState.halt_origin === "reconciliation" ||
+          (this.riskState.halt_origin === "halt" && !isLegacyDaily);
+        if (isSameDay || carryNonDaily) {
+          this.haltedReason = snap.halted_reason;
+          if (carryNonDaily) this.s.trading_enabled = false;
+        }
       }
       if (!this.runs.length) return false;
       const liveRun = this.runs.find((r) => r.id === snap.current_run_id) || this.runs.find((r) => r.ended_ts == null) || this.runs[this.runs.length - 1];
       this.run = liveRun;
-      // Never treat restored open/opening trades as verified until reconciled against exchange
+      // Never treat restored open/opening/uncertain trades or unresolved emergency failures as verified until reconciled against exchange
       const pendingOpen = this.trades.filter((t) => t.status === "open" || t.status === "opening");
-      if (pendingOpen.length > 0) {
+      const unresolvedEmergencies = this.emergencyFailures.filter((f) => !f.resolved);
+      if (pendingOpen.length > 0 || unresolvedEmergencies.length > 0) {
         for (const t of pendingOpen) {
           t.reconciled = false;
         }
         this.reconciliationPending = true;
         this.s.trading_enabled = false;
         if (!this.haltedReason) {
-          this.haltedReason = "Startup reconciliation pending: verifying persisted open positions against Binance";
+          this.haltedReason =
+            unresolvedEmergencies.length > 0
+              ? `Unresolved emergency closure failure (${unresolvedEmergencies[0].symbol}): awaiting verification`
+              : "Startup reconciliation pending: verifying persisted open positions against Binance";
+          this.riskState.halt_origin = unresolvedEmergencies.length > 0 ? "order" : "reconciliation";
         }
-        this.recordDiagnostic("reconciliation", "warn", `Restored ${pendingOpen.length} open/opening trade(s); awaiting exchange reconciliation`);
+        this.recordDiagnostic(
+          "reconciliation",
+          "warn",
+          `Restored ${pendingOpen.length} open/opening trade(s) and ${unresolvedEmergencies.length} unresolved emergency failure(s); awaiting exchange reconciliation`
+        );
       }
       // Ensure monotonic IDs
       this.nextId.run = Math.max(this.nextId.run, ...this.runs.map((r) => (r.id || 0) + 1));
@@ -651,86 +839,30 @@ export class Engine {
         this.emit("account", this.accountState);
       },
       onExecution: (rows) => {
-        let shouldSync = false;
-        for (const ex of rows) {
-          const sym = String(ex.symbol || "");
-          const oid = String(ex.orderId || "");
-          const cid = String(ex.clientOrderId || "");
-          const cumQty = Number(ex.execQty || 0);
-          const avgPx = Number(ex.execPrice || 0);
-          const fee = Math.abs(Number(ex.execFee || 0));
-          const closedSize = Number(ex.closedSize || 0);
-          const tr = this.trades.find(
-            (t) =>
-              t.symbol === sym &&
-              t.status === "opening" &&
-              ((t.order_id && t.order_id === oid) || (t.client_order_id && t.client_order_id === cid) || !t.order_id)
-          );
-          if (tr && cumQty > 0) {
-            tr.status = "open";
-            tr.reconciled = true;
-            if (avgPx > 0) tr.entry_price = avgPx;
-            tr.qty = cumQty;
-            tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
-            tr.fees = roundTo((tr.fees || 0) + fee, 4);
-            tr.entry_fee = tr.fees;
-            tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
-            if (tr.entry_price && tr.decision_price) {
-              tr.entry_slip_bp = roundTo(((tr.side === "long" ? tr.entry_price - tr.decision_price : tr.decision_price - tr.entry_price) / tr.decision_price) * 10000, 2);
-            }
-            this.recordDiagnostic("order", "info", `Order ${oid} ${ex.status}: filled ${cumQty} ${sym} @ ${tr.entry_price}`, sym);
-            this.emit("trade", tr);
-            this.scheduleSave();
-            shouldSync = true;
-          } else if (closedSize > 0) {
-            shouldSync = true;
-          }
-        }
-        if (shouldSync) this.syncAccount().catch(() => {});
+        this.handlePrivateExecution(rows);
       },
       onOrder: (rows) => {
-        for (const o of rows) {
-          const st = String(o.orderStatus || "");
-          if (st === "Filled" || st === "PartiallyFilled" || st === "Cancelled" || st === "Rejected" || st === "Expired") {
-            const tr = this.trades.find(
-              (t) =>
-                ((t.order_id && t.order_id === String(o.orderId || "")) ||
-                  (t.client_order_id && t.client_order_id === String(o.clientOrderId || ""))) &&
-                t.status === "opening"
-            );
-            const cumQty = Number(o.cumExecQty || 0);
-            if (tr && (st === "Cancelled" || st === "Rejected" || st === "Expired") && cumQty === 0) {
-              tr.status = "unfilled";
-              tr.closed_ts = Date.now() / 1000;
-              tr.close_reason = st.toLowerCase();
-              tr.qty = 0;
-              tr.fees = 0;
-              this.recordDiagnostic("order", st === "Rejected" ? "error" : "warn", `Order ${o.orderId} ${st}: ${o.rejectReason || tr.symbol}`, tr.symbol);
-              this.emit("trade", tr);
-              this.scheduleSave();
-            } else if (tr && cumQty > 0 && (st === "Cancelled" || st === "Expired")) {
-              // Partially filled before cancel/expiry -> treat filled portion as open position and ensure protective orders
-              tr.status = "open";
-              tr.qty = cumQty;
-              if (Number(o.avgPrice) > 0) tr.entry_price = Number(o.avgPrice);
-              tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
-              this.recordDiagnostic("order", "warn", `Order ${o.orderId} ${st} with partial fill ${cumQty}; syncing protection`, tr.symbol);
-              this.emit("trade", tr);
-              this.syncAccount().catch(() => {});
-            }
-          }
-        }
+        this.handlePrivateOrder(rows);
       },
       onPosition: (rows) => {
         if (!this.accountState) return;
         let syncNeeded = false;
         for (const p of rows) {
-          const sym = String(p.symbol || "");
+          const sym = String(p.symbol || "").toUpperCase();
           const size = Number(p.size || 0);
-          if (size <= 0 && this.trades.some((t) => t.symbol === sym && t.status === "open")) {
-            syncNeeded = true;
-          } else if (size > 0 && !this.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening"))) {
-            syncNeeded = true;
+          if (size <= 0) {
+            const pSide = p.positionSide === "LONG" ? "long" : p.positionSide === "SHORT" ? "short" : null;
+            const hasLocal = this.trades.some(
+              (t) => t.symbol === sym && t.status === "open" && (!pSide || t.side === pSide)
+            );
+            if (hasLocal) syncNeeded = true;
+          } else if (size > 0) {
+            const hasTracked = this.trades.some(
+              (t) =>
+                (t.status === "open" || t.status === "opening") &&
+                this.matchesTradePosition(t, { symbol: sym, side: p.side, positionSide: p.positionSide })
+            );
+            if (!hasTracked) syncNeeded = true;
           }
         }
         if (syncNeeded) this.syncAccount().catch(() => {});
@@ -738,6 +870,183 @@ export class Engine {
     });
     this.privateStream = stream;
     void stream.start();
+  }
+
+  handlePrivateExecution(rows: any[]): void {
+    let shouldSync = false;
+    const needProtection: TradeRecord[] = [];
+    for (const ex of rows) {
+      const sym = String(ex.symbol || "").toUpperCase();
+      const oid = String(ex.orderId || "");
+      const cid = String(ex.clientOrderId || "");
+      const tid = String(ex.tradeId || "");
+      const cumQty = Number(ex.execQty || 0);
+      const lastQty = Number(ex.lastQty || 0);
+      const lastPx = Number(ex.lastPrice || 0);
+      const avgPx = Number(ex.execPrice || 0);
+      const fee = Math.abs(Number(ex.execFee || 0));
+      const closedSize = Number(ex.closedSize || 0);
+      const isClosingExec = Boolean(ex.reduceOnly) || closedSize > 0;
+      const inferredEntrySide: "long" | "short" =
+        ex.positionSide === "LONG"
+          ? "long"
+          : ex.positionSide === "SHORT"
+            ? "short"
+            : ex.side === "Buy"
+              ? "long"
+              : "short";
+
+      const isEntryEligible = (t: TradeRecord) =>
+        t.symbol === sym &&
+        (t.status === "opening" ||
+          (t.status === "open" &&
+            (t.order_state === "partially_filled" || t.order_state === "new" || t.order_state === "submitting" || t.order_state === "uncertain")));
+
+      let tr: TradeRecord | undefined;
+      if (!isClosingExec) {
+        tr = this.trades.find(
+          (t) =>
+            isEntryEligible(t) &&
+            t.sl_order_id !== oid &&
+            t.tp_order_id !== oid &&
+            ((oid && t.order_id === oid) || (cid && t.client_order_id === cid))
+        );
+        if (!tr && !oid && !cid) {
+          tr = this.trades.find((t) => t.status === "opening" && t.symbol === sym && t.side === inferredEntrySide && !t.order_id);
+        }
+      }
+
+      if (tr && (cumQty > 0 || lastQty > 0)) {
+        if (oid && !tr.order_id) tr.order_id = oid;
+        if (!tr.entry_exec_keys) tr.entry_exec_keys = [];
+        const execKey = tid ? `tid:${tid}` : `ex:${oid}:${ex.execType || ""}:${lastQty}:${cumQty}:${fee}`;
+        const isDup = tr.entry_exec_keys.includes(execKey);
+
+        if (!isDup) {
+          tr.entry_exec_keys.push(execKey);
+          const prevQty = tr.qty || 0;
+          const nextQty = Math.max(prevQty, cumQty > 0 ? cumQty : prevQty + lastQty);
+          if (avgPx > 0) {
+            tr.entry_price = avgPx;
+          } else if (lastPx > 0 && lastQty > 0 && nextQty > 0) {
+            const prevCost = (tr.entry_price || lastPx) * prevQty;
+            tr.entry_price = (prevCost + lastPx * lastQty) / nextQty;
+          }
+          tr.qty = nextQty;
+          tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
+          tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
+          tr.ws_entry_fee = roundTo((tr.ws_entry_fee ?? 0) + fee, 6);
+          tr.fees = roundTo(tr.ws_entry_fee, 4);
+          tr.entry_fee = tr.fees;
+          tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
+          if (tr.entry_price && tr.decision_price) {
+            tr.entry_slip_bp = roundTo(
+              ((tr.side === "long" ? tr.entry_price - tr.decision_price : tr.decision_price - tr.entry_price) / tr.decision_price) * 10000,
+              2
+            );
+          }
+          tr.status = "open";
+          tr.order_state =
+            ex.status === "Filled" || (tr.requested_qty > 0 && nextQty >= tr.requested_qty - 1e-9)
+              ? "filled"
+              : "partially_filled";
+          tr.reconciled = true;
+          this.recordDiagnostic("order", "info", `Order ${oid || cid} ${ex.status}: filled ${tr.qty} ${sym} @ ${tr.entry_price}`, sym);
+          this.emit("trade", tr);
+          this.scheduleSave();
+          shouldSync = true;
+          if (!tr.protection_verified && !tr.sl_order_id && this.privateClient && tr.order_state === "filled") {
+            needProtection.push(tr);
+          }
+        }
+      } else if (closedSize > 0) {
+        shouldSync = true;
+      }
+    }
+    for (const pTr of needProtection) {
+      void this.ensureTradeProtection(pTr).catch(() => {});
+    }
+    if (shouldSync) this.syncAccount().catch(() => {});
+  }
+
+  handlePrivateOrder(rows: any[]): void {
+    let shouldSync = false;
+    for (const o of rows) {
+      const st = String(o.orderStatus || "");
+      const oid = String(o.orderId || "");
+      const cid = String(o.clientOrderId || "");
+      const sym = String(o.symbol || "").toUpperCase();
+
+      // If a protective SL/TP order was cancelled or expired while its trade is open, sync/repair immediately
+      if (st === "Cancelled" || st === "Rejected" || st === "Expired") {
+        const protTr = this.trades.find(
+          (t) => t.symbol === sym && t.status === "open" && ((oid && (t.sl_order_id === oid || t.tp_order_id === oid)))
+        );
+        if (protTr) {
+          if (protTr.sl_order_id === oid) protTr.sl_order_id = null;
+          if (protTr.tp_order_id === oid) protTr.tp_order_id = null;
+          protTr.protection_verified = false;
+          this.recordDiagnostic("order", "warn", `Protective order ${oid} (${sym}) ${st}; verifying position protection`, sym);
+          shouldSync = true;
+          continue;
+        }
+      }
+
+      if (st === "Filled" || st === "PartiallyFilled" || st === "Cancelled" || st === "Rejected" || st === "Expired") {
+        const tr = this.trades.find(
+          (t) =>
+            t.symbol === sym &&
+            t.sl_order_id !== oid &&
+            t.tp_order_id !== oid &&
+            ((oid && t.order_id === oid) || (cid && t.client_order_id === cid)) &&
+            (t.status === "opening" ||
+              (t.status === "open" &&
+                (t.order_state === "partially_filled" || t.order_state === "new" || t.order_state === "submitting" || t.order_state === "uncertain")))
+        );
+        if (!tr) continue;
+        if (oid && !tr.order_id) tr.order_id = oid;
+        const cumQty = Math.max(Number(o.cumExecQty || 0), tr.qty || 0);
+        if ((st === "Cancelled" || st === "Rejected" || st === "Expired") && cumQty === 0) {
+          tr.status = "unfilled";
+          tr.order_state = st.toLowerCase() as any;
+          tr.closed_ts = Date.now() / 1000;
+          tr.close_reason = st.toLowerCase();
+          tr.qty = 0;
+          tr.fees = 0;
+          tr.reconciled = true;
+          const tmr = this.makerTimers.get(tr.id);
+          if (tmr) {
+            clearTimeout(tmr);
+            this.makerTimers.delete(tr.id);
+          }
+          this.recordDiagnostic("order", st === "Rejected" ? "error" : "warn", `Order ${oid} ${st}: ${o.rejectReason || tr.symbol}`, tr.symbol);
+          this.emit("trade", tr);
+          this.scheduleSave(true);
+        } else if (cumQty > 0 && (st === "Cancelled" || st === "Expired")) {
+          // Partially filled before cancel/expiry -> lock filled quantity and ensure/verify protective orders
+          tr.status = "open";
+          tr.order_state = st.toLowerCase() as any;
+          tr.qty = cumQty;
+          if (Number(o.avgPrice) > 0) tr.entry_price = Number(o.avgPrice);
+          tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
+          tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
+          tr.reconciled = true;
+          const tmr = this.makerTimers.get(tr.id);
+          if (tmr) {
+            clearTimeout(tmr);
+            this.makerTimers.delete(tr.id);
+          }
+          this.recordDiagnostic("order", "warn", `Order ${oid} ${st} with partial fill ${cumQty}; verifying SL/TP protection`, tr.symbol);
+          this.emit("trade", tr);
+          this.scheduleSave(true);
+          if (this.privateClient && !tr.protection_verified) {
+            void this.ensureTradeProtection(tr).catch(() => {});
+          }
+          shouldSync = true;
+        }
+      }
+    }
+    if (shouldSync) this.syncAccount().catch(() => {});
   }
 
   stopPrivateStream(): void {
@@ -838,60 +1147,258 @@ export class Engine {
     return parseInstrumentFilters(this.store.state[symbol]?.instrument || {});
   }
 
+  private sideToPositionSide(side: "long" | "short", dualSide = false): "BOTH" | "LONG" | "SHORT" {
+    return dualSide ? (side === "long" ? "LONG" : "SHORT") : "BOTH";
+  }
+
+  private closingKey(symbol: string, side?: "long" | "short" | null): string {
+    return `${symbol.toUpperCase()}:${side || "*"}`;
+  }
+
+  private isClosingSide(symbol: string, side: "long" | "short"): boolean {
+    const u = symbol.toUpperCase();
+    return this.closingSymbols.has(`${u}:*`) || this.closingSymbols.has(`${u}:${side}`) || this.closingSymbols.has(u);
+  }
+
+  private matchesTradePosition(
+    t: Pick<TradeRecord, "symbol" | "side" | "position_side">,
+    pos: { symbol?: string; side?: string; positionSide?: string }
+  ): boolean {
+    if (!pos || String(pos.symbol || "").toUpperCase() !== t.symbol) return false;
+    const pSide = pos.side === "long" || pos.side === "short" ? pos.side : pos.positionSide === "LONG" ? "long" : pos.positionSide === "SHORT" ? "short" : null;
+    if (pSide && t.side !== pSide) return false;
+    if (pos.positionSide && pos.positionSide !== "BOTH" && t.position_side && t.position_side !== "BOTH") {
+      return pos.positionSide === t.position_side;
+    }
+    return true;
+  }
+
+  private positionSideCompatible(t: Pick<TradeRecord, "side" | "position_side">, row: any): boolean {
+    if (!row) return true;
+    const rPs = String(row.positionSide || "").toUpperCase();
+    if (rPs === "LONG" || rPs === "SHORT") {
+      return (t.side === "long" && rPs === "LONG") || (t.side === "short" && rPs === "SHORT");
+    }
+    const rSide = String(row.side || "");
+    if (rSide === "Buy" || rSide === "Sell") {
+      // Closing side is opposite of position side
+      return (t.side === "long" && rSide === "Sell") || (t.side === "short" && rSide === "Buy");
+    }
+    return true;
+  }
+
+  private recordEmergencyFailure(
+    entry: Omit<EmergencyFailureRecord, "id" | "ts" | "resolved">
+  ): EmergencyFailureRecord {
+    const rec: EmergencyFailureRecord = {
+      id: this.nextId.diag++,
+      ts: Date.now() / 1000,
+      ...entry,
+      error: redactSecrets(entry.error).slice(0, 400),
+      resolved: false,
+    };
+    this.emergencyFailures.unshift(rec);
+    if (this.emergencyFailures.length > 100) this.emergencyFailures.pop();
+    if (this.accountState) {
+      this.accountState.emergency_failures = this.emergencyFailures.filter((f) => !f.resolved);
+      this.emit("account", this.accountState);
+    }
+    return rec;
+  }
+
+  private resolveEmergencyFailuresForSide(symbol: string, side?: "long" | "short" | null) {
+    const u = symbol.toUpperCase();
+    let changed = false;
+    for (const f of this.emergencyFailures) {
+      if (!f.resolved && f.symbol === u && (!side || !f.side || f.side === side)) {
+        f.resolved = true;
+        changed = true;
+      }
+    }
+    if (changed && this.accountState) {
+      this.accountState.emergency_failures = this.emergencyFailures.filter((f) => !f.resolved);
+    }
+  }
+
+  private applyClosedTradeRow(t: TradeRecord, row: any, reasonFallback: string, nowSec: number) {
+    const lastPx = Number(this.store.state[t.symbol]?.ticker?.lastPrice || t.entry_price || t.decision_price);
+    t.status = "closed";
+    t.closed_ts = row?.updated_ms ? row.updated_ms / 1000 : nowSec;
+    t.exit_price = row?.exit_price || lastPx;
+    t.fees = row ? roundTo((t.entry_fee ?? t.fees ?? 0) + (row.close_fee || 0), 4) : t.fees;
+    t.exit_fills = row?.fill_count || 1;
+    t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : t.pnl_usdt ?? 0;
+    t.realized_pnl = t.pnl_usdt;
+    t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
+    t.r_mult = t.r_multiple;
+    t.close_error = null;
+    if (row && row.order_id && t.tp_order_id && row.order_id === t.tp_order_id) {
+      t.close_reason = "target";
+    } else if (row && row.order_id && t.sl_order_id && row.order_id === t.sl_order_id) {
+      t.close_reason = "stop";
+    } else if (t.tp_price && t.exit_price && Math.abs(t.exit_price - t.tp_price) / t.tp_price < 0.002) {
+      t.close_reason = "target";
+    } else if (t.sl_price && t.exit_price && Math.abs(t.exit_price - t.sl_price) / t.sl_price < 0.002) {
+      t.close_reason = "stop";
+    } else {
+      t.close_reason = reasonFallback;
+    }
+    t.reconciled = true;
+  }
+
   async reconcileWithExchange(
     wallet: { total: number; available: number; equity: number; unrealized_pnl: number; currency?: string },
     positions: any[],
     openOrders: any[],
     closedRows: any[]
   ): Promise<{ reconciledAny: boolean; discrepancies: string[] }> {
-    const posBySym = new Map<string, any>(positions.map((p: any) => [p.symbol, p]));
+    const posByKey = new Map<string, any>();
+    const posBySymList = new Map<string, any[]>();
+    for (const p of positions) {
+      const sym = String(p.symbol || "").toUpperCase();
+      const side = p.side === "long" || p.side === "short" ? p.side : p.positionSide === "LONG" ? "long" : "short";
+      posByKey.set(`${sym}:${side}`, p);
+      const list = posBySymList.get(sym) || [];
+      list.push(p);
+      posBySymList.set(sym, list);
+    }
     const openOrdersById = new Map<string, any>(openOrders.map((o: any) => [String(o.order_id || o.orderId || ""), o]));
     const now = Date.now() / 1000;
     const discrepancies: string[] = [];
     let reconciledAny = false;
 
+    const findMatchingClosedRow = (t: TradeRecord) =>
+      closedRows.find((r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id)) ||
+      closedRows.find(
+        (r: any) =>
+          String(r.symbol || "").toUpperCase() === t.symbol &&
+          this.positionSideCompatible(t, r) &&
+          r.updated_ms >= t.opened_ts * 1000 - 15_000
+      );
+
     for (const t of this.trades) {
       if (t.status !== "open" && t.status !== "opening") continue;
-      const livePos = posBySym.get(t.symbol);
+      const livePos = posByKey.get(`${t.symbol}:${t.side}`) || null;
 
       if (t.status === "opening") {
         if (livePos && livePos.size > 0) {
-          if (livePos.side !== t.side) {
-            const msg = `${t.symbol} side mismatch: local=${t.side}, exchange=${livePos.side}`;
-            discrepancies.push(msg);
-            this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
-            continue;
+          if (!t.order_id && t.client_order_id && this.privateClient && typeof this.privateClient.getOrder === "function") {
+            try {
+              const ord = await this.privateClient.getOrder(t.symbol, { clientOrderId: t.client_order_id });
+              if (ord?.order_id) t.order_id = ord.order_id;
+            } catch {
+              // Position exposure is already confirmed live; continue protecting it
+            }
           }
           t.status = "open";
+          if (!t.order_state || t.order_state === "submitting" || t.order_state === "uncertain" || t.order_state === "new") {
+            t.order_state = t.requested_qty > 0 && livePos.size < t.requested_qty - 1e-9 ? "partially_filled" : "filled";
+          }
           t.qty = livePos.size;
           if (livePos.entry_price > 0) t.entry_price = livePos.entry_price;
           t.notional = t.qty * (t.entry_price || t.decision_price);
           t.risk_usd = t.sl_price && t.entry_price ? roundTo(t.qty * Math.abs(t.entry_price - t.sl_price), 4) : t.risk_usd;
+          t.close_error = null;
           t.reconciled = true;
           reconciledAny = true;
-          this.recordDiagnostic("reconciliation", "info", `Opening trade #${t.id} ${t.symbol} confirmed open (${t.qty} @ ${t.entry_price})`, t.symbol);
+          this.recordDiagnostic("reconciliation", "info", `Opening trade #${t.id} ${t.symbol} (${t.side}) confirmed open (${t.qty} @ ${t.entry_price})`, t.symbol);
+          // Fall through to protection verification / repair below!
         } else {
-          const matchingOrd = (t.order_id && openOrdersById.get(String(t.order_id))) ||
-            openOrders.find((o: any) => o.symbol === t.symbol && t.client_order_id && o.client_order_id === t.client_order_id);
+          // Check openOrders specifically matching order_id or client_order_id (and compatible side)
+          const matchingOrd =
+            (t.order_id && openOrdersById.get(String(t.order_id))) ||
+            openOrders.find(
+              (o: any) =>
+                o.symbol === t.symbol &&
+                t.client_order_id &&
+                o.client_order_id === t.client_order_id
+            );
           if (matchingOrd) {
+            if (t.order_state === "uncertain" || t.order_state === "submitting") {
+              t.order_id = matchingOrd.order_id || t.order_id;
+              t.order_state = matchingOrd.executed_qty > 0 ? "partially_filled" : "new";
+              reconciledAny = true;
+            }
             continue; // Still resting on exchange
           }
+
+          // Uncertain or stale opening trade: check authoritative exchange order state if privateClient supports getOrder
+          const shouldLookupOrder =
+            t.order_state === "uncertain" ||
+            t.order_state === "submitting" ||
+            this.reconciliationPending ||
+            now - t.opened_ts > Math.max(8, this.s.maker_wait_s + 5);
+
+          if (shouldLookupOrder && this.privateClient && typeof this.privateClient.getOrder === "function" && (t.client_order_id || t.order_id)) {
+            try {
+              const ord = await this.privateClient.getOrder(t.symbol, {
+                orderId: t.order_id || undefined,
+                clientOrderId: t.client_order_id || undefined,
+              });
+              if (ord) {
+                t.order_id = ord.order_id || t.order_id;
+                if (ord.status === "New" || ord.status === "PartiallyFilled") {
+                  t.order_state = ord.status === "PartiallyFilled" ? "partially_filled" : "new";
+                  if (ord.executed_qty > 0) t.qty = Math.max(t.qty || 0, ord.executed_qty);
+                  reconciledAny = true;
+                  continue;
+                }
+                if (ord.executed_qty > 0) {
+                  // Order filled/partially filled and subsequently closed before reconciliation ran
+                  const closedMatch = findMatchingClosedRow(t);
+                  this.applyClosedTradeRow(t, closedMatch, "exchange", now);
+                  t.order_state = ord.status.toLowerCase() as any;
+                  reconciledAny = true;
+                  this.recordDiagnostic("reconciliation", "warn", `Recovered opening trade #${t.id} ${t.symbol} as closed (qty=${ord.executed_qty})`, t.symbol);
+                  continue;
+                }
+                // Terminal order with 0 executed qty
+                t.status = "unfilled";
+                t.order_state = ord.status.toLowerCase() as any;
+                t.closed_ts = now;
+                t.close_reason = ord.status.toLowerCase();
+                t.qty = 0;
+                t.fees = 0;
+                t.reconciled = true;
+                reconciledAny = true;
+                this.recordDiagnostic("reconciliation", "warn", `Opening trade #${t.id} ${t.symbol} resolved as unfilled (${t.close_reason})`, t.symbol);
+                continue;
+              }
+              // ord === null (-2013 Order does not exist)
+            } catch (lookupErr: any) {
+              // Lookup itself failed -> NEVER treat unavailable lookup as proof order does not exist
+              const msg = `Uncertain order lookup failed for ${t.symbol} (${t.client_order_id || t.order_id}): ${redactSecrets(String(lookupErr?.message || lookupErr))}`;
+              t.order_state = "uncertain";
+              t.reconciled = false;
+              discrepancies.push(msg);
+              this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
+              continue;
+            }
+          }
+
+          if (t.order_state === "uncertain") {
+            const msg = `Uncertain order #${t.id} ${t.symbol} (${t.client_order_id || "no-cid"}) could not be verified`;
+            discrepancies.push(msg);
+            this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
+            continue;
+          }
+
+          // Also check if another side position exists on same symbol in One-Way mode without matching side
+          const sameSymOther = posBySymList.get(t.symbol)?.[0];
+          if (sameSymOther && sameSymOther.side !== t.side && sameSymOther.positionSide === "BOTH") {
+            const msg = `${t.symbol} side mismatch: local=${t.side}, exchange=${sameSymOther.side}`;
+            discrepancies.push(msg);
+            this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
+            continue;
+          }
+
           if (now - t.opened_ts > Math.max(8, this.s.maker_wait_s + 5)) {
-            const closedMatch = closedRows.find((r: any) => r.symbol === t.symbol && r.updated_ms >= t.opened_ts * 1000 - 15_000);
+            const closedMatch = findMatchingClosedRow(t);
             if (closedMatch) {
-              t.status = "closed";
-              t.closed_ts = closedMatch.updated_ms / 1000;
-              t.exit_price = closedMatch.exit_price || t.decision_price;
-              // Keep the entry fee recorded at open; the exchange row only carries the exit leg.
-              t.fees = roundTo((t.entry_fee ?? t.fees ?? 0) + (closedMatch.close_fee || 0), 4);
-              t.exit_fills = closedMatch.fill_count || 1;
-              t.pnl_usdt = roundTo(closedMatch.closed_pnl, 4);
-              t.realized_pnl = t.pnl_usdt;
-              t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
-              t.r_mult = t.r_multiple;
-              t.close_reason = "exchange";
+              this.applyClosedTradeRow(t, closedMatch, "exchange", now);
             } else {
               t.status = "unfilled";
+              t.order_state = "cancelled";
               t.closed_ts = now;
               t.close_reason = "exchange_not_found";
               t.qty = 0;
@@ -906,52 +1413,32 @@ export class Engine {
       }
 
       if (!livePos || livePos.size <= 0) {
-        // Position no longer open on Binance: reconcile from realized closed trades — NEVER reopen
-        const byOrder = (r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id);
-        const row =
-          closedRows.find(byOrder) ||
-          closedRows.find((r: any) => r.symbol === t.symbol && r.updated_ms >= t.opened_ts * 1000 - 15_000);
-        const lastPx = Number(this.store.state[t.symbol]?.ticker?.lastPrice || t.entry_price || t.decision_price);
-        t.status = "closed";
-        t.closed_ts = row?.updated_ms ? row.updated_ms / 1000 : now;
-        t.exit_price = row?.exit_price || lastPx;
-        t.fees = row ? roundTo((t.entry_fee ?? t.fees ?? 0) + (row.close_fee || 0), 4) : t.fees;
-        t.exit_fills = row?.fill_count || 1;
-        t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : t.pnl_usdt ?? 0;
-        t.realized_pnl = t.pnl_usdt;
-        t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
-        t.r_mult = t.r_multiple;
-        if (row && row.order_id && t.tp_order_id && row.order_id === t.tp_order_id) {
-          t.close_reason = "target";
-        } else if (row && row.order_id && t.sl_order_id && row.order_id === t.sl_order_id) {
-          t.close_reason = "stop";
-        } else if (t.tp_price && t.exit_price && Math.abs(t.exit_price - t.tp_price) / t.tp_price < 0.002) {
-          t.close_reason = "target";
-        } else if (t.sl_price && t.exit_price && Math.abs(t.exit_price - t.sl_price) / t.sl_price < 0.002) {
-          t.close_reason = "stop";
-        } else {
-          t.close_reason = "exchange";
+        // Check if One-Way mode has an opposite-side position for this symbol (side mismatch rather than clean close)
+        const symPositions = posBySymList.get(t.symbol) || [];
+        const oneWayMismatch = symPositions.find((p) => p.positionSide === "BOTH" && p.side !== t.side);
+        if (oneWayMismatch) {
+          const msg = `${t.symbol} side mismatch: local=${t.side}, exchange=${oneWayMismatch.side}`;
+          discrepancies.push(msg);
+          this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
+          continue;
         }
-        t.reconciled = true;
+
+        // Position for (t.symbol, t.side) is no longer open on Binance: reconcile as closed — NEVER close opposite side
+        const row = findMatchingClosedRow(t);
+        this.applyClosedTradeRow(t, row, "exchange", now);
+        this.resolveEmergencyFailuresForSide(t.symbol, t.side);
         reconciledAny = true;
-        this.recordDiagnostic("reconciliation", "info", `Position ${t.symbol} closed on exchange (${t.close_reason}, PnL ${t.pnl_usdt} USDT)`, t.symbol);
+        this.recordDiagnostic("reconciliation", "info", `Position ${t.symbol} (${t.side}) closed on exchange (${t.close_reason}, PnL ${t.pnl_usdt} USDT)`, t.symbol);
         this.emit("event", this.recordEvent("trade", "trade_close", `Position closed (${t.close_reason}) PnL ${t.pnl_usdt} USDT`, t.symbol));
         continue;
       }
 
-      // Live position exists: compare side, qty, entry price, and protective orders
-      if (t.side !== livePos.side) {
-        const msg = `${t.symbol} side mismatch: local=${t.side}, exchange=${livePos.side}`;
-        discrepancies.push(msg);
-        this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
-        continue;
-      }
-
-      if (t.qty > 0 && Math.abs(livePos.size - t.qty) / t.qty > 0.02) {
+      // Live position exists matching (t.symbol, t.side): sync partial fill / partial close qty, entry price, and protective orders
+      if (t.qty <= 0 || Math.abs(livePos.size - t.qty) / Math.max(1e-9, t.qty) > 0.001) {
         this.recordDiagnostic(
           "reconciliation",
           "warn",
-          `${t.symbol} size adjusted from ${t.qty} to live exchange qty ${livePos.size}`,
+          `${t.symbol} (${t.side}) size adjusted from ${t.qty} to live exchange qty ${livePos.size}`,
           t.symbol
         );
         t.qty = livePos.size;
@@ -967,32 +1454,65 @@ export class Engine {
         if (this.s.exit_mode !== "managed") t.sl_price = livePos.stop_loss;
         t.sl_order_id = livePos.sl_order_id || t.sl_order_id;
         reconciledAny = true;
-        this.recordDiagnostic("reconciliation", "info", `${t.symbol} external SL update synced @ ${livePos.stop_loss}`, t.symbol);
+        this.recordDiagnostic("reconciliation", "info", `${t.symbol} (${t.side}) external SL update synced @ ${livePos.stop_loss}`, t.symbol);
       }
       if (livePos.take_profit != null && t.tp_price != null && Math.abs(livePos.take_profit - t.tp_price) / Math.max(1e-9, t.tp_price) > 0.0005) {
         t.tp_price = livePos.take_profit;
         t.tp_order_id = livePos.tp_order_id || t.tp_order_id;
         reconciledAny = true;
-        this.recordDiagnostic("reconciliation", "info", `${t.symbol} external TP update synced @ ${livePos.take_profit}`, t.symbol);
+        this.recordDiagnostic("reconciliation", "info", `${t.symbol} (${t.side}) external TP update synced @ ${livePos.take_profit}`, t.symbol);
       }
 
-      // Verify or repair missing protective SL/TP orders on exchange
-      const missingSl = (t.exchange_sl_price || t.sl_price) && !livePos.stop_loss;
-      const missingTp = t.tp_price && !livePos.take_profit;
-      if ((missingSl || missingTp) && this.privateClient && !this.closingSymbols.has(t.symbol)) {
-        const filters = this.getInstrumentFilters(t.symbol);
+      // Verify or repair missing or mis-sized protective SL/TP orders on exchange (scoped to THIS side!)
+      const needSlOrder = Boolean(t.exchange_sl_price || t.sl_price);
+      const needTpOrder = Boolean(t.tp_price);
+      const filters = this.getInstrumentFilters(t.symbol);
+      const qtyTol = Math.max(Number(filters.qtyStep || 0), livePos.size * 0.005);
+      const missingSl = needSlOrder && !livePos.stop_loss;
+      const missingTp = needTpOrder && !livePos.take_profit;
+      const badSizedSl =
+        needSlOrder &&
+        Boolean(livePos.stop_loss) &&
+        livePos.sl_close_position === false &&
+        livePos.sl_qty != null &&
+        Math.abs(livePos.sl_qty - livePos.size) > qtyTol;
+      const badSizedTp =
+        needTpOrder &&
+        Boolean(livePos.take_profit) &&
+        livePos.tp_close_position === false &&
+        livePos.tp_qty != null &&
+        Math.abs(livePos.tp_qty - livePos.size) > qtyTol;
+
+      const repairSl = missingSl || badSizedSl;
+      const repairTp = missingTp || badSizedTp;
+      if ((repairSl || repairTp) && this.privateClient && !this.isClosingSide(t.symbol, t.side)) {
         try {
-          const repaired = await this.privateClient.placeProtectiveOrders({
-            symbol: t.symbol,
-            positionSide: t.side,
-            stopLoss: missingSl ? (t.exchange_sl_price || t.sl_price) : null,
-            takeProfit: missingTp ? t.tp_price : null,
-            workingType: this.s.tpsl_trigger,
-            filters,
-            clientPrefix: `cb_rep${t.id}`,
-          });
+          const slTarget = repairSl ? (livePos.stop_loss || t.exchange_sl_price || t.sl_price) : null;
+          const tpTarget = repairTp ? (livePos.take_profit || t.tp_price) : null;
+          let repaired: { slOrder: any; tpOrder: any; verified: boolean };
+          if ((badSizedSl || badSizedTp) && typeof this.privateClient.setTradingStop === "function") {
+            repaired = await this.privateClient.setTradingStop({
+              symbol: t.symbol,
+              positionSide: t.side,
+              ...(slTarget ? { stopLoss: slTarget } : {}),
+              ...(tpTarget ? { takeProfit: tpTarget } : {}),
+              slTriggerBy: this.s.tpsl_trigger,
+              tpTriggerBy: this.s.tpsl_trigger,
+              filters,
+            });
+          } else {
+            repaired = await this.privateClient.placeProtectiveOrders({
+              symbol: t.symbol,
+              positionSide: t.side,
+              stopLoss: slTarget,
+              takeProfit: tpTarget,
+              workingType: this.s.tpsl_trigger,
+              filters,
+              clientPrefix: `cb_rep${t.id}`,
+            });
+          }
           if (!repaired.verified) {
-            const msg = `${t.symbol} missing protective ${missingSl ? "SL" : "TP"} and repair verification failed`;
+            const msg = `${t.symbol} (${t.side}) protective ${repairSl ? "SL" : "TP"} repair verification failed`;
             t.protection_verified = false;
             discrepancies.push(msg);
             this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
@@ -1001,16 +1521,29 @@ export class Engine {
             if (repaired.tpOrder?.order_id) t.tp_order_id = repaired.tpOrder.order_id;
             t.protection_verified = true;
             reconciledAny = true;
-            this.recordDiagnostic("reconciliation", "warn", `Repaired missing protective order(s) on ${t.symbol}`, t.symbol);
+            this.recordDiagnostic(
+              "reconciliation",
+              "warn",
+              `Repaired ${badSizedSl || badSizedTp ? "mis-sized" : "missing"} protective order(s) on ${t.symbol} (${t.side})`,
+              t.symbol
+            );
           }
         } catch (err: any) {
-          const msg = `${t.symbol} missing protection repair failed: ${String(err?.message || err)}`;
+          const msg = `${t.symbol} (${t.side}) protection repair failed: ${String(err?.message || err)}`;
           t.protection_verified = false;
           discrepancies.push(msg);
           this.recordDiagnostic("reconciliation", "critical", msg, t.symbol);
+          const hasExistingUnresolved = this.emergencyFailures.some(
+            (f) => !f.resolved && f.symbol === t.symbol && (!f.side || f.side === t.side)
+          );
+          if ((missingSl || badSizedSl) && !hasExistingUnresolved && typeof this.privateClient.closePositionMarket === "function") {
+            await this.emergencyCloseExposedPosition(t, "protective_order_failure", filters);
+            reconciledAny = true;
+            continue;
+          }
         }
       } else {
-        t.protection_verified = Boolean(livePos.stop_loss || this.s.exit_mode === "managed");
+        t.protection_verified = Boolean((livePos.stop_loss && !badSizedSl) || (!needSlOrder && this.s.exit_mode === "managed"));
       }
 
       t.reconciled = true;
@@ -1024,15 +1557,18 @@ export class Engine {
       }
     }
 
-    // Detect orphaned exchange positions not tracked by any open/opening local trade
+    // Detect orphaned exchange positions not tracked by any open/opening local trade (side-aware for Hedge Mode!)
     this.externalPositions = [];
     for (const pos of positions) {
-      const tracked = this.trades.some((t) => t.symbol === pos.symbol && (t.status === "open" || t.status === "opening"));
+      const tracked = this.trades.some(
+        (t) => (t.status === "open" || t.status === "opening") && this.matchesTradePosition(t, pos)
+      );
       if (tracked) continue;
       const msg = `Exchange position on ${pos.symbol} (${pos.side} ${pos.size} @ ${pos.entry_price}) is not managed by the bot`;
       this.externalPositions.push({
         symbol: pos.symbol,
         side: pos.side,
+        positionSide: pos.positionSide || (pos.side === "long" ? "LONG" : "SHORT"),
         size: pos.size,
         entry: pos.entry_price,
         mark: pos.mark_price,
@@ -1040,13 +1576,24 @@ export class Engine {
       });
       const hasStop = Boolean(pos.stop_loss);
       if (!hasStop || this.reconciliationPending) {
-        // No stop of its own, or no local record at startup: halt until it is explained.
         const critical = `Orphaned exchange position on ${pos.symbol} (${pos.side} ${pos.size} @ ${pos.entry_price})`;
         discrepancies.push(critical);
         this.recordDiagnostic("reconciliation", "critical", msg, pos.symbol);
       } else {
-        // Opened by hand and protected by its own stop: show it, never trade or manage it, keep running.
         this.recordDiagnostic("reconciliation", "warn", `${msg}; it has its own stop and will not be traded or managed`, pos.symbol);
+      }
+    }
+
+    // Never allow trading to auto-resume while emergency failures or uncertain orders remain unresolved
+    for (const f of this.emergencyFailures) {
+      if (!f.resolved) {
+        const stillLive = posByKey.has(`${f.symbol}:${f.side}`);
+        if (!stillLive && f.side) {
+          f.resolved = true;
+          reconciledAny = true;
+        } else {
+          discrepancies.push(`Unresolved emergency closure failure on ${f.symbol} (${f.side || f.position_side}): ${f.error}`);
+        }
       }
     }
 
@@ -1054,14 +1601,324 @@ export class Engine {
       this.haltTrading(`Reconciliation mismatch: ${discrepancies[0]}`, "reconciliation");
     } else if (this.reconciliationPending) {
       this.reconciliationPending = false;
-      if (this.haltedReason?.startsWith("Startup reconciliation pending")) {
+      if (this.haltedReason?.startsWith("Startup reconciliation pending") || this.haltedReason?.startsWith("Unresolved emergency closure failure")) {
         this.haltedReason = null;
+        this.riskState.halt_origin = null;
       }
       this.recordDiagnostic("reconciliation", "info", "Startup position reconciliation completed cleanly");
       this.emit("settings", {});
     }
 
     return { reconciledAny, discrepancies };
+  }
+
+  private rolloverRiskUtcDay(wallet: { equity: number; unrealized_pnl?: number } | null, nowMs = Date.now()): boolean {
+    const d = new Date(nowMs);
+    const nextKey = d.toISOString().slice(0, 10);
+    if (this.riskState.day_key === nextKey) return false;
+    const prevKey = this.riskState.day_key;
+    const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    this.riskState.day_key = nextKey;
+    this.riskState.day_start_ts = Math.floor(dayStartMs / 1000);
+    this.riskState.day_start_equity = wallet && wallet.equity > 0 ? roundTo(wallet.equity, 4) : null;
+    this.riskState.day_start_unrealized_pnl = wallet ? roundTo(Number(wallet.unrealized_pnl || 0), 4) : 0;
+    this.riskState.day_realized_pnl = 0;
+    this.riskState.day_bot_realized_pnl = 0;
+    this.riskState.day_manual_pnl = 0;
+    this.riskState.day_commissions = 0;
+    this.riskState.day_funding_fees = 0;
+    this.riskState.day_other_adjustments = 0;
+    this.riskState.day_transfers = 0;
+    this.riskState.last_income_sync_ms = null;
+    this.riskState.income_complete = false;
+    this.riskState.income_warning = null;
+
+    // Prune older ledger entries (>48h) while retaining recent dedup keys
+    const keepSinceMs = dayStartMs - 86400_000;
+    this.riskState.income_ledger = this.riskState.income_ledger.filter((r) => r.time >= keepSinceMs);
+    const keepIds = new Set(this.riskState.income_ledger.map((r) => r.id));
+    this.riskState.seen_income_ids = this.riskState.seen_income_ids.filter((id) => keepIds.has(id)).slice(-2000);
+
+    if (this.riskState.halt_origin === "daily_loss") {
+      this.haltedReason = null;
+      this.riskState.halt_origin = null;
+    }
+    this.recordDiagnostic("reconciliation", "info", `UTC day rollover ${prevKey} -> ${nextKey}: reset daily PnL baseline`);
+    this.scheduleSave();
+    return true;
+  }
+
+  private computeConsecutiveLosses(): number {
+    const closedBot = this.trades
+      .filter((t) => t.status === "closed" && t.closed_ts != null && t.pnl_usdt != null)
+      .map((t) => ({
+        tsMs: (t.closed_ts || 0) * 1000,
+        net: (t.pnl_usdt || 0) - (t.fees || 0),
+      }));
+
+    // Include manual external REALIZED_PNL close groups after/outside bot closes
+    const manualCloses: Array<{ tsMs: number; net: number }> = [];
+    const sortedManual = this.riskState.income_ledger
+      .filter((r) => r.manual && r.income_type === "REALIZED_PNL" && Math.abs(r.income) > 1e-8)
+      .sort((a, b) => a.time - b.time);
+    for (const m of sortedManual) {
+      const prev = manualCloses[manualCloses.length - 1];
+      if (prev && Math.abs(m.time - prev.tsMs) <= 2000) {
+        prev.net += m.income;
+      } else {
+        manualCloses.push({ tsMs: m.time, net: m.income });
+      }
+    }
+
+    const timeline = [...closedBot, ...manualCloses].sort((a, b) => a.tsMs - b.tsMs);
+    let streak = 0;
+    for (let i = timeline.length - 1; i >= 0; i--) {
+      if (timeline[i].net < 0) streak++;
+      else if (timeline[i].net > 0) break;
+    }
+    return streak;
+  }
+
+  async reconcileDailyAccounting(
+    wallet: { total: number; available: number; equity: number; unrealized_pnl?: number },
+    nowMs = Date.now()
+  ): Promise<{
+    dailyPnl: number;
+    drawdownPct: number;
+    consecutiveLosses: number;
+    incomeComplete: boolean;
+    warning: string | null;
+    equityDelta: number | null;
+  }> {
+    this.rolloverRiskUtcDay(wallet, nowMs);
+    const dayStartMs = this.riskState.day_start_ts * 1000;
+    const dayStartSec = this.riskState.day_start_ts;
+    const hasIncomeApi = Boolean(this.privateClient && typeof this.privateClient.getIncomeHistory === "function");
+
+    const localClosedToday = this.trades.filter(
+      (t) => t.status === "closed" && t.closed_ts != null && t.closed_ts >= dayStartSec && t.pnl_usdt != null
+    );
+    const localRealizedToday = localClosedToday.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
+    const localFeesToday = localClosedToday.reduce((a, t) => a + (t.fees || 0), 0);
+    const localNetToday = localRealizedToday - localFeesToday;
+
+    let warning: string | null = null;
+    let complete = false;
+    let manualEventsAdded = 0;
+    let newTransferDelta = 0;
+
+    if (hasIncomeApi) {
+      try {
+        const res = await this.privateClient!.getIncomeHistory({
+          startTime: dayStartMs,
+          endTime: nowMs + 60_000,
+          limit: 1000,
+        });
+        complete = Boolean(res.complete);
+        warning = res.warning || null;
+
+        const seen = new Set(this.riskState.seen_income_ids);
+        const USD_ASSETS = new Set(["USDT", "USDC", "BUSD", "FDUSD", "USD", ""]);
+        const prevBaselineExisted = this.riskState.day_start_equity != null;
+
+        for (const row of res.rows) {
+          if (row.time > 0 && row.time < dayStartMs) continue;
+          if (seen.has(row.id)) continue;
+          seen.add(row.id);
+          this.riskState.seen_income_ids.push(row.id);
+
+          const isUsd = USD_ASSETS.has(row.asset);
+          if (!isUsd && Math.abs(row.income) > 1e-8) {
+            complete = false;
+            warning = warning || `Non-USD income asset (${row.asset} ${row.income_type}) cannot be summed in USDT`;
+            this.riskState.income_ledger.push({
+              id: row.id,
+              tran_id: row.tran_id,
+              time: row.time,
+              symbol: row.symbol,
+              income_type: row.income_type,
+              income: row.income,
+              asset: row.asset,
+            });
+            continue;
+          }
+
+          let isManual = false;
+          if (row.income_type === "TRANSFER" || row.income_type === "INTERNAL_TRANSFER") {
+            this.riskState.day_transfers += row.income;
+            newTransferDelta += row.income;
+          } else if (row.income_type === "REALIZED_PNL") {
+            this.riskState.day_realized_pnl += row.income;
+            const rowSec = row.time / 1000;
+            const matchedBot = this.trades.some(
+              (t) =>
+                t.symbol === row.symbol &&
+                (t.status === "closed" || t.status === "open") &&
+                ((t.closed_ts != null && Math.abs(t.closed_ts - rowSec) <= 120) ||
+                  Math.abs(t.opened_ts - rowSec) <= 120 ||
+                  (row.trade_id && t.order_id && String(t.order_id) === String(row.trade_id)))
+            );
+            if (matchedBot) {
+              this.riskState.day_bot_realized_pnl += row.income;
+            } else {
+              isManual = true;
+              this.riskState.day_manual_pnl += row.income;
+              manualEventsAdded++;
+            }
+          } else if (row.income_type === "COMMISSION" || row.income_type === "COMMISSION_REBATE") {
+            this.riskState.day_commissions += row.income;
+          } else if (row.income_type === "FUNDING_FEE") {
+            this.riskState.day_funding_fees += row.income;
+          } else {
+            this.riskState.day_other_adjustments += row.income;
+          }
+
+          this.riskState.income_ledger.push({
+            id: row.id,
+            tran_id: row.tran_id,
+            time: row.time,
+            symbol: row.symbol,
+            income_type: row.income_type,
+            income: row.income,
+            asset: row.asset,
+            ...(isManual ? { manual: true } : {}),
+          });
+        }
+
+        if (this.riskState.seen_income_ids.length > 2000) {
+          this.riskState.seen_income_ids = this.riskState.seen_income_ids.slice(-2000);
+        }
+        if (this.riskState.income_ledger.length > 1000) {
+          this.riskState.income_ledger = this.riskState.income_ledger.slice(-1000);
+        }
+
+        // Detect missing exchange history if local closed trades occurred today yet zero REALIZED_PNL returned
+        const hasRealizedInLedger = this.riskState.income_ledger.some(
+          (r) => r.time >= dayStartMs && r.income_type === "REALIZED_PNL"
+        );
+        if (Math.abs(localRealizedToday) > 0.01 && !hasRealizedInLedger) {
+          complete = false;
+          warning = warning || "Local closed trade PnL exists today without matching exchange REALIZED_PNL income records";
+        }
+
+        // Bootstrap persistent day_start_equity on first sync of the day cleanly
+        if (!prevBaselineExisted && wallet.equity > 0) {
+          const allCashDelta =
+            this.riskState.day_realized_pnl +
+            this.riskState.day_commissions +
+            this.riskState.day_funding_fees +
+            this.riskState.day_other_adjustments +
+            this.riskState.day_transfers +
+            Number(wallet.unrealized_pnl || 0);
+          this.riskState.day_start_equity = roundTo(wallet.equity - allCashDelta, 4);
+        }
+
+        this.riskState.last_income_sync_ms = nowMs;
+      } catch (err: any) {
+        complete = false;
+        warning = `Exchange income history fetch failed: ${redactSecrets(String(err?.message || err))}`;
+      }
+    } else {
+      complete = false;
+      warning = "Exchange income endpoint unavailable; using partial local closed-trade fallback";
+      if (this.riskState.day_start_equity == null && wallet.equity > 0) {
+        this.riskState.day_start_equity = roundTo(wallet.equity - localNetToday - Number(wallet.unrealized_pnl || 0), 4);
+      }
+    }
+
+    const prevWarn = this.riskState.income_warning;
+    this.riskState.income_complete = complete;
+    this.riskState.income_warning = warning;
+
+    if (warning && warning !== prevWarn) {
+      this.recordDiagnostic("reconciliation", "warn", warning);
+    }
+    if (manualEventsAdded > 0) {
+      this.recordDiagnostic(
+        "reconciliation",
+        "info",
+        `Reconciled ${manualEventsAdded} external/manual exchange realized PnL record(s) (day manual PnL: ${roundTo(this.riskState.day_manual_pnl, 2)} USDT)`
+      );
+    }
+
+    const unrealizedPnl = Number(wallet.unrealized_pnl || 0);
+    const unrealizedDelta = unrealizedPnl - (this.riskState.day_start_unrealized_pnl || 0);
+
+    const hasSyncedIncome = hasIncomeApi && this.riskState.last_income_sync_ms != null;
+    const dailyPnl = hasSyncedIncome
+      ? this.riskState.day_realized_pnl +
+        this.riskState.day_commissions +
+        this.riskState.day_funding_fees +
+        this.riskState.day_other_adjustments +
+        unrealizedDelta
+      : localNetToday + unrealizedDelta;
+
+    const equityDelta =
+      wallet.equity > 0 && this.riskState.day_start_equity != null
+        ? roundTo(wallet.equity - this.riskState.day_start_equity - this.riskState.day_transfers, 4)
+        : null;
+
+    if (hasSyncedIncome && equityDelta != null && Math.abs(equityDelta - dailyPnl) > Math.max(5, wallet.equity * 0.01)) {
+      this.riskState.income_complete = false;
+      const gapMsg = `Equity delta (${roundTo(equityDelta, 2)}) diverges from income ledger (${roundTo(dailyPnl, 2)}); history may be incomplete`;
+      if (this.riskState.income_warning !== gapMsg) {
+        this.riskState.income_warning = gapMsg;
+        this.recordDiagnostic("reconciliation", "warn", gapMsg);
+      }
+    }
+
+    // Track peak equity (adjusted for capital transfers so withdrawals don't trigger fake drawdowns)
+    if (wallet.equity > 0) {
+      if (newTransferDelta !== 0 && this.riskState.peak_equity > 0) {
+        this.riskState.peak_equity = Math.max(0, this.riskState.peak_equity + newTransferDelta);
+      }
+      if (this.riskState.peak_equity <= 0) {
+        this.riskState.peak_equity = wallet.equity;
+      } else {
+        this.riskState.peak_equity = Math.max(this.riskState.peak_equity, wallet.equity);
+      }
+    }
+    const drawdownPct =
+      wallet.equity > 0 && this.riskState.peak_equity > 0
+        ? Math.max(0, ((this.riskState.peak_equity - wallet.equity) / this.riskState.peak_equity) * 100)
+        : 0;
+    this.riskState.max_drawdown_pct = Math.max(this.riskState.max_drawdown_pct || 0, drawdownPct);
+
+    const consecutiveLosses = this.computeConsecutiveLosses();
+    this.riskState.consecutive_losses = consecutiveLosses;
+
+    // Enforce account-wide halts cleanly
+    if (wallet.equity > 0 && dailyPnl <= -(wallet.equity * this.s.daily_loss_limit_pct) / 100 && this.riskState.halt_origin !== "daily_loss") {
+      this.haltTrading(
+        `Daily loss limit (−${this.s.daily_loss_limit_pct}%) reached (${roundTo(dailyPnl, 2)} USDT)`,
+        "halt",
+        null,
+        "daily_loss"
+      );
+    } else if (this.s.max_drawdown_pct > 0 && drawdownPct >= this.s.max_drawdown_pct && this.riskState.halt_origin !== "drawdown") {
+      this.haltTrading(
+        `Max equity drawdown (${roundTo(drawdownPct, 2)}% >= ${this.s.max_drawdown_pct}%) reached`,
+        "halt",
+        null,
+        "drawdown"
+      );
+    } else if (this.s.max_consec_losses > 0 && consecutiveLosses >= this.s.max_consec_losses && this.riskState.halt_origin !== "consec_losses") {
+      this.haltTrading(
+        `Max consecutive losing trades (${consecutiveLosses} >= ${this.s.max_consec_losses}) reached`,
+        "halt",
+        null,
+        "consec_losses"
+      );
+    }
+
+    return {
+      dailyPnl,
+      drawdownPct,
+      consecutiveLosses,
+      incomeComplete: this.riskState.income_complete,
+      warning: this.riskState.income_warning,
+      equityDelta,
+    };
   }
 
   async syncAccount(): Promise<void> {
@@ -1084,28 +1941,61 @@ export class Engine {
         this.emit("trade", { reconciled: true });
       }
 
-      const dayStart = Math.floor(Date.now() / 86400_000) * 86400;
-      const dailyPnl = this.trades
-        .filter((t) => t.closed_ts && t.closed_ts >= dayStart && t.pnl_usdt != null)
-        .reduce((a, t) => a + (t.pnl_usdt || 0) - (t.fees || 0), 0);
+      const acctRisk = await this.reconcileDailyAccounting(wallet);
+      const unrealizedDelta = Number(wallet.unrealized_pnl || 0) - (this.riskState.day_start_unrealized_pnl || 0);
 
-      // Daily loss limit halt
-      if (wallet.equity > 0 && dailyPnl <= -(wallet.equity * this.s.daily_loss_limit_pct) / 100 && !this.haltedReason) {
-        this.haltTrading(`Daily loss limit (−${this.s.daily_loss_limit_pct}%) reached (${roundTo(dailyPnl, 2)} USDT)`, "halt");
-      }
+      const uncertainOrders = this.trades
+        .filter((t) => (t.status === "opening" || t.status === "open") && t.order_state === "uncertain")
+        .map((t) => ({
+          id: t.id,
+          symbol: t.symbol,
+          side: t.side,
+          position_side: t.position_side || "BOTH",
+          client_order_id: t.client_order_id || null,
+          order_id: t.order_id || null,
+          opened_ts: t.opened_ts,
+        }));
 
       this.accountState = {
         wallet: {
           equity: wallet.equity,
           available: wallet.available,
           unrealized_pnl: wallet.unrealized_pnl ?? 0,
+          ...(wallet.initial_margin != null ? { initial_margin: wallet.initial_margin } : {}),
+          ...(wallet.maint_margin != null ? { maint_margin: wallet.maint_margin } : {}),
         },
-        daily_pnl: roundTo(dailyPnl, 2),
+        daily_pnl: roundTo(acctRisk.dailyPnl, 2),
+        daily_pnl_complete: acctRisk.incomeComplete,
+        daily_pnl_breakdown: {
+          day_key: this.riskState.day_key,
+          baseline_equity: this.riskState.day_start_equity,
+          realized_pnl: roundTo(this.riskState.day_realized_pnl, 4),
+          bot_realized_pnl: roundTo(this.riskState.day_bot_realized_pnl, 4),
+          manual_pnl: roundTo(this.riskState.day_manual_pnl, 4),
+          unrealized_pnl: roundTo(Number(wallet.unrealized_pnl || 0), 4),
+          unrealized_delta: roundTo(unrealizedDelta, 4),
+          commissions: roundTo(this.riskState.day_commissions, 4),
+          funding_fees: roundTo(this.riskState.day_funding_fees, 4),
+          other_adjustments: roundTo(this.riskState.day_other_adjustments, 4),
+          transfers: roundTo(this.riskState.day_transfers, 4),
+          equity_delta: acctRisk.equityDelta,
+          income_complete: acctRisk.incomeComplete,
+          warning: acctRisk.warning,
+          last_income_sync_ms: this.riskState.last_income_sync_ms,
+        },
+        risk: {
+          peak_equity: roundTo(this.riskState.peak_equity, 2),
+          drawdown_pct: roundTo(acctRisk.drawdownPct, 2),
+          max_drawdown_pct: roundTo(this.riskState.max_drawdown_pct, 2),
+          consecutive_losses: acctRisk.consecutiveLosses,
+          halt_origin: this.riskState.halt_origin,
+        },
         realism_adj_today: 0,
         cost_realism: this.s.cost_realism,
         positions: positions.map((p: any) => ({
           symbol: p.symbol,
           side: p.side,
+          positionSide: p.positionSide || (p.side === "long" ? "LONG" : "SHORT"),
           size: p.size,
           upnl: roundTo(p.unrealised_pnl, 2),
           entry: p.entry_price,
@@ -1114,8 +2004,12 @@ export class Engine {
           tp: p.take_profit,
           sl_order_id: p.sl_order_id || null,
           tp_order_id: p.tp_order_id || null,
+          sl_close_position: p.sl_close_position,
+          sl_qty: p.sl_qty ?? null,
         })),
         external_positions: this.externalPositions,
+        emergency_failures: this.emergencyFailures.filter((f) => !f.resolved),
+        uncertain_orders: uncertainOrders,
         open_orders: openOrders.length,
         last_sync: Date.now() / 1000,
         private_stream: this.privateStreamConnected,
@@ -1126,7 +2020,7 @@ export class Engine {
       };
       this.syncError = null;
       this.emit("account", this.accountState);
-      if (reconciledAny) this.scheduleSave();
+      this.scheduleSave(reconciledAny);
     } catch (err: any) {
       this.syncError = redactSecrets(String(err?.message || err));
       this.recordDiagnostic("exchange", "error", `Account sync failed: ${this.syncError}`);
@@ -1177,6 +2071,9 @@ export class Engine {
 
   async setModel(provider: string) {
     if (!(provider in MODELS)) throw new Error(`unknown model ${provider}`);
+    if (provider === "apple" && !appleIntelligenceAvailable()) {
+      throw new Error(appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac");
+    }
     const openTrades = this.trades.some((t) => t.status === "open" || t.status === "opening");
     if (openTrades) throw new Error("close open bot trades before switching model");
     this.s.model_provider = provider;
@@ -1297,7 +2194,8 @@ export class Engine {
       }
 
       const t0 = Date.now();
-      const { raw, latencyMs, attempts: primaryAttempts } = await this.callKairosSystemOne(state, questions);
+      const sysRes = await this.callKairosSystemOne(state, questions);
+      const { raw, latencyMs, attempts: primaryAttempts } = sysRes;
       const { parsed: origParsed, issues } = parseSystemOneResponse(raw, questions);
 
       const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
@@ -1486,8 +2384,19 @@ export class Engine {
         request_bytes: reqBytes,
         attempts: totalAttempts,
         request_id: `dec-${this.nextId.dec - 1}`,
-        usage_json: { approx_input_tokens: Math.round(reqBytes / 3.6) },
-        model_meta_json: { provider: this.s.model_provider, model_id: this.kairos.model, symmetrized },
+        usage_json: sysRes.usage || { approx_input_tokens: Math.round(reqBytes / 3.6) },
+        model_meta_json: {
+          requested_provider: sysRes.requestedProvider || this.s.model_provider,
+          actual_provider: sysRes.actualProvider || this.s.model_provider,
+          actual_model: sysRes.actualModel || this.kairos.model,
+          fallback_occurred: Boolean(sysRes.fallbackOccurred),
+          fallback_reason: sysRes.fallbackReason || null,
+          attempts: sysRes.attempts || totalAttempts || 1,
+          latency_ms: sysRes.latencyMs || latencyMs,
+          response_status: sysRes.responseStatus || "success",
+          token_usage: sysRes.usage || null,
+          symmetrized,
+        },
         decision_json: {
           reason: reasons.join(" · "),
           ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
@@ -1636,7 +2545,7 @@ export class Engine {
   private async callKairosSystemOne(
     state: Record<string, any>,
     questions: Record<string, any>,
-  ): Promise<{ raw: any; latencyMs: number; attempts: number }> {
+  ): Promise<SystemOneResult> {
     const limit = Math.max(1, this.s.kairos_concurrency || 2);
     if (this.kairosActive >= limit) {
       await new Promise<void>((resolve) => this.kairosWaiters.push(resolve));
@@ -1648,7 +2557,7 @@ export class Engine {
           this.budget.take();
         },
       });
-      return { raw: res.raw, latencyMs: res.latencyMs, attempts: res.attempts ?? 1 };
+      return res;
     } finally {
       this.kairosActive = Math.max(0, this.kairosActive - 1);
       const next = this.kairosWaiters.shift();
@@ -1674,7 +2583,7 @@ export class Engine {
 
   private async maybeMoveBreakEven(tr: TradeRecord, refPrice: number): Promise<boolean> {
     if (!this.privateClient || this.s.be_trigger_r <= 0 || tr.be_moved || !tr.entry_price || !tr.sl_price) return false;
-    if (tr.status !== "open" || this.closingSymbols.has(tr.symbol) || this.beInFlight.has(tr.id)) return false;
+    if (tr.status !== "open" || this.isClosingSide(tr.symbol, tr.side) || this.beInFlight.has(tr.id)) return false;
     const stopDist = Math.abs(tr.entry_price - tr.sl_price);
     const favMove = tr.side === "long" ? refPrice - tr.entry_price : tr.entry_price - refPrice;
     if (stopDist <= 0 || favMove / stopDist < this.s.be_trigger_r) return false;
@@ -1714,6 +2623,237 @@ export class Engine {
     }
   }
 
+  private async ensureTradeProtection(tr: TradeRecord): Promise<boolean> {
+    if (!this.privateClient || tr.status !== "open" || tr.protection_verified || this.isClosingSide(tr.symbol, tr.side)) {
+      return false;
+    }
+    if (this.protectionInFlight.has(tr.id)) return false;
+    this.protectionInFlight.add(tr.id);
+    try {
+      const filters = this.getInstrumentFilters(tr.symbol);
+      const positions = await this.privateClient.getPositions(true);
+      const livePos = positions.find((p: any) => this.matchesTradePosition(tr, p));
+      if (!livePos || livePos.size <= 0) {
+        await this.syncAccount().catch(() => {});
+        return false;
+      }
+      tr.qty = livePos.size;
+      if (livePos.entry_price > 0) tr.entry_price = livePos.entry_price;
+      tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
+
+      const qtyTol = Math.max(Number(filters.qtyStep || 0), livePos.size * 0.005);
+      const needSlOrder = Boolean(tr.exchange_sl_price || tr.sl_price);
+      const needTpOrder = Boolean(tr.tp_price);
+      const missingSl = needSlOrder && !livePos.stop_loss;
+      const missingTp = needTpOrder && !livePos.take_profit;
+      const badSizedSl =
+        needSlOrder &&
+        Boolean(livePos.stop_loss) &&
+        livePos.sl_close_position === false &&
+        livePos.sl_qty != null &&
+        Math.abs(livePos.sl_qty - livePos.size) > qtyTol;
+      const badSizedTp =
+        needTpOrder &&
+        Boolean(livePos.take_profit) &&
+        livePos.tp_close_position === false &&
+        livePos.tp_qty != null &&
+        Math.abs(livePos.tp_qty - livePos.size) > qtyTol;
+      const needSl = missingSl || badSizedSl;
+      const needTp = missingTp || badSizedTp;
+      if (!needSl && !needTp) {
+        tr.sl_order_id = livePos.sl_order_id || tr.sl_order_id;
+        tr.tp_order_id = livePos.tp_order_id || tr.tp_order_id;
+        tr.protection_verified = true;
+        this.scheduleSave();
+        this.emit("trade", tr);
+        return true;
+      }
+
+      try {
+        const slTarget = needSl ? (livePos.stop_loss || tr.exchange_sl_price || tr.sl_price) : null;
+        const tpTarget = needTp ? (livePos.take_profit || tr.tp_price) : null;
+        let prot: { slOrder: any; tpOrder: any; verified: boolean };
+        if ((badSizedSl || badSizedTp) && typeof this.privateClient.setTradingStop === "function") {
+          prot = await this.privateClient.setTradingStop({
+            symbol: tr.symbol,
+            positionSide: tr.side,
+            ...(slTarget ? { stopLoss: slTarget } : {}),
+            ...(tpTarget ? { takeProfit: tpTarget } : {}),
+            slTriggerBy: this.s.tpsl_trigger,
+            tpTriggerBy: this.s.tpsl_trigger,
+            filters,
+          });
+        } else {
+          prot = await this.privateClient.placeProtectiveOrders({
+            symbol: tr.symbol,
+            positionSide: tr.side,
+            stopLoss: slTarget,
+            takeProfit: tpTarget,
+            workingType: this.s.tpsl_trigger,
+            filters,
+            clientPrefix: `cb_sp${tr.id}`,
+          });
+        }
+        tr.sl_order_id = prot.slOrder?.order_id || tr.sl_order_id;
+        tr.tp_order_id = prot.tpOrder?.order_id || tr.tp_order_id;
+        tr.protection_verified = prot.verified;
+        if (!prot.verified) {
+          throw new Error("Protective SL/TP orders missing from openOrders after placement");
+        }
+        this.scheduleSave(true);
+        this.emit("trade", tr);
+        return true;
+      } catch (protErr: any) {
+        const msg = `Protective SL/TP failed on ${tr.symbol} (${tr.side}): ${String(protErr?.message || protErr)}; triggering emergency closure`;
+        this.recordDiagnostic("order", "critical", msg, tr.symbol);
+        this.emit("event", this.recordEvent("error", "protection_fail", msg, tr.symbol));
+        await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
+        return false;
+      }
+    } finally {
+      this.protectionInFlight.delete(tr.id);
+    }
+  }
+
+  private async emergencyCloseExposedPosition(
+    tr: TradeRecord,
+    context: EmergencyFailureRecord["context"],
+    filters?: InstrumentFilters
+  ): Promise<{ closed: boolean; remainingSize: number; error: string | null }> {
+    if (!this.privateClient) {
+      return { closed: false, remainingSize: tr.qty || 0, error: "No private client configured" };
+    }
+    const instFilters = filters || this.getInstrumentFilters(tr.symbol);
+    const lockKey = this.closingKey(tr.symbol, tr.side);
+    this.closingSymbols.add(lockKey);
+
+    const mTimer = this.makerTimers.get(tr.id);
+    if (mTimer) {
+      clearTimeout(mTimer);
+      this.makerTimers.delete(tr.id);
+    }
+
+    let remainingSize = tr.qty || 0;
+    let errMsg: string | null = null;
+    let closeRes: Awaited<ReturnType<BinancePrivateClient["closePositionMarket"]>> | null = null;
+
+    try {
+      // Cancel any active resting entry order on this trade first so further fills cannot open behind the close
+      if (tr.order_id && typeof this.privateClient.cancelOrder === "function" && (tr.status === "opening" || tr.order_state === "new" || tr.order_state === "partially_filled")) {
+        await this.privateClient.cancelOrder(tr.symbol, tr.order_id).catch(() => null);
+      }
+
+      closeRes = await this.privateClient.closePositionMarket(
+        tr.symbol,
+        instFilters,
+        generateClientOrderId(`cb_emg${tr.id}`),
+        {
+          preferredSide: tr.side,
+          positionSide: tr.position_side,
+          preserveStopsIfPartial: true,
+        }
+      );
+
+      // Independent post-close exchange exposure verification scoped to (symbol, side)
+      const verifyPositions = await this.privateClient.getPositions(false);
+      const stillOpen = verifyPositions.find((p: any) => this.matchesTradePosition(tr, p));
+      remainingSize = stillOpen ? Number(stillOpen.size || 0) : closeRes?.remainingSize ?? 0;
+
+      if (!closeRes.closed || remainingSize > 0) {
+        errMsg =
+          remainingSize > 0
+            ? `Emergency closure incomplete on ${tr.symbol} (${tr.side}): remaining exposure ${remainingSize}`
+            : `Emergency closure on ${tr.symbol} (${tr.side}) could not confirm closed position`;
+      }
+    } catch (err: any) {
+      errMsg = redactSecrets(String(err?.message || err));
+      // Best-effort check of actual remaining exposure even after close/verify threw
+      try {
+        const checkPos = await this.privateClient.getPositions(false);
+        const stillOpen = checkPos.find((p: any) => this.matchesTradePosition(tr, p));
+        remainingSize = stillOpen ? Number(stillOpen.size || 0) : tr.qty || 0;
+      } catch {
+        remainingSize = Math.max(tr.qty || 0, tr.requested_qty || 0);
+      }
+    } finally {
+      this.closingSymbols.delete(lockKey);
+    }
+
+    if (errMsg) {
+      tr.status = "open";
+      if (remainingSize > 0) tr.qty = remainingSize;
+      tr.notional = (tr.qty || 0) * (tr.entry_price || tr.decision_price);
+      tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo((tr.qty || 0) * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
+      tr.protection_verified = false;
+      tr.close_error = errMsg;
+      tr.reconciled = false;
+
+      this.recordEmergencyFailure({
+        symbol: tr.symbol,
+        side: tr.side,
+        position_side: tr.position_side || this.sideToPositionSide(tr.side, false),
+        context,
+        remaining_size: remainingSize,
+        error: errMsg,
+      });
+      this.emit("trade", tr);
+      this.haltTrading(
+        `Emergency closure failed on ${tr.symbol} (${tr.side}): ${errMsg}`,
+        "halt",
+        tr.symbol
+      );
+      this.scheduleSave(true);
+      await this.syncAccount().catch(() => {});
+      return { closed: false, remainingSize, error: errMsg };
+    }
+
+    // Verified 0 remaining exposure on exchange
+    const closedRows = typeof this.privateClient.getClosedPnl === "function"
+      ? await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => [])
+      : [];
+    const row =
+      closedRows.find((r: any) => closeRes?.order?.order_id && r.order_id === closeRes.order.order_id) ||
+      closedRows.find(
+        (r: any) =>
+          String(r.symbol || "").toUpperCase() === tr.symbol &&
+          this.positionSideCompatible(tr, r) &&
+          r.updated_ms >= tr.opened_ts * 1000 - 15_000
+      );
+    const exitPx =
+      (closeRes?.order?.avg_price && closeRes.order.avg_price > 0 ? closeRes.order.avg_price : 0) ||
+      row?.exit_price ||
+      closeRes?.prevPosition?.mark_price ||
+      tr.entry_price ||
+      tr.decision_price;
+
+    if (tr.qty <= 0 && closeRes?.prevPosition?.size) {
+      tr.qty = closeRes.prevPosition.size;
+      tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
+    }
+    tr.status = "closed";
+    tr.closed_ts = Date.now() / 1000;
+    tr.close_reason = "unverified_protection";
+    tr.emergency_closed = true;
+    tr.close_error = null;
+    tr.exit_price = exitPx;
+    tr.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(closeRes?.prevPosition?.unrealised_pnl || 0, 4);
+    tr.realized_pnl = tr.pnl_usdt;
+    tr.fees = row
+      ? roundTo((tr.entry_fee ?? tr.fees ?? 0) + (row.close_fee || 0), 4)
+      : roundTo((tr.entry_fee ?? tr.fees ?? 0) + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
+    tr.r_multiple = tr.risk_usd > 0 ? roundTo((tr.pnl_usdt - tr.fees) / tr.risk_usd, 3) : null;
+    tr.r_mult = tr.r_multiple;
+    tr.exit_fills = row?.fill_count || 1;
+    tr.reconciled = true;
+    this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
+    this.validationEpoch++;
+    this.emit("trade", tr);
+    this.emit("event", this.recordEvent("warn", "emergency_close", `Emergency closed ${tr.symbol} (${tr.side}) after protection failure`, tr.symbol));
+    this.scheduleSave(true);
+    await this.syncAccount().catch(() => {});
+    return { closed: true, remainingSize: 0, error: null };
+  }
+
   private async executeSignal(dec: DecisionRecord): Promise<void> {
     const prev = this.execChain;
     let release!: () => void;
@@ -1729,54 +2869,180 @@ export class Engine {
   }
 
   private async executeSignalUnlocked(dec: DecisionRecord): Promise<void> {
-    if (!this.privateClient || dec.action === "flat" || this.haltedReason || this.reconciliationPending) return;
+    if (!this.privateClient || dec.action === "flat" || !this.s.trading_enabled || this.haltedReason || this.reconciliationPending) return;
+    if (this.emergencyFailures.some((f) => !f.resolved)) return;
+    if (this.trades.some((t) => (t.status === "opening" || t.status === "open") && t.order_state === "uncertain")) return;
+
     const st = this.store.state[dec.symbol];
     let provisionalTr: TradeRecord | null = null;
     const removeProvisionalIfUntouched = () => {
-      if (provisionalTr && provisionalTr.status === "opening" && provisionalTr.qty === 0) {
+      if (provisionalTr && provisionalTr.status === "opening" && provisionalTr.qty === 0 && provisionalTr.order_state !== "uncertain") {
         const idx = this.trades.indexOf(provisionalTr);
         if (idx >= 0) this.trades.splice(idx, 1);
       }
     };
+    const rejectSignal = (kind: string, reason: string) => {
+      this.recordDiagnostic("order", "warn", `Rejected ${dec.symbol} ${dec.action}: ${reason}`, dec.symbol);
+      this.emit("event", this.recordEvent("warn", kind, `Rejected ${dec.symbol}: ${reason}`, dec.symbol));
+    };
+
     try {
-      const [wallet, positions, openOrders] = await Promise.all([
-        this.privateClient.getWalletBalance(),
-        this.privateClient.getPositions(false),
-        this.privateClient.getOpenOrders(dec.symbol).catch(() => []),
-      ]);
-      if (positions.some((p: any) => p.symbol === dec.symbol)) return;
-      if (openOrders.some((o: any) => o.symbol === dec.symbol && !o.reduce_only && !o.close_position)) return;
-      if (this.trades.some((t) => t.symbol === dec.symbol && (t.status === "open" || t.status === "opening"))) return;
-      if (positions.length >= this.s.max_positions) return;
-      const sameSide = positions.filter((p: any) => p.side === dec.action).length;
-      if (sameSide >= this.s.max_same_side) return;
+      // 1. Queued signal expiration & timestamp validation immediately prior to execution
+      const nowSec = Date.now() / 1000;
+      if (!Number.isFinite(dec.ts) || dec.ts <= 0 || dec.ts > nowSec + 15) {
+        rejectSignal("stale_signal", `invalid signal timestamp (${dec.ts})`);
+        return;
+      }
+      const expiresAt = Number(dec.decision_json?.expires_at || 0);
+      if (expiresAt > 0 && nowSec > expiresAt) {
+        rejectSignal("stale_signal", `signal expired ${(nowSec - expiresAt).toFixed(1)}s ago`);
+        return;
+      }
+      const signalAge = nowSec - dec.ts;
+      if (this.s.signal_max_age_s > 0 && signalAge > this.s.signal_max_age_s) {
+        rejectSignal("stale_signal", `signal age ${signalAge.toFixed(1)}s > max ${this.s.signal_max_age_s}s`);
+        return;
+      }
 
       if (this.s.venue === "binance-testnet") {
         await this.feed.pollVenueTicker(dec.symbol).catch(() => {});
       }
 
-      // Liquidity & venue safety gates
+      const bboPre = await this.getVenueBbo(dec.symbol, false);
+      const bboMidPre = bboPre.bid1 > 0 && bboPre.ask1 > 0 ? (bboPre.bid1 + bboPre.ask1) / 2 : 0;
+
+      // 2. Market data freshness, live spread & price drift validation (post-mutex!)
+      const hasMarketContext = Boolean(
+        this.store.ws_messages > 0 ||
+        (st && (st.ticker_ts > 0 || st.testnet_ticker_ts > 0 || st.book_ts > 0 || Object.keys(st.ticker || {}).length > 0 || st.bids.length > 0)) ||
+        dec.state_json != null
+      );
+      if (hasMarketContext) {
+        const fresh = st?.freshnessSummary(nowSec);
+        if (!fresh || fresh.ticker_age_s == null || fresh.ticker_age_s > 45) {
+          rejectSignal("stale_signal", `stale market ticker (${fresh?.ticker_age_s ?? "missing"}s)`);
+          return;
+        }
+        if (this.s.entry_mode === "maker" && fresh.book_age_s != null && fresh.book_age_s > Math.max(45, this.s.signal_max_age_s)) {
+          rejectSignal("stale_signal", `stale orderbook (${fresh.book_age_s}s)`);
+          return;
+        }
+      }
+
       const tn = st?.testnet_ticker;
-      const mainPx = Number(st?.ticker?.lastPrice || dec.price);
+      const mainPx = Number(st?.ticker?.lastPrice || 0);
+      const livePx = Number(tn?.lastPrice || mainPx || bboMidPre || 0);
+      if (livePx > 0 && dec.price > 0 && this.s.max_signal_drift_bp > 0) {
+        const driftBp = Math.abs((livePx / dec.price - 1) * 10000);
+        if (driftBp > this.s.max_signal_drift_bp) {
+          rejectSignal("stale_signal", `price drifted ${driftBp.toFixed(1)}bp > max ${this.s.max_signal_drift_bp}bp`);
+          return;
+        }
+      }
+
+      if (st?.bids?.length && st?.asks?.length && st.bids[0][0] > 0 && st.asks[0][0] > 0) {
+        const bookMid = (st.bids[0][0] + st.asks[0][0]) / 2;
+        if (bookMid > 0) {
+          const bookSpr = ((st.asks[0][0] - st.bids[0][0]) / bookMid) * 10000;
+          if (bookSpr > this.s.max_spread_bp) {
+            rejectSignal("gate_skip", `orderbook spread ${bookSpr.toFixed(1)}bp > ${this.s.max_spread_bp}bp`);
+            return;
+          }
+        }
+      }
       if (tn?.bid1Price && tn?.ask1Price) {
         const mid = (Number(tn.bid1Price) + Number(tn.ask1Price)) / 2;
         if (mid > 0) {
           const spr = ((Number(tn.ask1Price) - Number(tn.bid1Price)) / mid) * 10000;
           if (spr > this.s.max_testnet_spread_bp) {
-            this.recordDiagnostic("order", "warn", `Skipped ${dec.symbol}: venue spread ${spr.toFixed(1)}bp > ${this.s.max_testnet_spread_bp}bp`, dec.symbol);
-            this.emit("event", this.recordEvent("warn", "gate_skip", `Skipped ${dec.symbol}: venue spread ${spr.toFixed(1)}bp > ${this.s.max_testnet_spread_bp}bp`, dec.symbol));
+            rejectSignal("gate_skip", `venue spread ${spr.toFixed(1)}bp > ${this.s.max_testnet_spread_bp}bp`);
             return;
           }
         }
       }
-      if (tn?.lastPrice && mainPx > 0) {
-        const divBp = Math.abs((Number(tn.lastPrice) / mainPx - 1) * 10000);
+      const divRefPx = mainPx > 0 ? mainPx : dec.price;
+      if (tn?.lastPrice && divRefPx > 0) {
+        const divBp = Math.abs((Number(tn.lastPrice) / divRefPx - 1) * 10000);
         if (divBp > this.s.max_venue_divergence_bp) {
-          this.recordDiagnostic("order", "warn", `Skipped ${dec.symbol}: venue divergence ${divBp.toFixed(1)}bp > ${this.s.max_venue_divergence_bp}bp`, dec.symbol);
-          this.emit("event", this.recordEvent("warn", "gate_skip", `Skipped ${dec.symbol}: venue divergence ${divBp.toFixed(1)}bp > ${this.s.max_venue_divergence_bp}bp`, dec.symbol));
+          rejectSignal("gate_skip", `venue divergence ${divBp.toFixed(1)}bp > ${this.s.max_venue_divergence_bp}bp`);
           return;
         }
       }
+
+      // 3. Fetch authoritative live account, exposure & bracket state inside mutex
+      const [wallet, positions, openOrders, dualSide, bracketInfo] = await Promise.all([
+        this.privateClient.getWalletBalance(),
+        this.privateClient.getPositions(false),
+        this.privateClient.getOpenOrders(dec.symbol).catch(() => []),
+        this.privateClient.getDualSidePosition?.().catch(() => false) ?? Promise.resolve(false),
+        typeof this.privateClient.getSymbolLeverageBracket === "function"
+          ? this.privateClient.getSymbolLeverageBracket(dec.symbol, this.s.max_notional_usdt).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!wallet || !Number.isFinite(wallet.equity) || wallet.equity <= 0) {
+        rejectSignal("gate_skip", `non-positive account equity (${wallet?.equity ?? 0})`);
+        return;
+      }
+
+      // Re-evaluate daily loss, drawdown, and consecutive-loss limits BEFORE sizing/submission
+      const acctRisk = await this.reconcileDailyAccounting(wallet);
+      if (this.haltedReason || !this.s.trading_enabled) {
+        rejectSignal("trading_halt", this.haltedReason || "trading halted by risk gate");
+        return;
+      }
+
+      const positionSide = this.sideToPositionSide(dec.action, dualSide);
+
+      // Mode-aware conflict guard: in Hedge Mode allow simultaneous LONG + SHORT, only block same-side duplicate
+      const hasPosConflict = dualSide
+        ? positions.some((p: any) => p.symbol === dec.symbol && p.side === dec.action)
+        : positions.some((p: any) => p.symbol === dec.symbol);
+      if (hasPosConflict) return;
+
+      const hasOpenOrdConflict = openOrders.some((o: any) => {
+        if (o.symbol !== dec.symbol || o.reduce_only || o.close_position) return false;
+        if (!dualSide) return true;
+        const oPs = String(o.positionSide || "").toUpperCase();
+        if (oPs === "LONG" || oPs === "SHORT") return oPs === positionSide;
+        const ordSide = o.side === "Buy" ? "long" : o.side === "Sell" ? "short" : null;
+        return !ordSide || ordSide === dec.action;
+      });
+      if (hasOpenOrdConflict) return;
+
+      const hasLocalConflict = dualSide
+        ? this.trades.some((t) => t.symbol === dec.symbol && t.side === dec.action && (t.status === "open" || t.status === "opening"))
+        : this.trades.some((t) => t.symbol === dec.symbol && (t.status === "open" || t.status === "opening"));
+      if (hasLocalConflict) return;
+
+      if (positions.length >= this.s.max_positions) {
+        rejectSignal("gate_skip", `max positions reached (${positions.length}/${this.s.max_positions})`);
+        return;
+      }
+      const sameSide = positions.filter((p: any) => p.side === dec.action).length;
+      if (sameSide >= this.s.max_same_side) {
+        rejectSignal("gate_skip", `max same-side positions reached (${sameSide}/${this.s.max_same_side})`);
+        return;
+      }
+
+      // Check maximum leverage ceiling (config max_leverage vs exchange bracket ceiling)
+      const bracketMaxLev = bracketInfo?.maxLeverage && bracketInfo.maxLeverage > 0 ? bracketInfo.maxLeverage : null;
+      if (bracketMaxLev != null && this.s.max_leverage > bracketMaxLev) {
+        rejectSignal("gate_skip", `configured leverage ${this.s.max_leverage}x exceeds exchange symbol cap ${bracketMaxLev}x`);
+        return;
+      }
+      const effectiveLeverage = Math.max(1, Math.min(20, this.s.max_leverage, bracketMaxLev ?? this.s.max_leverage));
+
+      // Check per-symbol gross exposure cap across active exchange legs + opening orders
+      const liveSymNotional = positions
+        .filter((p: any) => String(p.symbol || "").toUpperCase() === dec.symbol)
+        .reduce((acc: number, p: any) => acc + Math.abs(Number(p.notional || p.size * p.mark_price || 0)), 0);
+      const openingSymNotional = this.trades
+        .filter((t) => t.symbol === dec.symbol && t.status === "opening")
+        .reduce((acc, t) => acc + Math.abs(Number(t.notional || (t.requested_qty || 0) * (t.entry_price || t.decision_price || 0))), 0);
+      const currentSymNotional = liveSymNotional + openingSymNotional;
+      const symbolCap = this.s.max_symbol_exposure_usdt > 0 ? this.s.max_symbol_exposure_usdt : Infinity;
+      const remainingSymbolRoom = Math.max(0, symbolCap - currentSymNotional);
 
       // Position sizing (+ optional dynamic risk scaling & drawdown throttle)
       let riskPct = dec.decision_json.exploration ? this.s.explore_risk_pct : this.s.risk_per_trade_pct;
@@ -1786,7 +3052,7 @@ export class Engine {
         const corrScale = sameSide > 0 ? 1 / (1 + sameSide * 0.25) : 1;
         riskPct *= evScale * corrScale;
 
-        // Drawdown throttle: halve risk when current run drawdown exceeds dd_throttle_pct
+        // Drawdown throttle: halve risk when reconciled drawdown OR run drawdown exceeds dd_throttle_pct
         if (this.s.dd_throttle_pct > 0 && wallet.equity > 0) {
           let cum = 0, peak = 0, curDd = 0;
           const runClosed = this.trades
@@ -1798,7 +3064,8 @@ export class Engine {
             curDd = peak - cum;
           }
           const peakEq = Math.max(wallet.equity, wallet.equity + curDd);
-          const ddPct = (curDd / Math.max(1, peakEq)) * 100;
+          const runDdPct = (curDd / Math.max(1, peakEq)) * 100;
+          const ddPct = Math.max(runDdPct, acctRisk.drawdownPct);
           if (ddPct >= this.s.dd_throttle_pct) {
             riskPct *= 0.5;
             this.emit("event", this.recordEvent("warn", "dd_throttle", `${dec.symbol}: drawdown ${ddPct.toFixed(1)}% >= ${this.s.dd_throttle_pct}%, risk halved`, dec.symbol));
@@ -1809,64 +3076,137 @@ export class Engine {
       const openRiskUsd = this.trades
         .filter((t) => t.status === "open" || t.status === "opening")
         .reduce((a, t) => a + (t.risk_usd || 0), 0);
+      const maxOpenRiskUsd = (wallet.equity * this.s.max_open_risk_pct) / 100;
       const riskUsd = (wallet.equity * riskPct) / 100;
-      if (wallet.equity > 0 && openRiskUsd + riskUsd > (wallet.equity * this.s.max_open_risk_pct) / 100) {
-        this.emit("event", this.recordEvent("warn", "gate_skip", `Skipped ${dec.symbol}: open risk cap (${this.s.max_open_risk_pct}%) reached`, dec.symbol));
+      if (openRiskUsd + riskUsd > maxOpenRiskUsd) {
+        rejectSignal("gate_skip", `open risk cap (${this.s.max_open_risk_pct}%) reached`);
         return;
       }
 
       const filters = this.getInstrumentFilters(dec.symbol);
       const slFrac = dec.sl_bp / 10000;
       const tpFrac = dec.tp_bp / 10000;
-      const maxNotional = Math.min(this.s.max_notional_usdt, wallet.equity * this.s.max_leverage);
+      if (!Number.isFinite(slFrac) || slFrac <= 0 || !Number.isFinite(tpFrac) || tpFrac <= 0) {
+        rejectSignal("gate_skip", `invalid bracket distances sl=${dec.sl_bp}bp tp=${dec.tp_bp}bp`);
+        return;
+      }
+
+      const maxLevNotional = Math.min(
+        wallet.equity * effectiveLeverage,
+        bracketInfo?.notionalCap && bracketInfo.notionalCap > 0 ? bracketInfo.notionalCap : Infinity
+      );
+      const feeRateEst = ((this.s.entry_mode === "maker" ? this.s.maker_fee_bp : this.s.taker_fee_bp) + this.s.taker_fee_bp) / 10000;
+      const maxMarginNotional = Math.max(0, wallet.available) / (1 / effectiveLeverage + feeRateEst);
+      const maxNotional = Math.min(this.s.max_notional_usdt, maxLevNotional, remainingSymbolRoom, maxMarginNotional);
+
+      if (maxNotional < filters.minNotional) {
+        const why =
+          remainingSymbolRoom < filters.minNotional
+            ? `symbol exposure cap (${this.s.max_symbol_exposure_usdt} USDT) reached`
+            : maxMarginNotional < filters.minNotional
+              ? `insufficient available margin (${roundTo(wallet.available, 2)} USDT)`
+              : `max notional cap (${roundTo(maxNotional, 2)} < minNotional ${filters.minNotional})`;
+        rejectSignal("gate_skip", why);
+        return;
+      }
+
       let notional = Math.min(maxNotional, riskUsd / Math.max(0.0005, slFrac));
       if (notional < filters.minNotional) {
-        if (filters.minNotional <= maxNotional && openRiskUsd + filters.minNotional * slFrac <= (wallet.equity * this.s.max_open_risk_pct) / 100) {
+        if (filters.minNotional <= maxNotional && openRiskUsd + filters.minNotional * slFrac <= maxOpenRiskUsd) {
           notional = filters.minNotional;
         } else {
-          this.recordDiagnostic("order", "warn", `Skipped ${dec.symbol}: computed notional ${notional.toFixed(2)} < minNotional ${filters.minNotional}`, dec.symbol);
-          this.emit("event", this.recordEvent("warn", "gate_skip", `Skipped ${dec.symbol}: below minNotional (${filters.minNotional} USDT)`, dec.symbol));
+          rejectSignal("gate_skip", `below minNotional (${filters.minNotional} USDT)`);
           return;
         }
       }
 
-      const bbo = await this.getVenueBbo(dec.symbol, false);
-      const useMaker = this.s.entry_mode === "maker" && bbo.bid1 > 0 && bbo.ask1 > 0;
+      const useMaker = this.s.entry_mode === "maker" && bboPre.bid1 > 0 && bboPre.ask1 > 0;
       const stepStr = useMaker ? filters.qtyStep : filters.marketQtyStep;
       const minQ = useMaker ? filters.minQty : filters.marketMinQty;
       const maxQ = useMaker ? filters.maxQty : filters.marketMaxQty;
-      const rawQty = Math.min(maxQ, Math.max(minQ, notional / dec.price));
-      const qtyStr = formatStep(rawQty, stepStr, "floor");
-      const qty = Number(qtyStr);
-      if (!Number.isFinite(qty) || qty < minQ) {
-        this.recordDiagnostic("order", "warn", `Skipped ${dec.symbol}: rounded qty ${qtyStr} < minQty ${minQ}`, dec.symbol);
+      const entryRefPx = useMaker
+        ? roundStep(dec.action === "long" ? bboPre.bid1 : bboPre.ask1, filters.tickSize, "nearest")
+        : (livePx > 0 ? livePx : dec.price);
+      if (!Number.isFinite(entryRefPx) || entryRefPx <= 0) {
+        rejectSignal("gate_skip", `invalid entry reference price (${entryRefPx})`);
         return;
       }
 
-      const slPrice = roundStep(dec.action === "long" ? dec.price * (1 - slFrac) : dec.price * (1 + slFrac), filters.tickSize, "nearest");
-      const tpPrice = roundStep(dec.action === "long" ? dec.price * (1 + tpFrac) : dec.price * (1 - tpFrac), filters.tickSize, "nearest");
+      // Floor to precision step without silently exceeding maxNotional or available margin!
+      const maxQtyAllowed = Math.min(maxQ, maxNotional / entryRefPx);
+      const rawQty = Math.min(maxQtyAllowed, notional / entryRefPx);
+      let qtyStr = formatStep(rawQty, stepStr, "floor");
+      let qty = Number(qtyStr);
+      if (!Number.isFinite(qty) || qty < minQ) {
+        const minQNotional = minQ * entryRefPx;
+        if (
+          minQ <= maxQ &&
+          minQNotional <= maxNotional + 1e-6 &&
+          minQNotional >= filters.minNotional &&
+          openRiskUsd + minQNotional * slFrac <= maxOpenRiskUsd
+        ) {
+          qtyStr = formatStep(minQ, stepStr, "nearest");
+          qty = Number(qtyStr);
+        } else {
+          rejectSignal("gate_skip", `rounded qty ${qtyStr} < minQty ${minQ} within risk/margin limits`);
+          return;
+        }
+      }
+
+      const actualNotional = qty * entryRefPx;
+      if (actualNotional < filters.minNotional - 1e-6) {
+        rejectSignal("gate_skip", `actual notional ${actualNotional.toFixed(2)} < minNotional ${filters.minNotional}`);
+        return;
+      }
+      if (this.s.max_symbol_exposure_usdt > 0 && currentSymNotional + actualNotional > this.s.max_symbol_exposure_usdt + 1e-6) {
+        rejectSignal("gate_skip", `symbol exposure ${roundTo(currentSymNotional + actualNotional, 2)} > max ${this.s.max_symbol_exposure_usdt}`);
+        return;
+      }
+      const requiredInitialMargin = actualNotional / effectiveLeverage;
+      const estFeeBuffer = actualNotional * feeRateEst;
+      if (wallet.available < requiredInitialMargin + estFeeBuffer) {
+        rejectSignal(
+          "gate_skip",
+          `insufficient available margin (${roundTo(wallet.available, 2)} < required ${roundTo(requiredInitialMargin + estFeeBuffer, 2)} USDT)`
+        );
+        return;
+      }
+
+      const slPrice = roundStepNum(dec.action === "long" ? dec.price * (1 - slFrac) : dec.price * (1 + slFrac), filters.tickSize, "nearest");
+      const tpPrice = roundStepNum(dec.action === "long" ? dec.price * (1 + tpFrac) : dec.price * (1 - tpFrac), filters.tickSize, "nearest");
       const isManaged = this.s.exit_mode === "managed";
       const backstopFrac = slFrac * Math.max(1, this.s.backstop_mult);
       const exchangeSlPrice = isManaged
-        ? roundStep(dec.action === "long" ? dec.price * (1 - backstopFrac) : dec.price * (1 + backstopFrac), filters.tickSize, "nearest")
+        ? roundStepNum(dec.action === "long" ? dec.price * (1 - backstopFrac) : dec.price * (1 + backstopFrac), filters.tickSize, "nearest")
         : slPrice;
 
-      await this.privateClient.setLeverage(dec.symbol, this.s.max_leverage);
+      if (slPrice <= 0 || tpPrice <= 0 || exchangeSlPrice <= 0 || slPrice < filters.minPrice || tpPrice > filters.maxPrice) {
+        rejectSignal("gate_skip", `formatted SL/TP (${slPrice}/${tpPrice}) outside exchange price limits`);
+        return;
+      }
+      if (dec.action === "long" ? !(slPrice < entryRefPx && tpPrice > entryRefPx) : !(slPrice > entryRefPx && tpPrice < entryRefPx)) {
+        rejectSignal("gate_skip", `non-monotonic SL/entry/TP (${slPrice} / ${entryRefPx} / ${tpPrice})`);
+        return;
+      }
+
+      await this.privateClient.setLeverage(dec.symbol, effectiveLeverage);
 
       const limitPrice = useMaker
-        ? roundStep(dec.action === "long" ? bbo.bid1 : bbo.ask1, filters.tickSize, "nearest")
+        ? roundStepNum(dec.action === "long" ? bboPre.bid1 : bboPre.ask1, filters.tickSize, "nearest")
         : undefined;
       const clientOrderId = generateClientOrderId(`cb_e${dec.id}`);
       const evR = dec.action === "long" ? dec.decision_json.ev_long_r : dec.decision_json.ev_short_r;
       const openTs = Date.now() / 1000;
 
-      // Register provisional opening trade BEFORE placeOrder so concurrent WS fills never trigger false orphan halts
+      // Register AND persist provisional opening trade BEFORE placeOrder so crashes / WS races never lose clientOrderId or cause duplicate orders
       provisionalTr = {
         id: this.nextId.trade++,
         run_id: dec.run_id,
         decision_id: dec.id,
         symbol: dec.symbol,
         side: dec.action,
+        position_side: positionSide,
+        order_state: "submitting",
         mode: dec.decision_json.exploration ? "exploration" : "strict",
         status: "opening",
         entry_mode: this.s.entry_mode,
@@ -1905,44 +3245,101 @@ export class Engine {
         protection_verified: false,
       };
       this.trades.unshift(provisionalTr);
+      this.scheduleSave(true);
 
-      const orderRes = await this.privateClient.placeOrder(
-        {
-          symbol: dec.symbol,
-          side: dec.action === "long" ? "Buy" : "Sell",
-          qty: qtyStr,
-          orderType: useMaker ? "Limit" : "Market",
-          ...(useMaker ? { price: String(limitPrice), timeInForce: "PostOnly" as const } : {}),
-          refPrice: dec.price,
-          clientOrderId,
-        },
-        filters
-      );
+      let orderRes: Awaited<ReturnType<BinancePrivateClient["placeOrder"]>>;
+      try {
+        orderRes = await this.privateClient.placeOrder(
+          {
+            symbol: dec.symbol,
+            side: dec.action === "long" ? "Buy" : "Sell",
+            qty: qtyStr,
+            orderType: useMaker ? "Limit" : "Market",
+            ...(useMaker ? { price: String(limitPrice), timeInForce: "PostOnly" as const } : {}),
+            positionSide,
+            refPrice: dec.price,
+            clientOrderId,
+          },
+          filters
+        );
+      } catch (orderErr: any) {
+        const isUncertain = Boolean(orderErr?.uncertain || (orderErr instanceof BinanceError && orderErr.retryable));
+        const msg = redactSecrets(String(orderErr?.message || orderErr));
+        if (isUncertain) {
+          // NEVER delete uncertain provisional order or retry blindly: persist and halt pending exchange verification
+          provisionalTr.order_state = "uncertain";
+          provisionalTr.reconciled = false;
+          this.scheduleSave(true);
+          this.emit("trade", provisionalTr);
+          this.haltTrading(
+            `Uncertain order submission for ${dec.symbol} (${clientOrderId}): ${msg}`,
+            "order",
+            dec.symbol
+          );
+          return;
+        }
+        throw orderErr;
+      }
+
       provisionalTr.order_id = orderRes.order_id || provisionalTr.order_id || null;
 
-      if (orderRes.status === "Rejected" || ((orderRes.status === "Cancelled" || orderRes.status === "Expired") && orderRes.executed_qty <= 0)) {
+      if (orderRes.status === "Rejected" || ((orderRes.status === "Cancelled" || orderRes.status === "Expired") && orderRes.executed_qty <= 0 && provisionalTr.qty === 0)) {
         removeProvisionalIfUntouched();
+        this.scheduleSave(true);
         this.recordDiagnostic("order", "warn", `Entry ${orderRes.status} for ${dec.symbol} (${clientOrderId})`, dec.symbol);
         this.emit("event", this.recordEvent("warn", "order_rejected", `Entry ${dec.symbol} ${orderRes.status}`, dec.symbol));
         return;
       }
 
-      const hasImmediateFill = orderRes.executed_qty > 0;
-      const isResting = useMaker && (orderRes.status === "New" || orderRes.status === "PartiallyFilled");
+      const hasImmediateFill = orderRes.executed_qty > 0 || provisionalTr.qty > 0;
+      const isCancelledWithPartial = (orderRes.status === "Cancelled" || orderRes.status === "Expired") && hasImmediateFill;
+      const isResting = useMaker && !isCancelledWithPartial && (orderRes.status === "New" || orderRes.status === "PartiallyFilled");
 
       if (!isResting && !hasImmediateFill) {
-        // Check live position in case exchange filled asynchronously
-        const liveAfter = (await this.privateClient.getPositions(false)).find((p: any) => p.symbol === dec.symbol);
+        // Check live position scoped by side in case exchange filled asynchronously
+        const liveAfter = (await this.privateClient.getPositions(false)).find((p: any) =>
+          this.matchesTradePosition(provisionalTr!, p)
+        );
         if (!liveAfter || liveAfter.size <= 0) {
           removeProvisionalIfUntouched();
+          this.scheduleSave(true);
           this.recordDiagnostic("order", "warn", `Order ${orderRes.order_id} (${dec.symbol}) left status=${orderRes.status} with 0 fill`, dec.symbol);
           return;
         }
       }
 
-      let slOrderId: string | null = null;
-      let tpOrderId: string | null = null;
-      let protectionVerified = false;
+      const filledAtSec = Date.now() / 1000;
+      const wsFilledQty = provisionalTr.qty > 0 ? provisionalTr.qty : 0;
+      const execQty = Math.max(orderRes.executed_qty || 0, wsFilledQty);
+      const resolvedQty = execQty > 0 ? execQty : (!isResting ? qty : 0);
+      const fillRef = (orderRes.avg_price > 0 ? orderRes.avg_price : wsFilledQty > 0 && provisionalTr.entry_price ? provisionalTr.entry_price : limitPrice) ?? dec.price;
+
+      const tr = provisionalTr;
+      tr.status = isResting && resolvedQty === 0 ? "opening" : "open";
+      tr.order_state =
+        orderRes.status === "Filled" || (resolvedQty >= qty - 1e-9 && !isResting)
+          ? "filled"
+          : isCancelledWithPartial
+            ? (orderRes.status.toLowerCase() as any)
+            : orderRes.status === "PartiallyFilled" || (isResting && resolvedQty > 0)
+              ? "partially_filled"
+              : "new";
+      tr.opened_ts = filledAtSec;
+      tr.entry_price = fillRef;
+      tr.qty = resolvedQty;
+      tr.notional = resolvedQty * fillRef;
+      tr.risk_usd = roundTo((resolvedQty > 0 ? resolvedQty : qty) * Math.abs(fillRef - slPrice), 4);
+      tr.horizon_ts = filledAtSec + dec.horizon_min * 60;
+      if (tr.ws_entry_fee == null && (hasImmediateFill || !isResting)) {
+        const feeQty = orderRes.executed_qty > 0 ? orderRes.executed_qty : resolvedQty;
+        tr.fees = roundTo(feeQty * fillRef * ((useMaker ? this.s.maker_fee_bp : this.s.taker_fee_bp) / 10000), 4);
+      }
+      tr.entry_fee = tr.fees;
+      tr.entry_slip_bp = roundTo(((dec.action === "long" ? fillRef - dec.price : dec.price - fillRef) / dec.price) * 10000, 2);
+
+      let slOrderId: string | null = tr.sl_order_id || null;
+      let tpOrderId: string | null = tr.tp_order_id || null;
+      let protectionVerified = Boolean(tr.protection_verified);
 
       if (!isResting || hasImmediateFill) {
         // Position exists now (full fill, partial fill, or market fill): place and VERIFY exchange SL/TP immediately
@@ -1963,44 +3360,14 @@ export class Engine {
             throw new Error("Protective SL/TP orders missing from openOrders after placement");
           }
         } catch (protErr: any) {
-          const msg = `Protective SL/TP failed on ${dec.symbol} (${String(protErr?.message || protErr)}); closing exposed position`;
+          const msg = `Protective SL/TP failed on ${dec.symbol} (${dec.action}): ${String(protErr?.message || protErr)}; closing exposed position`;
           this.recordDiagnostic("order", "critical", msg, dec.symbol);
           this.emit("event", this.recordEvent("error", "protection_fail", msg, dec.symbol));
-          if (!isResting) {
-            const emg = await this.privateClient.closePositionMarket(dec.symbol, filters).catch((e) => ({ closed: false, error: e }));
-            if ((emg as any).closed) {
-              const idx = this.trades.indexOf(provisionalTr);
-              if (idx >= 0) this.trades.splice(idx, 1);
-            } else {
-              provisionalTr.status = "open";
-              provisionalTr.qty = orderRes.executed_qty > 0 ? orderRes.executed_qty : qty;
-              provisionalTr.protection_verified = false;
-              this.haltTrading(`Unprotected open position on ${dec.symbol} after SL/TP failure and emergency close failed`, "halt", dec.symbol);
-            }
-            return;
-          }
+          await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
+          return;
         }
       }
 
-      const nowSec = Date.now() / 1000;
-      const wsFilledQty = provisionalTr.status === "open" && provisionalTr.qty > 0 ? provisionalTr.qty : 0;
-      const execQty = orderRes.executed_qty > 0 ? orderRes.executed_qty : wsFilledQty > 0 ? wsFilledQty : qty;
-      const fillRef = (orderRes.avg_price > 0 ? orderRes.avg_price : wsFilledQty > 0 && provisionalTr.entry_price ? provisionalTr.entry_price : limitPrice) ?? dec.price;
-      const tr = provisionalTr;
-      tr.status = isResting && wsFilledQty === 0 ? "opening" : "open";
-      tr.opened_ts = nowSec;
-      tr.entry_price = fillRef;
-      tr.qty = execQty;
-      tr.notional = execQty * fillRef;
-      tr.risk_usd = roundTo(execQty * Math.abs(fillRef - slPrice), 4);
-      tr.horizon_ts = nowSec + dec.horizon_min * 60;
-      if (hasImmediateFill) {
-        tr.fees = roundTo(orderRes.executed_qty * fillRef * ((useMaker ? this.s.maker_fee_bp : this.s.taker_fee_bp) / 10000), 4);
-      } else if (!isResting && tr.fees === 0) {
-        tr.fees = roundTo(execQty * fillRef * (this.s.taker_fee_bp / 10000), 4);
-      }
-      tr.entry_fee = tr.fees;
-      tr.entry_slip_bp = roundTo(((dec.action === "long" ? fillRef - dec.price : dec.price - fillRef) / dec.price) * 10000, 2);
       tr.sl_order_id = slOrderId;
       tr.tp_order_id = tpOrderId;
       tr.reconciled = !isResting;
@@ -2011,10 +3378,10 @@ export class Engine {
       this.recordDiagnostic(
         "order",
         "info",
-        `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} qty=${execQty} @ ${fillRef} (prot=${protectionVerified})`,
+        `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} qty=${resolvedQty} @ ${fillRef} (prot=${protectionVerified})`,
         dec.symbol
       );
-      this.emit("event", this.recordEvent("trade", "trade_open", `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} (${execQty}) @ ${fillRef}`, dec.symbol));
+      this.emit("event", this.recordEvent("trade", "trade_open", `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} (${resolvedQty}) @ ${fillRef}`, dec.symbol));
 
       if (isResting) {
         this.watchMakerFill(tr);
@@ -2023,6 +3390,7 @@ export class Engine {
       await this.syncAccount();
     } catch (err: any) {
       removeProvisionalIfUntouched();
+      this.scheduleSave(true);
       const msg = redactSecrets(String(err?.message || err));
       this.recordDiagnostic("order", "error", `${dec.symbol} order failed: ${msg}`, dec.symbol);
       this.emit("event", this.recordEvent("error", "order_error", `${dec.symbol}: ${msg}`, dec.symbol));
@@ -2044,11 +3412,21 @@ export class Engine {
       });
     };
     const tick = async () => {
-      if (tr.status !== "opening" || !this.privateClient) return;
+      const stillPendingFill =
+        tr.status === "opening" ||
+        (tr.status === "open" && (tr.order_state === "partially_filled" || tr.order_state === "new"));
+      if (!stillPendingFill || !this.privateClient) {
+        this.makerTimers.delete(tr.id);
+        return;
+      }
+      if (tr.order_state === "filled" || tr.order_state === "cancelled" || tr.order_state === "expired") {
+        finish();
+        return;
+      }
       let filled = false;
       try {
         const positions = await this.privateClient.getPositions(false);
-        filled = positions.some((p: any) => p.symbol === tr.symbol && p.size > 0);
+        filled = positions.some((p: any) => this.matchesTradePosition(tr, p) && p.size >= tr.requested_qty - 1e-9);
       } catch {
         // network hiccup: try again on the next tick
       }
@@ -2062,49 +3440,78 @@ export class Engine {
   }
 
   private async reconcileMakerEntry(tr: TradeRecord) {
-    if (!this.privateClient || tr.status !== "opening") return;
+    const stillActive =
+      tr.status === "opening" ||
+      (tr.status === "open" && (tr.order_state === "partially_filled" || tr.order_state === "new"));
+    if (!this.privateClient || !stillActive || this.makerReconciling.has(tr.id)) return;
+    this.makerReconciling.add(tr.id);
     const filters = this.getInstrumentFilters(tr.symbol);
     try {
-      if (tr.order_id) {
-        await this.privateClient.cancelOrder(tr.symbol, tr.order_id).catch(() => null);
-      } else {
-        await this.privateClient.cancelAll(tr.symbol).catch(() => null);
+      let cancelRes: Awaited<ReturnType<BinancePrivateClient["cancelOrder"]>> = null;
+      if (tr.order_id && typeof this.privateClient.cancelOrder === "function") {
+        cancelRes = await this.privateClient.cancelOrder(tr.symbol, tr.order_id).catch(() => null);
+      } else if (!tr.order_id && tr.client_order_id && typeof this.privateClient.getOrder === "function") {
+        const found = await this.privateClient.getOrder(tr.symbol, { clientOrderId: tr.client_order_id }).catch(() => null);
+        if (found?.order_id && typeof this.privateClient.cancelOrder === "function") {
+          tr.order_id = found.order_id;
+          cancelRes = await this.privateClient.cancelOrder(tr.symbol, found.order_id).catch(() => null);
+        }
       }
+
       const positions = await this.privateClient.getPositions(true);
-      const livePos = positions.find((p: any) => p.symbol === tr.symbol);
+      const livePos = positions.find((p: any) => this.matchesTradePosition(tr, p));
+      const knownFillQty = Math.max(livePos?.size || 0, cancelRes?.executed_qty || 0, tr.qty || 0);
+
       if (livePos && livePos.size > 0) {
         tr.status = "open";
         tr.qty = livePos.size;
-        tr.entry_price = livePos.entry_price || tr.entry_price;
+        tr.order_state =
+          tr.requested_qty > 0 && tr.qty >= tr.requested_qty - 1e-9
+            ? "filled"
+            : cancelRes?.status === "Cancelled" || cancelRes?.status === "Expired"
+              ? (cancelRes.status.toLowerCase() as any)
+              : "partially_filled";
+        tr.entry_price = livePos.entry_price || (cancelRes?.avg_price && cancelRes.avg_price > 0 ? cancelRes.avg_price : tr.entry_price);
         tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
         tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
-        if (!tr.fees) {
+        if (tr.ws_entry_fee == null && !tr.fees) {
           tr.fees = roundTo(tr.notional * (this.s.maker_fee_bp / 10000), 4);
         }
         tr.entry_fee = tr.fees;
-        tr.entry_wait_ms = this.s.maker_wait_s * 1000;
+        tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
         tr.reconciled = true;
-        if (!livePos.stop_loss || !livePos.take_profit) {
-          const prot = await this.privateClient.placeProtectiveOrders({
-            symbol: tr.symbol,
-            positionSide: tr.side,
-            stopLoss: tr.exchange_sl_price || tr.sl_price,
-            takeProfit: tr.tp_price,
-            workingType: this.s.tpsl_trigger,
-            filters,
-            clientPrefix: `cb_mp${tr.id}`,
-          });
-          tr.sl_order_id = prot.slOrder?.order_id || tr.sl_order_id;
-          tr.tp_order_id = prot.tpOrder?.order_id || tr.tp_order_id;
-          tr.protection_verified = prot.verified;
-          if (!prot.verified) {
-            this.haltTrading(`Maker fill on ${tr.symbol} lacks verified exchange SL/TP`, "order", tr.symbol);
+        if (!livePos.stop_loss || (tr.tp_price && !livePos.take_profit)) {
+          try {
+            const prot = await this.privateClient.placeProtectiveOrders({
+              symbol: tr.symbol,
+              positionSide: tr.side,
+              stopLoss: tr.exchange_sl_price || tr.sl_price,
+              takeProfit: tr.tp_price,
+              workingType: this.s.tpsl_trigger,
+              filters,
+              clientPrefix: `cb_mp${tr.id}`,
+            });
+            tr.sl_order_id = prot.slOrder?.order_id || tr.sl_order_id;
+            tr.tp_order_id = prot.tpOrder?.order_id || tr.tp_order_id;
+            tr.protection_verified = prot.verified;
+            if (!prot.verified) {
+              throw new Error("Protective SL/TP orders missing from openOrders after maker fill");
+            }
+          } catch (protErr: any) {
+            const msg = `Maker fill protective SL/TP failed on ${tr.symbol} (${tr.side}): ${String(protErr?.message || protErr)}`;
+            this.recordDiagnostic("order", "critical", msg, tr.symbol);
+            await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
+            return;
           }
         } else {
           tr.protection_verified = true;
         }
         this.emit("trade", tr);
-        this.scheduleSave();
+        this.scheduleSave(true);
+      } else if (knownFillQty > 0) {
+        // Order had fills and was already closed externally before reconciliation ran
+        await this.syncAccount();
+        return;
       } else if (this.s.maker_fallback_taker && tr.ev_r != null && tr.ev_r >= this.s.min_edge_r) {
         const { bid1, ask1 } = await this.getVenueBbo(tr.symbol, true);
         const mid = bid1 && ask1 ? (bid1 + ask1) / 2 : 0;
@@ -2120,14 +3527,18 @@ export class Engine {
               orderType: "Limit",
               price: String(capPx),
               timeInForce: "IOC",
+              positionSide: tr.position_side,
               refPrice: capPx,
               clientOrderId: generateClientOrderId(`cb_fb${tr.decision_id || tr.id}`),
             },
             filters
           );
-          const afterPos = (await this.privateClient.getPositions(true)).find((p: any) => p.symbol === tr.symbol);
+          const afterPos = (await this.privateClient.getPositions(true)).find((p: any) =>
+            this.matchesTradePosition(tr, p)
+          );
           if (afterPos && afterPos.size > 0) {
             tr.status = "open";
+            tr.order_state = afterPos.size >= tr.requested_qty - 1e-9 ? "filled" : "partially_filled";
             tr.entry_mode = "taker_fallback";
             tr.order_id = fbRes.order_id || tr.order_id;
             tr.qty = afterPos.size;
@@ -2135,50 +3546,44 @@ export class Engine {
             tr.entry_price = fillPx;
             tr.notional = tr.qty * fillPx;
             tr.risk_usd = tr.sl_price ? roundTo(tr.qty * Math.abs(fillPx - tr.sl_price), 4) : tr.risk_usd;
-            tr.fees = roundTo(tr.notional * (this.s.taker_fee_bp / 10000), 4);
+            if (tr.ws_entry_fee == null) {
+              tr.fees = roundTo(tr.notional * (this.s.taker_fee_bp / 10000), 4);
+            }
             tr.entry_wait_ms = this.s.maker_wait_s * 1000;
             tr.entry_slip_bp = roundTo(((tr.side === "long" ? fillPx - tr.decision_price : tr.decision_price - fillPx) / tr.decision_price) * 10000, 2);
             tr.entry_fee = tr.fees;
             tr.reconciled = true;
-            const prot = await this.privateClient.placeProtectiveOrders({
-              symbol: tr.symbol,
-              positionSide: tr.side,
-              stopLoss: tr.exchange_sl_price || tr.sl_price,
-              takeProfit: tr.tp_price,
-              workingType: this.s.tpsl_trigger,
-              filters,
-              clientPrefix: `cb_fp${tr.id}`,
-            });
-            tr.sl_order_id = prot.slOrder?.order_id || null;
-            tr.tp_order_id = prot.tpOrder?.order_id || null;
-            tr.protection_verified = prot.verified;
-            if (!prot.verified) {
-              const emg = await this.privateClient
-                .closePositionMarket(tr.symbol, filters, undefined, tr.side)
-                .catch(() => ({ closed: false, remainingSize: tr.qty }));
-              if (emg.closed) {
-                tr.status = "closed";
-                tr.closed_ts = Date.now() / 1000;
-                tr.close_reason = "unverified_protection";
-                tr.reconciled = true;
-                this.validationEpoch++;
-                this.emit("trade", tr);
-                this.emit("event", this.recordEvent("error", "order_error", `IOC fallback ${tr.symbol} closed immediately: SL/TP verification failed`, tr.symbol));
-                this.scheduleSave();
-                await this.syncAccount();
-                return;
+            try {
+              const prot = await this.privateClient.placeProtectiveOrders({
+                symbol: tr.symbol,
+                positionSide: tr.side,
+                stopLoss: tr.exchange_sl_price || tr.sl_price,
+                takeProfit: tr.tp_price,
+                workingType: this.s.tpsl_trigger,
+                filters,
+                clientPrefix: `cb_fp${tr.id}`,
+              });
+              tr.sl_order_id = prot.slOrder?.order_id || null;
+              tr.tp_order_id = prot.tpOrder?.order_id || null;
+              tr.protection_verified = prot.verified;
+              if (!prot.verified) {
+                throw new Error("IOC fallback protective orders missing from openOrders");
               }
-              this.haltTrading(`IOC fallback fill on ${tr.symbol} could not verify SL/TP`, "order", tr.symbol);
+            } catch (protErr: any) {
+              this.recordDiagnostic("order", "critical", `IOC fallback SL/TP failed on ${tr.symbol} (${tr.side}): ${String(protErr?.message || protErr)}`, tr.symbol);
+              await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
+              return;
             }
             this.validationEpoch++;
             this.emit("trade", tr);
             this.emit("event", this.recordEvent("trade", "maker_fallback", `Maker timeout → IOC filled ${tr.symbol} (${tr.qty}) @ ${fillPx}`, tr.symbol));
-            this.scheduleSave();
+            this.scheduleSave(true);
             await this.syncAccount();
             return;
           }
         }
         tr.status = "unfilled";
+        tr.order_state = "expired";
         tr.closed_ts = Date.now() / 1000;
         tr.close_reason = "maker_timeout";
         tr.entry_wait_ms = this.s.maker_wait_s * 1000;
@@ -2186,9 +3591,10 @@ export class Engine {
         tr.fees = 0;
         tr.reconciled = true;
         this.emit("trade", tr);
-        this.scheduleSave();
+        this.scheduleSave(true);
       } else {
         tr.status = "unfilled";
+        tr.order_state = "expired";
         tr.closed_ts = Date.now() / 1000;
         tr.close_reason = "maker_timeout";
         tr.entry_wait_ms = this.s.maker_wait_s * 1000;
@@ -2196,7 +3602,7 @@ export class Engine {
         tr.fees = 0;
         tr.reconciled = true;
         this.emit("trade", tr);
-        this.scheduleSave();
+        this.scheduleSave(true);
       }
       await this.syncAccount();
     } catch (err: any) {
@@ -2204,6 +3610,8 @@ export class Engine {
       this.recordDiagnostic("order", "error", `Maker entry reconciliation failed for ${tr.symbol}: ${msg}`, tr.symbol);
       tr.reconciled = false;
       await this.syncAccount().catch(() => {});
+    } finally {
+      this.makerReconciling.delete(tr.id);
     }
   }
 
@@ -2214,7 +3622,7 @@ export class Engine {
       const now = Date.now() / 1000;
       for (const tr of this.trades) {
         if (tr.status !== "open") continue;
-        if (this.closingSymbols.has(tr.symbol)) continue;
+        if (this.isClosingSide(tr.symbol, tr.side)) continue;
         const st = this.store.state[tr.symbol];
         if (!st) continue;
         const trigPx =
@@ -2246,11 +3654,12 @@ export class Engine {
   }
 
   private async managedClose(tr: TradeRecord, reason: "stop" | "time_exit"): Promise<boolean> {
-    if (!this.privateClient || this.closingSymbols.has(tr.symbol)) return false;
-    this.closingSymbols.add(tr.symbol);
+    const lockKey = this.closingKey(tr.symbol, tr.side);
+    if (!this.privateClient || this.isClosingSide(tr.symbol, tr.side)) return false;
+    this.closingSymbols.add(lockKey);
     try {
       const positions = await this.privateClient.getPositions(false);
-      const pos = positions.find((p: any) => p.symbol === tr.symbol && p.side === tr.side) || positions.find((p: any) => p.symbol === tr.symbol);
+      const pos = positions.find((p: any) => this.matchesTradePosition(tr, p));
       if (!pos || pos.size <= 0) {
         await this.syncAccount();
         return false;
@@ -2296,23 +3705,41 @@ export class Engine {
           if (chaseRes?.order_id) exitOrderIds.push(chaseRes.order_id);
           fills++;
           await new Promise((r) => setTimeout(r, 250));
-          const updated = (await this.privateClient.getPositions(false)).find((p: any) => p.symbol === tr.symbol && p.side === pos.side);
+          const updated = (await this.privateClient.getPositions(false)).find((p: any) =>
+            this.matchesTradePosition(tr, p)
+          );
           remQty = updated?.size || 0;
           if (remQty <= 0) break;
         }
       }
 
       if (remQty > 0) {
-        const clsRes = await this.privateClient.closePositionMarket(tr.symbol, filters, generateClientOrderId(`cb_mk${tr.id}`), pos.side);
+        const clsRes = await this.privateClient.closePositionMarket(
+          tr.symbol,
+          filters,
+          generateClientOrderId(`cb_mk${tr.id}`),
+          { preferredSide: pos.side, positionSide: pos.positionSide, preserveStopsIfPartial: true }
+        );
         if (clsRes.order?.order_id) exitOrderIds.push(clsRes.order.order_id);
         fills++;
         remQty = clsRes.remainingSize;
       }
 
       if (remQty > 0) {
+        const msg = `Incomplete managed exit on ${tr.symbol} (${tr.side}): remaining qty ${remQty}`;
         tr.qty = remQty;
-        this.recordDiagnostic("order", "critical", `Managed exit left remaining qty=${remQty} on ${tr.symbol}`, tr.symbol);
-        this.haltTrading(`Incomplete position exit on ${tr.symbol}: remaining qty ${remQty}`, "order", tr.symbol);
+        tr.close_error = msg;
+        this.recordEmergencyFailure({
+          symbol: tr.symbol,
+          side: tr.side,
+          position_side: tr.position_side || pos.positionSide || "BOTH",
+          context: "managed_exit",
+          remaining_size: remQty,
+          error: msg,
+        });
+        this.recordDiagnostic("order", "critical", msg, tr.symbol);
+        this.haltTrading(msg, "order", tr.symbol);
+        this.scheduleSave(true);
         return false;
       }
 
@@ -2328,16 +3755,19 @@ export class Engine {
         }
       }
       const closedRows = await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => []);
-      // Match the exit by order id first; time is only a fallback (two trades on one symbol overlap in time).
+      // Match the exit by order id first; time + side compatibility is fallback.
       const row =
         closedRows.find((r: any) => exitOrderIds.includes(String(r.order_id))) ||
-        closedRows.find((r: any) => r.updated_ms >= tr.opened_ts * 1000 - 15_000);
+        closedRows.find(
+          (r: any) => this.positionSideCompatible(tr, r) && r.updated_ms >= tr.opened_ts * 1000 - 15_000
+        );
 
       const exitPx = row?.exit_price || Number(this.store.state[tr.symbol]?.ticker?.lastPrice || pos.mark_price);
       const refExit = reason === "stop" && tr.sl_price ? tr.sl_price : pos.mark_price || exitPx;
       tr.status = "closed";
       tr.closed_ts = Date.now() / 1000;
       tr.close_reason = reason;
+      tr.close_error = null;
       tr.exit_price = exitPx;
       tr.exit_fills = fills || row?.fill_count || 1;
       tr.reconciled = true;
@@ -2351,6 +3781,7 @@ export class Engine {
         : roundTo((tr.entry_fee ?? tr.fees) + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
       tr.r_multiple = tr.risk_usd > 0 ? roundTo((tr.pnl_usdt - tr.fees) / tr.risk_usd, 3) : null;
       tr.r_mult = tr.r_multiple;
+      this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
 
       this.validationEpoch++;
       this.emit("trade", tr);
@@ -2360,95 +3791,274 @@ export class Engine {
       return true;
     } catch (err: any) {
       const msg = redactSecrets(String(err?.message || err));
+      tr.close_error = msg;
       this.recordDiagnostic("order", "error", `Managed exit failed on ${tr.symbol}: ${msg}`, tr.symbol);
       this.emit("event", this.recordEvent("error", "managed_exit_err", `${tr.symbol}: ${msg}`, tr.symbol));
       return false;
     } finally {
-      this.closingSymbols.delete(tr.symbol);
+      this.closingSymbols.delete(lockKey);
     }
   }
 
-  async closePosition(symbol: string, reason = "manual"): Promise<boolean> {
+  async closePosition(
+    symbol: string,
+    reason = "manual",
+    opts: { side?: "long" | "short"; positionSide?: "BOTH" | "LONG" | "SHORT" } = {}
+  ): Promise<boolean> {
     if (!this.privateClient) return false;
     const upper = symbol.toUpperCase();
-    const filters = this.getInstrumentFilters(upper);
-    const res = await this.privateClient.closePositionMarket(upper, filters, generateClientOrderId("cb_man"));
-    if (!res.prevPosition) {
-      await this.syncAccount();
-      return false;
+    const targetSide =
+      opts.side ||
+      (opts.positionSide === "LONG" ? "long" : opts.positionSide === "SHORT" ? "short" : undefined);
+    const lockKey = this.closingKey(upper, targetSide);
+    if (this.closingSymbols.has(lockKey)) {
+      throw new BinanceValidationError(`Close already in progress for ${upper}${targetSide ? ` (${targetSide})` : ""}`);
     }
-    if (!res.closed && res.remainingSize > 0) {
-      this.recordDiagnostic("order", "critical", `Manual close of ${upper} incomplete: remaining size ${res.remainingSize}`, upper);
+    this.closingSymbols.add(lockKey);
+    const filters = this.getInstrumentFilters(upper);
+    try {
+      const res = await this.privateClient.closePositionMarket(
+        upper,
+        filters,
+        generateClientOrderId("cb_man"),
+        targetSide || opts.positionSide
+          ? { preferredSide: targetSide, positionSide: opts.positionSide, preserveStopsIfPartial: true }
+          : { preserveStopsIfPartial: true }
+      );
+      if (!res.prevPosition) {
+        await this.syncAccount();
+        return false;
+      }
+
+      const pos = res.prevPosition;
+      const closedSide: "long" | "short" | undefined =
+        pos.side || (pos.positionSide === "LONG" ? "long" : pos.positionSide === "SHORT" ? "short" : targetSide);
+      const matchesTargetTrade = (t: TradeRecord) =>
+        t.symbol === upper &&
+        (t.status === "open" || t.status === "opening") &&
+        (!closedSide || t.side === closedSide) &&
+        (!opts.positionSide || opts.positionSide === "BOTH" || !t.position_side || t.position_side === "BOTH" || t.position_side === opts.positionSide);
+
+      // Independent post-close verification against exchange positions
+      let rem = res.remainingSize;
+      try {
+        const after = await this.privateClient.getPositions(false);
+        const remPos = after.find(
+          (p: any) =>
+            String(p.symbol || "").toUpperCase() === upper &&
+            (!closedSide || p.side === closedSide) &&
+            (!pos.positionSide || pos.positionSide === "BOTH" || !p.positionSide || p.positionSide === "BOTH" || p.positionSide === pos.positionSide)
+        );
+        if (remPos) rem = Math.max(rem, Number(remPos.size || 0));
+      } catch (verifyErr: any) {
+        const msg = `Post-close exposure verification failed for ${upper} (${closedSide || "any"}): ${redactSecrets(String(verifyErr?.message || verifyErr))}`;
+        this.recordEmergencyFailure({
+          symbol: upper,
+          side: closedSide || null,
+          position_side: pos.positionSide || (closedSide ? this.sideToPositionSide(closedSide, true) : "BOTH"),
+          context: reason === "manual" ? "manual_close" : "emergency_close",
+          remaining_size: res.remainingSize || pos.size || 0,
+          error: msg,
+        });
+        for (const t of this.trades) {
+          if (matchesTargetTrade(t)) t.close_error = msg;
+        }
+        this.haltTrading(msg, "order", upper);
+        this.scheduleSave(true);
+        return false;
+      }
+
+      if (!res.closed || rem > 0) {
+        const msg = `Close of ${upper}${closedSide ? ` (${closedSide})` : ""} incomplete: remaining size ${rem}`;
+        this.recordDiagnostic("order", "critical", msg, upper);
+        for (const t of this.trades) {
+          if (matchesTargetTrade(t)) {
+            t.qty = rem;
+            t.notional = rem * (t.entry_price || t.decision_price);
+            t.risk_usd = t.sl_price && t.entry_price ? roundTo(rem * Math.abs(t.entry_price - t.sl_price), 4) : t.risk_usd;
+            t.close_error = msg;
+          }
+        }
+        if (reason !== "manual") {
+          this.recordEmergencyFailure({
+            symbol: upper,
+            side: closedSide || null,
+            position_side: pos.positionSide || (closedSide ? this.sideToPositionSide(closedSide, true) : "BOTH"),
+            context: "kill_switch",
+            remaining_size: rem,
+            error: msg,
+          });
+        }
+        this.scheduleSave(true);
+        await this.syncAccount();
+        return false;
+      }
+
+      const closedRows = await this.privateClient.getClosedPnl(upper, 20).catch(() => []);
+      const row =
+        closedRows.find((r: any) => res.order?.order_id && r.order_id === res.order.order_id) ||
+        closedRows.find(
+          (r: any) =>
+            String(r.symbol || "").toUpperCase() === upper &&
+            (!closedSide || !r.positionSide || r.positionSide === "BOTH" || r.positionSide === (closedSide === "long" ? "LONG" : "SHORT"))
+        );
+      const exitPx = res.order?.avg_price && res.order.avg_price > 0 ? res.order.avg_price : row?.exit_price || pos.mark_price;
       for (const t of this.trades) {
-        if (t.symbol === upper && (t.status === "open" || t.status === "opening")) {
-          t.qty = res.remainingSize;
+        if (matchesTargetTrade(t)) {
+          const timer = this.makerTimers.get(t.id);
+          if (timer) {
+            clearTimeout(timer);
+            this.makerTimers.delete(t.id);
+          }
+          t.status = "closed";
+          t.closed_ts = Date.now() / 1000;
+          t.close_reason = reason;
+          t.close_error = null;
+          t.exit_price = exitPx;
+          t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
+          t.realized_pnl = t.pnl_usdt;
+          t.fees = row
+            ? roundTo((t.entry_fee ?? 0) + (row.close_fee || 0), 4)
+            : roundTo((t.entry_fee ?? t.fees) + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+          t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
+          t.r_mult = t.r_multiple;
+          t.exit_fills = row?.fill_count || 1;
+          t.reconciled = true;
         }
       }
+      if (closedSide) {
+        this.resolveEmergencyFailuresForSide(upper, closedSide);
+      }
+      this.validationEpoch++;
+      this.emit("trade", { symbol: upper, side: closedSide, reason });
+      this.emit("event", this.recordEvent("trade", "trade_close", `Closed ${upper}${closedSide ? ` (${closedSide})` : ""} (${reason})`, upper));
       this.scheduleSave(true);
       await this.syncAccount();
-      return false;
-    }
-
-    const pos = res.prevPosition;
-    const closedRows = await this.privateClient.getClosedPnl(upper, 20).catch(() => []);
-    const row = closedRows.find((r: any) => r.order_id === res.order?.order_id) || closedRows[0];
-    const exitPx = res.order?.avg_price && res.order.avg_price > 0 ? res.order.avg_price : row?.exit_price || pos.mark_price;
-    for (const t of this.trades) {
-      if (t.symbol === upper && (t.status === "open" || t.status === "opening")) {
-        t.status = "closed";
-        t.closed_ts = Date.now() / 1000;
-        t.close_reason = reason;
-        t.exit_price = exitPx;
-        t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
-        t.realized_pnl = t.pnl_usdt;
-        t.fees = row
-          ? roundTo((t.entry_fee ?? 0) + (row.close_fee || 0), 4)
-          : roundTo((t.entry_fee ?? t.fees) + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-        t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
-        t.r_mult = t.r_multiple;
-        t.exit_fills = row?.fill_count || 1;
-        t.reconciled = true;
+      return true;
+    } catch (err: any) {
+      if (!(err instanceof BinanceValidationError)) {
+        const msg = redactSecrets(String(err?.message || err));
+        this.recordEmergencyFailure({
+          symbol: upper,
+          side: targetSide || null,
+          position_side: opts.positionSide || (targetSide ? this.sideToPositionSide(targetSide, true) : "BOTH"),
+          context: reason === "manual" ? "manual_close" : "kill_switch",
+          remaining_size: 0,
+          error: msg,
+        });
+        for (const t of this.trades) {
+          if (
+            t.symbol === upper &&
+            (t.status === "open" || t.status === "opening") &&
+            (!targetSide || t.side === targetSide)
+          ) {
+            t.close_error = msg;
+          }
+        }
+        this.scheduleSave(true);
       }
+      throw err;
+    } finally {
+      this.closingSymbols.delete(lockKey);
     }
-    this.validationEpoch++;
-    this.emit("trade", { symbol: upper, reason });
-    this.emit("event", this.recordEvent("trade", "trade_close", `Closed ${upper} (${reason})`, upper));
-    this.scheduleSave(true);
-    await this.syncAccount();
-    return true;
   }
 
-  async killAll(reason = "dashboard kill switch"): Promise<void> {
+  async killAll(reason = "dashboard kill switch"): Promise<KillResult> {
+    // Immediately block all new entries and pending maker fallback/entry timers before awaiting exchange calls
     this.s.trading_enabled = false;
+    this.haltedReason = `Kill switch active: ${redactSecrets(reason)}`;
+    for (const timer of this.makerTimers.values()) clearTimeout(timer);
+    this.makerTimers.clear();
+    this.emit("settings", {});
+
     const failures: string[] = [];
+    let cancelledOrders = 0;
+    let closedPositions = 0;
+    let remainingPos: any[] = [];
+    let verifiedPositions = !this.privateClient;
+
     if (this.privateClient) {
       try {
-        await this.privateClient.cancelAll();
+        const cRes = await this.privateClient.cancelAll();
+        cancelledOrders = cRes?.cancelledSymbols?.length ?? 0;
       } catch (err: any) {
-        failures.push(`cancelAll: ${String(err?.message || err)}`);
+        failures.push(`cancelAll: ${redactSecrets(String(err?.message || err))}`);
       }
+
+      let positions: any[] = [];
       try {
-        const positions = await this.privateClient.getPositions(false);
-        for (const p of positions) {
-          const ok = await this.closePosition(p.symbol, reason);
-          if (!ok) failures.push(`${p.symbol} close failed or partial`);
+        positions = await this.privateClient.getPositions(false);
+      } catch (err: any) {
+        failures.push(`getPositions: ${redactSecrets(String(err?.message || err))}`);
+      }
+
+      for (const p of positions) {
+        try {
+          const ok = await this.closePosition(p.symbol, reason, {
+            side: p.side,
+            positionSide: p.positionSide,
+          });
+          if (ok) {
+            closedPositions++;
+          } else {
+            failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""} close failed or partial`);
+          }
+        } catch (err: any) {
+          failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""}: ${redactSecrets(String(err?.message || err))}`);
         }
-        const remainingPos = await this.privateClient.getPositions(false);
+      }
+
+      try {
+        remainingPos = await this.privateClient.getPositions(false);
+        verifiedPositions = true;
         if (remainingPos.length > 0) {
-          failures.push(`${remainingPos.length} position(s) still open after kill switch`);
+          const desc = remainingPos
+            .map((p: any) => `${p.symbol} (${p.side || p.positionSide || "?"} ${p.size})`)
+            .join(", ");
+          failures.push(`${remainingPos.length} position(s) still open after kill switch: ${desc}`);
         }
       } catch (err: any) {
-        failures.push(`positions: ${String(err?.message || err)}`);
+        verifiedPositions = false;
+        failures.push(`verifyPositions: ${redactSecrets(String(err?.message || err))}`);
+      }
+
+      try {
+        const remOpen = await this.privateClient.getOpenOrders();
+        if (remOpen.length > 0) {
+          failures.push(`${remOpen.length} open order(s) remain after kill switch`);
+        }
+      } catch {
+        // Ignore if mock/exchange openOrders check fails when positions already captured error or were verified
       }
     }
-    if (failures.length > 0) {
-      this.haltTrading(`Kill switch incomplete: ${failures.join("; ")}`, "halt");
+
+    const verifiedFlat = verifiedPositions && remainingPos.length === 0 && failures.length === 0;
+    if (!verifiedFlat) {
+      this.haltTrading(`Kill switch incomplete: ${failures.join("; ") || "remaining exposure unverified"}`, "halt");
     } else {
-      this.recordDiagnostic("halt", "warn", `Kill switch executed cleanly: ${reason}`);
+      this.haltedReason = `Kill switch completed: ${redactSecrets(reason)}`;
+      this.recordDiagnostic("halt", "warn", `Kill switch executed cleanly and verified flat: ${reason}`);
     }
-    this.emit("event", this.recordEvent("warn", "kill", `Kill switch triggered: ${reason}`));
+    this.emit("event", this.recordEvent(verifiedFlat ? "warn" : "error", "kill", `Kill switch triggered (${verifiedFlat ? "verified flat" : "incomplete"}): ${reason}`));
     this.scheduleSave(true);
     this.emit("settings", {});
+
+    return {
+      ok: verifiedFlat,
+      killed: verifiedFlat,
+      verified_flat: verifiedFlat,
+      cancelled_orders: cancelledOrders,
+      closed_positions: closedPositions,
+      remaining_positions: remainingPos.map((p: any) => ({
+        symbol: String(p.symbol),
+        side: String(p.side || ""),
+        positionSide: String(p.positionSide || "BOTH"),
+        size: Number(p.size || 0),
+      })),
+      failures,
+      trading_enabled: this.s.trading_enabled,
+      halted_reason: this.haltedReason,
+    };
   }
 
   private buildReadingObject(
@@ -2957,7 +4567,7 @@ export class Engine {
 
   startBackfill(symbol: string, bars?: number) {
     if (!this.kairos.configured) {
-      return { ok: false, error: `${this.s.model_spec.keyEnv} is not set` };
+      return { ok: false, error: this.s.modelNotConfiguredMessage() };
     }
     const st = this.store.state[symbol];
     if (!st) return { ok: false, error: "unknown symbol" };

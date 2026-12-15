@@ -1,46 +1,111 @@
+import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 
-let __require: any;
-try {
-  // eslint-disable-next-line no-eval
-  __require = eval("require");
-} catch {
-  __require = null;
+export type NativeResult = { ok: boolean; text: string | null; error: string | null };
+
+interface NativeModule {
+  isAvailable?: () => boolean;
+  unavailableReason?: () => string | null;
+  generate?: (prompt: string, timeoutMs?: number) => Promise<NativeResult> | NativeResult;
 }
-const require = typeof __require === "function" ? __require : createRequire(import.meta.url);
 
-type NativeResult = { ok: boolean; text: string | null; error: string | null };
-
-let native: { isAvailable: () => boolean; generate: (prompt: string) => NativeResult } | null = null;
-try {
-  // Prefer the installed package when present (Electron rebuild handles ABI).
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  native = require("apple-intelligence-native");
-} catch {
-  try {
-    // Development fallback when node_modules is not linked.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    native = require(path.join(process.cwd(), "native", "apple-intelligence"));
-  } catch {
-    native = null;
+function getRuntimeRequire(): NodeRequire {
+  if (typeof require === "function") {
+    return require;
   }
+  return createRequire(path.resolve(process.cwd(), "package.json"));
+}
+
+function moduleBaseDir(): string {
+  if (typeof __dirname === "string" && __dirname) {
+    return __dirname;
+  }
+  return process.cwd();
+}
+
+let cachedNative: NativeModule | null | undefined;
+
+function loadNative(): NativeModule | null {
+  if (cachedNative !== undefined) return cachedNative;
+  if (process.platform !== "darwin") {
+    cachedNative = null;
+    return null;
+  }
+
+  const req = getRuntimeRequire();
+  const baseDir = moduleBaseDir();
+  const resourcesPath = (process as any).resourcesPath as string | undefined;
+
+  const candidates = [
+    "apple-intelligence-native",
+    path.resolve(baseDir, "..", "native", "apple-intelligence", "js", "index.js"),
+    path.resolve(process.cwd(), "native", "apple-intelligence", "js", "index.js"),
+    ...(resourcesPath
+      ? [
+          path.join(resourcesPath, "app.asar.unpacked", "native", "apple-intelligence", "js", "index.js"),
+          path.join(resourcesPath, "app.asar.unpacked", "node_modules", "apple-intelligence-native", "js", "index.js"),
+        ]
+      : []),
+  ];
+
+  for (const id of candidates) {
+    try {
+      if (id.includes(path.sep) && !fs.existsSync(id)) continue;
+      const loaded = req(id) as NativeModule | null;
+      if (loaded && typeof loaded.isAvailable === "function") {
+        cachedNative = loaded;
+        return cachedNative;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  cachedNative = null;
+  return null;
 }
 
 export function appleIntelligenceAvailable(): boolean {
   try {
-    return Boolean(native && native.isAvailable && native.isAvailable());
+    const mod = loadNative();
+    return Boolean(mod && mod.isAvailable && mod.isAvailable());
   } catch {
     return false;
   }
 }
 
-export async function appleIntelligenceGenerate(prompt: string): Promise<{ ok: boolean; text: string | null; error: string | null }> {
-  if (!native || !native.generate) {
+export function appleIntelligenceStatus(): { available: boolean; platform: string; reason: string | null } {
+  const platform = process.platform;
+  if (platform !== "darwin") {
+    return { available: false, platform, reason: "Apple Intelligence requires a Mac running macOS 26 or newer" };
+  }
+  const mod = loadNative();
+  if (!mod) {
+    return { available: false, platform, reason: "Apple Intelligence native addon is not built for this Mac" };
+  }
+  const available = appleIntelligenceAvailable();
+  if (available) {
+    return { available: true, platform, reason: null };
+  }
+  try {
+    const reason = mod.unavailableReason?.() || "Apple Intelligence is not enabled or not supported on this Mac";
+    return { available: false, platform, reason };
+  } catch {
+    return { available: false, platform, reason: "Apple Intelligence is not available on this Mac" };
+  }
+}
+
+export async function appleIntelligenceGenerate(prompt: string, timeoutMs = 120_000): Promise<NativeResult> {
+  if (process.platform !== "darwin") {
+    return { ok: false, text: null, error: "Apple Intelligence requires macOS 26 or newer" };
+  }
+  const mod = loadNative();
+  if (!mod || !mod.generate) {
     return { ok: false, text: null, error: "Apple Intelligence addon is not available" };
   }
   try {
-    return await Promise.resolve(native.generate(String(prompt)));
+    return await Promise.resolve(mod.generate(String(prompt), timeoutMs));
   } catch (err: any) {
     return { ok: false, text: null, error: String(err?.message || err) };
   }

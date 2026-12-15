@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { appleIntelligenceAvailable } from "./appleIntelligence.ts";
+import { appleIntelligenceAvailable, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { readKvFromDb, writeKvToDb } from "./db.ts";
 import { defaultVault } from "./secrets.ts";
 
@@ -84,7 +84,7 @@ export const MODELS: Record<string, ModelSpec> = {
     modelEnv: null,
     defaultModel: "apple-intelligence",
     maxQuestions: null,
-    supportsNewsReturn: false,
+    supportsNewsReturn: true,
     keyUrl: "",
     keyHint: "On-device model (macOS 26+). No API key required.",
     maxRph: null,
@@ -176,13 +176,18 @@ export const EDITABLE_LIST: EditableFieldMeta[] = [
   { k: "max_same_side", env: "CTB_MAX_SAME_SIDE", kind: "int", min: 1, max: 50, group: G_RISK, label: "Max same side", help: "Open positions in one direction", choices: null, restart: false },
   { k: "max_open_risk_pct", env: "CTB_MAX_OPEN_RISK_PCT", kind: "float", min: 0.1, max: 20, group: G_RISK, label: "Max open risk %", help: "Sum of open stop-risk, % of equity", choices: null, restart: false },
   { k: "max_notional_usdt", env: "CTB_MAX_NOTIONAL_USDT", kind: "float", min: 10, max: 1_000_000, group: G_RISK, label: "Max notional USDT", help: "Per position", choices: null, restart: false },
+  { k: "max_symbol_exposure_usdt", env: "CTB_MAX_SYMBOL_EXPOSURE_USDT", kind: "float", min: 0, max: 5_000_000, group: G_RISK, label: "Max symbol exposure USDT", help: "Gross notional cap per symbol across legs (0 = disabled)", choices: null, restart: false },
   { k: "daily_loss_limit_pct", env: "CTB_DAILY_LOSS_LIMIT_PCT", kind: "float", min: 0.1, max: 50, group: G_RISK, label: "Daily loss limit %", help: "Trading halts for the UTC day", choices: null, restart: false },
+  { k: "max_drawdown_pct", env: "CTB_MAX_DRAWDOWN_PCT", kind: "float", min: 0, max: 90, group: G_RISK, label: "Max drawdown halt %", help: "Peak-to-trough equity drawdown halt % (0 = disabled)", choices: null, restart: false },
   { k: "dd_throttle_pct", env: "CTB_DD_THROTTLE_PCT", kind: "float", min: 0, max: 50, group: G_RISK, label: "Drawdown throttle %", help: "Run drawdown that halves risk (dynamic sizing)", choices: null, restart: false },
+  { k: "max_consec_losses", env: "CTB_MAX_CONSEC_LOSSES", kind: "int", min: 0, max: 50, group: G_RISK, label: "Max consecutive losses", help: "Halt new entries after N consecutive losing trades (0 = disabled)", choices: null, restart: false },
   { k: "min_edge_r", env: "CTB_MIN_EDGE_R", kind: "float", min: 0, max: 2, group: G_GATES, label: "Min edge R", help: "Required EV after costs, in R", choices: null, restart: false },
   { k: "min_setup_quality", env: "CTB_MIN_SETUP_QUALITY", kind: "float", min: 0, max: 4, group: G_GATES, label: "Min setup quality", help: "Model's setup score, 0–4", choices: null, restart: false },
   { k: "min_direction_margin", env: "CTB_MIN_DIRECTION_MARGIN", kind: "float", min: 0, max: 0.5, group: G_GATES, label: "Min direction margin", help: "Long needs calibrated P(up) >= 0.5 + this", choices: null, restart: false },
   { k: "allow_short", env: "CTB_ALLOW_SHORT", kind: "bool", min: null, max: null, group: G_GATES, label: "Allow shorts", help: "Enable short entries alongside long entries when calibrated EV favors downside", choices: null, restart: false },
   { k: "explore_min_lean_r", env: "CTB_EXPLORE_MIN_LEAN_R", kind: "float", min: 0, max: 1, group: G_GATES, label: "Explore min lean R", help: "|EV long - EV short| an exploration trade needs", choices: null, restart: false },
+  { k: "signal_max_age_s", env: "CTB_SIGNAL_MAX_AGE_S", kind: "float", min: 5, max: 3600, group: G_GATES, label: "Max signal age s", help: "Reject queued or delayed entry signals older than this many seconds", choices: null, restart: false },
+  { k: "max_signal_drift_bp", env: "CTB_MAX_SIGNAL_DRIFT_BP", kind: "float", min: 1, max: 2000, group: G_GATES, label: "Max signal price drift bp", help: "Reject entry if market price drifted past this bp threshold from signal price", choices: null, restart: false },
   { k: "max_testnet_spread_bp", env: "CTB_MAX_TESTNET_SPREAD_BP", kind: "float", min: 0, max: 500, group: G_GATES, label: "Max venue spread bp", help: "Spread of the book orders go to", choices: null, restart: false },
   { k: "max_venue_divergence_bp", env: "CTB_MAX_VENUE_DIVERGENCE_BP", kind: "float", min: 0, max: 2000, group: G_GATES, label: "Max venue divergence bp", help: "Execution venue price vs mainnet (~0 on live)", choices: null, restart: false },
   { k: "max_entry_slip_bp", env: "CTB_MAX_ENTRY_SLIP_BP", kind: "float", min: 0, max: 200, group: G_EXEC, label: "Entry IOC cap bp", help: "Taker entries take liquidity only this far past the best price", choices: null, restart: false },
@@ -358,7 +363,12 @@ export class Settings {
   max_open_risk_pct: number;
   max_same_side: number;
   max_notional_usdt: number;
+  max_symbol_exposure_usdt: number;
   daily_loss_limit_pct: number;
+  max_drawdown_pct: number;
+  max_consec_losses: number;
+  signal_max_age_s: number;
+  max_signal_drift_bp: number;
   max_testnet_spread_bp: number;
   max_venue_divergence_bp: number;
   venue: VenueName;
@@ -447,7 +457,12 @@ export class Settings {
     this.max_open_risk_pct = envNum("CTB_MAX_OPEN_RISK_PCT", 2.0);
     this.max_same_side = envInt("CTB_MAX_SAME_SIDE", 4);
     this.max_notional_usdt = envNum("CTB_MAX_NOTIONAL_USDT", 5000);
+    this.max_symbol_exposure_usdt = envNum("CTB_MAX_SYMBOL_EXPOSURE_USDT", 15000);
     this.daily_loss_limit_pct = envNum("CTB_DAILY_LOSS_LIMIT_PCT", 3.0);
+    this.max_drawdown_pct = envNum("CTB_MAX_DRAWDOWN_PCT", 15.0);
+    this.max_consec_losses = envInt("CTB_MAX_CONSEC_LOSSES", 5);
+    this.signal_max_age_s = envNum("CTB_SIGNAL_MAX_AGE_S", 60);
+    this.max_signal_drift_bp = envNum("CTB_MAX_SIGNAL_DRIFT_BP", 50);
     this.max_testnet_spread_bp = envNum("CTB_MAX_TESTNET_SPREAD_BP", 25);
     this.max_venue_divergence_bp = envNum("CTB_MAX_VENUE_DIVERGENCE_BP", 150);
     const rawVenue = (process.env.CTB_VENUE || "binance-testnet").trim().toLowerCase();
@@ -551,6 +566,14 @@ export class Settings {
     };
   }
 
+  modelNotConfiguredMessage(provider: string = this.model_provider): string {
+    if (provider === "apple") {
+      return appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac";
+    }
+    const spec = MODELS[provider];
+    return spec?.keyEnv ? `${spec.keyEnv} is not set` : "Model is not configured";
+  }
+
   publicView() {
     const tfProfiles: Record<string, any> = {};
     for (const [tf, p] of Object.entries(TF_PROFILES)) {
@@ -560,6 +583,7 @@ export class Settings {
         required_rph: this.requiredRph(tf),
       };
     }
+    const appleSt = appleIntelligenceStatus();
     const modelsOut: Record<string, any> = {};
     for (const [p, m] of Object.entries(MODELS)) {
       modelsOut[p] = {
@@ -568,6 +592,7 @@ export class Settings {
         model_id: this.getModelId(p),
         configured: Boolean(this.getModelApiKey(p)),
         news_return: m.supportsNewsReturn,
+        ...(p === "apple" ? { reason: appleSt.reason, platform: appleSt.platform } : {}),
       };
     }
     return {
@@ -603,7 +628,13 @@ export class Settings {
       max_same_side: this.max_same_side,
       min_direction_margin: this.min_direction_margin,
       max_notional_usdt: this.max_notional_usdt,
+      max_symbol_exposure_usdt: this.max_symbol_exposure_usdt,
       daily_loss_limit_pct: this.daily_loss_limit_pct,
+      max_drawdown_pct: this.max_drawdown_pct,
+      dd_throttle_pct: this.dd_throttle_pct,
+      max_consec_losses: this.max_consec_losses,
+      signal_max_age_s: this.signal_max_age_s,
+      max_signal_drift_bp: this.max_signal_drift_bp,
       model_provider: this.model_provider,
       model_label: this.model_spec.label,
       model_id: this.getModelId(),
