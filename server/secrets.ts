@@ -185,6 +185,7 @@ export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault,
   try {
     const vault = readVault();
     const names = Object.keys(vault.entries || {});
+
     if (!names.length) {
       // No credentials to migrate; retire the stray key file anyway after verifying vault is empty
       const retired = path.join(dir, `${LEGACY_MASTER_KEY_FILE}.migrated-${Date.now()}`);
@@ -194,6 +195,20 @@ export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault,
     }
 
     const { key: newKey } = getMasterKey(dir);
+
+    // Self-heal / idempotency: if every entry already decrypts under the NEW
+    // backend key, a previous run wrote the vault but failed before retiring
+    // the legacy key file. Finish the retirement instead of failing forever.
+    const alreadyNew = names.every((n) => decryptEntry(newKey, vault.entries[n]) != null);
+    if (alreadyNew) {
+      try {
+        const retired = path.join(dir, `${LEGACY_MASTER_KEY_FILE}.migrated-${Date.now()}`);
+        fs.renameSync(path.join(dir, LEGACY_MASTER_KEY_FILE), retired);
+      } catch { /* key file may already be gone */ }
+      migrationStatus = { ok: true, message: "vault already on new backend; legacy key retired", at: Date.now() / 1000 };
+      return { migrated: true, entries: names.length, error: null };
+    }
+
     const migratedEntries: EncryptedVault["entries"] = {};
     for (const name of names) {
       const plain = decryptEntry(legacyKey, vault.entries[name]);
@@ -204,16 +219,17 @@ export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault,
       migratedEntries[name] = encryptEntry(newKey, plain);
     }
 
-    const next: EncryptedVault = { ...vault, entries: migratedEntries, updated_at: Date.now() / 1000 };
-    writeVault(next);
-
-    // Verify: every entry must decrypt under the NEW key before retiring old material
+    // Verify EVERY entry decrypts under the NEW key BEFORE touching storage —
+    // a failed write must never leave a half-migrated vault behind.
     for (const name of names) {
       if (decryptEntry(newKey, migratedEntries[name]) == null) {
         migrationStatus = { ok: false, message: `post-migration verify failed for "${name}"`, at: Date.now() / 1000 };
         return { migrated: false, entries: 0, error: `verify failed for ${name}` };
       }
     }
+
+    const next: EncryptedVault = { ...vault, entries: migratedEntries, updated_at: Date.now() / 1000 };
+    writeVault(next);
 
     const retired = path.join(dir, `${LEGACY_MASTER_KEY_FILE}.migrated-${Date.now()}`);
     fs.renameSync(path.join(dir, LEGACY_MASTER_KEY_FILE), retired);
@@ -223,6 +239,22 @@ export function migrateLegacyVault(dir: string, readVault: () => EncryptedVault,
   } catch (err: any) {
     migrationStatus = { ok: false, message: `migration failed: ${String(err?.message || err)}`, at: Date.now() / 1000 };
     return { migrated: false, entries: 0, error: String(err?.message || err) };
+  }
+}
+
+/** Credential storage is corrupt or unreadable — never treat as an empty vault. */
+export class VaultCorruptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VaultCorruptError";
+  }
+}
+
+/** Legacy-vault migration failed; normal credential operations are blocked. */
+export class SecretMigrationError extends Error {
+  constructor(message: string) {
+    super(`credential migration failed: ${message}`);
+    this.name = "SecretMigrationError";
   }
 }
 
@@ -236,33 +268,59 @@ export class SecretVault {
     this.vaultPath = path.join(baseDir, fileName);
   }
 
+  /**
+   * Runs the legacy `.master.key` migration. Retries on every call until it
+   * succeeds (safe: migration is idempotent), and THROWS on failure so callers
+   * can never mistake "migration failed" for "no credentials stored".
+   */
   private ensureMigrated(): void {
     if (this.migrated) return;
+    const res = migrateLegacyVault(this.dir, () => this.readVault(), (v) => this.writeVault(v));
+    if (res.error) {
+      migrationStatus = { ok: false, message: res.error, at: Date.now() / 1000 };
+      throw new SecretMigrationError(res.error);
+    }
     this.migrated = true;
-    migrateLegacyVault(this.dir, () => this.readVault(), (v) => this.writeVault(v));
+  }
+
+  private isVaultShape(v: any): v is EncryptedVault {
+    return v?.version === 1 && v.entries != null && typeof v.entries === "object";
   }
 
   private readVault(): EncryptedVault {
+    const empty = (): EncryptedVault => ({ version: 1, updated_at: Date.now() / 1000, entries: {} });
+    let dbVault: EncryptedVault | null = null;
+    let dbBad = false;
+    let fileVault: EncryptedVault | null = null;
+    let fileBad = false;
     try {
       const dbRaw = readVaultFromDb();
       if (dbRaw) {
         const parsed = JSON.parse(dbRaw);
-        if (parsed?.version === 1 && parsed.entries && typeof parsed.entries === "object") {
-          return parsed as EncryptedVault;
-        }
-      }
-      if (!fs.existsSync(this.vaultPath)) {
-        return { version: 1, updated_at: Date.now() / 1000, entries: {} };
-      }
-      const raw = fs.readFileSync(this.vaultPath, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (parsed?.version === 1 && parsed.entries && typeof parsed.entries === "object") {
-        return parsed as EncryptedVault;
+        if (this.isVaultShape(parsed)) dbVault = parsed;
+        else dbBad = true;
       }
     } catch {
-      // fall through to empty vault
+      dbBad = true;
     }
-    return { version: 1, updated_at: Date.now() / 1000, entries: {} };
+    try {
+      if (fs.existsSync(this.vaultPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.vaultPath, "utf-8"));
+        if (this.isVaultShape(parsed)) fileVault = parsed;
+        else fileBad = true;
+      }
+    } catch {
+      fileBad = true;
+    }
+    if (dbVault) return dbVault;
+    if (fileVault) return fileVault;
+    // Stored credential material exists but cannot be read — refuse to silently
+    // substitute an empty vault (that would look like "no credentials" and let
+    // setMany() overwrite the real data).
+    if (dbBad || fileBad) {
+      throw new VaultCorruptError("stored credential vault is unreadable or corrupt");
+    }
+    return empty();
   }
 
   private writeVault(vault: EncryptedVault): void {
@@ -297,9 +355,16 @@ export class SecretVault {
     const entries = Object.entries(vault.entries);
     if (!entries.length) return out;
     const { key } = getMasterKey(this.dir);
+    let failed = 0;
     for (const [name, entry] of entries) {
       const plain = decryptEntry(key, entry);
       if (plain != null) out[name] = plain;
+      else failed++;
+    }
+    // If EVERY stored credential fails authentication the vault is unusable —
+    // surface corruption instead of returning what looks like "no credentials".
+    if (failed > 0 && failed === entries.length) {
+      throw new VaultCorruptError(`all ${entries.length} stored credential(s) failed decryption`);
     }
     return out;
   }

@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { closeDb } from "../server/db.ts";
+import { closeDb, writeKvToDb } from "../server/db.ts";
 import {
   SecretVault,
   registerMasterKeyBackend,
@@ -183,7 +183,7 @@ test("credentials: legacy .master.key + secrets.enc.json migrates without data l
   assert.equal(vault2.getAll().BINANCE_API_KEY, "legacy-binance");
 });
 
-test("credentials: failed migration preserves old key file and reports error", () => {
+test("credentials: failed migration throws, preserves data, and blocks vault ops", () => {
   resetSecretKeyCache();
   const dir = tmpDir();
   const legacyKeyHex = crypto.randomBytes(32).toString("hex");
@@ -200,12 +200,118 @@ test("credentials: failed migration preserves old key file and reports error", (
   const before = fs.readFileSync(vaultPath, "utf8");
 
   const vault = new SecretVault(dir);
-  vault.getAll(); // triggers failed migration attempt
+  // getAll must NOT silently return {} — migration failure is an explicit error
+  assert.throws(() => vault.getAll(), /credential migration failed/);
+  // setMany must not overwrite legacy data after a failed migration
+  assert.throws(() => vault.setMany({ NEW_KEY: "x" }), /credential migration failed/);
+  assert.equal(fs.readFileSync(vaultPath, "utf8"), before);
 
   const status = getSecretMigrationStatus();
   assert.equal(status.ok, false);
   assert.ok(fs.existsSync(path.join(dir, ".master.key")));
-  assert.equal(fs.readFileSync(vaultPath, "utf8"), before);
+
+  // Recovery: replace the vault with a properly legacy-encrypted one, retry succeeds
+  const fixed: EncryptedVault = {
+    version: 1,
+    updated_at: Date.now() / 1000,
+    entries: { BINANCE_API_KEY: legacyEncrypt(legacyKeyHex, "recovered-binance") },
+  };
+  fs.writeFileSync(vaultPath, JSON.stringify(fixed), { mode: 0o600 });
+  const all = vault.getAll(); // retries migration automatically
+  assert.equal(all.BINANCE_API_KEY, "recovered-binance");
+  assert.equal(getSecretMigrationStatus().ok, true);
+});
+
+test("credentials: corrupt vault file throws instead of returning empty credentials", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "secrets.enc.json"), "{not valid json!!!", { mode: 0o600 });
+  const vault = new SecretVault(dir);
+  assert.throws(() => vault.getAll(), /corrupt|unreadable/i);
+  assert.throws(() => vault.setMany({ K: "v" }), /corrupt|unreadable/i);
+  // original corrupt file is preserved, not overwritten
+  assert.equal(fs.readFileSync(path.join(dir, "secrets.enc.json"), "utf8"), "{not valid json!!!");
+});
+
+test("credentials: vault with wrong shape is treated as corrupt, not empty", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "secrets.enc.json"), JSON.stringify({ version: 2, entries: {} }), { mode: 0o600 });
+  const vault = new SecretVault(dir);
+  assert.throws(() => vault.getAll(), /corrupt|unreadable/i);
+});
+
+test("credentials: all-undecryptable entries throw; partial failure still returns good entries", () => {
+  resetSecretKeyCache();
+  const prev = process.env.CALIBRAIN_MASTER_KEY;
+  process.env.CALIBRAIN_MASTER_KEY = "fixed-test-key-for-cipher-test";
+  try {
+    const dir = tmpDir();
+    const vault = new SecretVault(dir);
+    vault.setMany({ GOOD: "visible", ALSO_BAD: "x" });
+
+    const vaultPath = path.join(dir, "secrets.enc.json");
+    const raw = JSON.parse(fs.readFileSync(vaultPath, "utf8"));
+    // Corrupt EVERY entry and write it back before copying to the isolated dir
+    for (const k of Object.keys(raw.entries)) {
+      raw.entries[k] = { iv: "00".repeat(12), tag: "00".repeat(16), data: "deadbeef" };
+    }
+    fs.writeFileSync(vaultPath, JSON.stringify(raw));
+    closeDb();
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "calvault-allbad-"));
+    process.env.CALIBRAIN_DATA_DIR = dir2;
+    fs.copyFileSync(vaultPath, path.join(dir2, "secrets.enc.json"));
+    const vault2 = new SecretVault(dir2);
+    assert.throws(() => vault2.getAll(), /failed decryption/);
+
+    // Partial: one good + one bad still returns the good one
+    const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), "calvault-partial-"));
+    process.env.CALIBRAIN_DATA_DIR = dir3;
+    const vault3 = new SecretVault(dir3);
+    vault3.setMany({ GOOD: "visible" });
+    const vp3 = path.join(dir3, "secrets.enc.json");
+    const raw3 = JSON.parse(fs.readFileSync(vp3, "utf8"));
+    raw3.entries.BAD = { iv: "00".repeat(12), tag: "00".repeat(16), data: "deadbeef" };
+    const tamperedJson = JSON.stringify(raw3);
+    fs.writeFileSync(vp3, tamperedJson);
+    // DB kv is authoritative when present — write the same tampered vault there
+    writeKvToDb("secrets_vault", tamperedJson);
+    closeDb();
+    process.env.CALIBRAIN_DATA_DIR = dir3;
+    const vault4 = new SecretVault(dir3);
+    const all = vault4.getAll();
+    assert.equal(all.GOOD, "visible");
+    assert.equal(all.BAD, undefined);
+  } finally {
+    if (prev === undefined) delete process.env.CALIBRAIN_MASTER_KEY;
+    else process.env.CALIBRAIN_MASTER_KEY = prev;
+    resetSecretKeyCache();
+  }
+});
+
+test("credentials: repeated startup after successful migration is idempotent", () => {
+  resetSecretKeyCache();
+  const dir = tmpDir();
+  const legacyKeyHex = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(path.join(dir, ".master.key"), legacyKeyHex + "\n", { mode: 0o600 });
+  const vaultFile: EncryptedVault = {
+    version: 1,
+    updated_at: Date.now() / 1000,
+    entries: { K: legacyEncrypt(legacyKeyHex, "v1") },
+  };
+  fs.writeFileSync(path.join(dir, "secrets.enc.json"), JSON.stringify(vaultFile), { mode: 0o600 });
+
+  let firstStatusOk: boolean | null = null;
+  for (let i = 0; i < 3; i++) {
+    resetSecretKeyCache(); // simulate restart
+    const vault = new SecretVault(dir);
+    assert.equal(vault.getAll().K, "v1");
+    const st = getSecretMigrationStatus();
+    if (i === 0) firstStatusOk = st.ok;
+    else assert.notEqual(st.ok, false, "post-migration restarts must not report failure");
+  }
+  assert.equal(firstStatusOk, true);
+  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith(".master.key.migrated-")).length, 1);
 });
 
 test("credentials: renderer has no IPC/preload surface for secrets", () => {

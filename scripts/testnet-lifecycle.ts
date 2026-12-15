@@ -3,31 +3,40 @@
  *
  * Uses the app's own BinancePrivateClient to run ONE small round-trip:
  * market entry -> protective SL/TP -> verify orders -> market close -> verify flat.
- * Testnet only — refuses to run unless CTB_VENUE=binance-testnet. Never touches
- * mainnet credentials or places live orders. Every step is reported; the
- * position is always closed in `finally` even on failure.
  *
- * Run: npx tsx scripts/testnet-lifecycle.ts
+ * SAFETY (see scripts/testnet-lifecycle-core.ts):
+ * - Testnet only: requires CTB_VENUE=binance-testnet AND CONFIRM_TESTNET_LIFECYCLE=YES.
+ * - Preflight refuses to run if ANY BTCUSDT position or open order (regular or
+ *   algo) already exists — the script never touches state it did not create.
+ * - Cleanup closes only the tracked run's exposure and halts on ambiguity.
+ *
+ * Run: CONFIRM_TESTNET_LIFECYCLE=YES npx tsx scripts/testnet-lifecycle.ts
  */
 import "dotenv/config";
 import { BinancePrivateClient, generateClientOrderId } from "../server/binancePrivate.ts";
 import { VENUES } from "../server/config.ts";
+import {
+  assertTestnetConfig,
+  preflightFlat,
+  newRun,
+  trackProtective,
+  cleanupRun,
+  LIFECYCLE_SYMBOL,
+} from "./testnet-lifecycle-core.ts";
 
-const venue = (process.env.CTB_VENUE || "binance-testnet").trim().toLowerCase();
-if (venue !== "binance-testnet") {
-  console.error(`Refusing to run: CTB_VENUE=${venue} (testnet-only script)`);
-  process.exit(2);
-}
-const apiKey = (process.env.BINANCE_BINANCE_TESTNET_API_KEY || process.env.BINANCE_TESTNET_API_KEY || "").trim();
-const apiSecret = (process.env.BINANCE_BINANCE_TESTNET_API_SECRET || process.env.BINANCE_TESTNET_API_SECRET || "").trim();
-if (!apiKey || !apiSecret) {
-  console.error("Missing testnet credentials");
-  process.exit(2);
-}
-
-const SYMBOL = "BTCUSDT";
+const SYMBOL = LIFECYCLE_SYMBOL;
 const QTY = 0.002; // ~US$200 notional — above typical testnet minNotional
-const client = new BinancePrivateClient(apiKey, apiSecret, VENUES["binance-testnet"]);
+
+let cfg: { apiKey: string; apiSecret: string };
+try {
+  cfg = assertTestnetConfig();
+} catch (err: any) {
+  console.error(String(err?.message || err));
+  process.exit(2);
+}
+const client = new BinancePrivateClient(cfg.apiKey, cfg.apiSecret, VENUES["binance-testnet"]);
+
+console.log("WARNING: this script places REAL Binance Futures TESTNET orders (small size). Testnet only — no real funds.");
 
 const results: Record<string, unknown> = {};
 let failures = 0;
@@ -45,13 +54,17 @@ const step = async (name: string, fn: () => Promise<unknown>) => {
   }
 };
 
-let entryOrderId: string | null = null;
-let positionOpened = false;
+const run = newRun(generateClientOrderId("cb_tn"), QTY);
 
 try {
   await step("server_time_sync", async () => {
     const off = await client.syncServerTime();
     return { offset_ms: Math.round(off) };
+  });
+
+  await step("preflight_flat_account", async () => {
+    await preflightFlat(client, SYMBOL);
+    return { flat: true };
   });
 
   const dual = await step("position_mode_read", async () => client.getDualSidePosition(true));
@@ -65,14 +78,7 @@ try {
     process.exit(0);
   }
 
-  const mark = await step("market_price_read", async () => {
-    const pos = await client.getPositions(false);
-    // no public ticker on private client; use leverage bracket-independent approach:
-    // fetch last price via a tiny probe is unavailable — use positionRisk mark or 0
-    return { note: "price via position after entry" };
-  });
-
-  // Market entry
+  // Market entry — tracked for ownership-safe cleanup
   const order: any = await step("market_entry", async () => {
     const res = await client.placeOrder({
       symbol: SYMBOL,
@@ -80,19 +86,26 @@ try {
       orderType: "Market",
       qty: QTY,
       positionSide: dual ? "LONG" : "BOTH",
-      clientOrderId: generateClientOrderId("cb_tn"),
+      clientOrderId: run.clientOrderId,
     });
-    entryOrderId = res.order_id;
+    run.entryOrderId = res.order_id;
+    run.executedQty = Number(res.executed_qty || 0);
+    run.side = "long";
+    run.positionSide = dual ? "LONG" : "BOTH";
     return { order_id: res.order_id, executed_qty: res.executed_qty, avg_price: res.avg_price };
   });
 
   if (order) {
-    positionOpened = true;
     const pos: any = await step("position_confirmed", async () => {
       const positions = await client.getPositions(false);
-      const p = positions.find((x) => x.symbol === SYMBOL && Math.abs(x.size) > 0);
+      const p = positions.find(
+        (x) =>
+          x.symbol === SYMBOL &&
+          Math.abs(x.size) > 0 &&
+          (run.positionSide === "BOTH" || String(x.positionSide || "").toUpperCase() === run.positionSide)
+      );
       if (!p) throw new Error("position not visible after entry");
-      return { side: p.side, size: p.size, entry: p.entry_price, mark: p.mark_price };
+      return { side: p.side, size: p.size, entry: p.entry_price, mark: p.mark_price, positionSide: p.positionSide };
     });
 
     if (pos) {
@@ -109,6 +122,7 @@ try {
           slTriggerBy: "LastPrice",
           tpTriggerBy: "LastPrice",
         });
+        trackProtective(run, res);
         return { sl_order: res.slOrder?.order_id ?? null, tp_order: res.tpOrder?.order_id ?? null, verified: res.verified };
       });
 
@@ -117,10 +131,15 @@ try {
         return { open_orders: orders.length, ids: orders.map((o) => o.order_id) };
       });
 
-      // Reduce half, then close remainder — exercises partial + full close paths
+      // Reduce half — tracked so cleanup knows the remaining exposure
       await step("partial_reduce", async () => {
         const positions = await client.getPositions(false);
-        const p = positions.find((x) => x.symbol === SYMBOL && Math.abs(x.size) > 0);
+        const p = positions.find(
+          (x) =>
+            x.symbol === SYMBOL &&
+            Math.abs(x.size) > 0 &&
+            (run.positionSide === "BOTH" || String(x.positionSide || "").toUpperCase() === run.positionSide)
+        );
         if (!p) throw new Error("no position to reduce");
         const half = Math.floor((p.size / 2) * 1e6) / 1e6;
         if (half <= 0) return { skipped: "qty too small to halve" };
@@ -133,31 +152,30 @@ try {
           positionSide: p.positionSide,
           clientOrderId: generateClientOrderId("cb_tn_r"),
         });
+        run.reduceOrderIds.push(res.order_id);
+        run.reduceExecutedQty += Number(res.executed_qty || 0);
         return { reduced_qty: res.executed_qty };
       });
     }
   }
 } finally {
-  // Always flatten — safety net regardless of where we failed
+  // Ownership-safe cleanup: closes ONLY this run's tracked exposure.
   try {
-    const positions = await client.getPositions(false);
-    const p = positions.find((x) => x.symbol === SYMBOL && Math.abs(x.size) > 0);
-    if (p) {
-      const res = await client.closePositionMarket(SYMBOL, undefined, undefined, { positionSide: p.positionSide });
-      results.emergency_flatten = { ok: true, value: { closed: res.closed, remaining: res.remainingSize } };
-      console.log(`PASS emergency_flatten (closed=${res.closed}, remaining=${res.remainingSize})`);
-    } else {
-      results.emergency_flatten = { ok: true, value: { note: "already flat" } };
-      console.log("PASS emergency_flatten (already flat)");
-    }
+    const res = await cleanupRun(client, run, SYMBOL);
+    results.emergency_flatten = { ok: true, value: res };
+    console.log(
+      `PASS emergency_flatten (closed=${res.closed}, cancelled=${res.cancelledOrders.length}${res.notes.length ? `, notes=${res.notes.join(" | ")}` : ""})`
+    );
   } catch (err: any) {
     failures++;
     results.emergency_flatten = { ok: false, error: String(err?.message || err) };
     console.log(`FAIL emergency_flatten: ${err?.message || err}`);
+    if (/AMBIGUOUS|Manual recovery/.test(String(err?.message || err))) {
+      console.log("!! OWNERSHIP AMBIGUITY — no automatic close performed. See message above for recovery steps.");
+    }
   }
 }
 
-// Final verification: flat + no leftover orders
 await step("final_flat_verify", async () => {
   const positions = await client.getPositions(false);
   const open = positions.filter((x) => x.symbol === SYMBOL && Math.abs(x.size) > 0);
