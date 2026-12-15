@@ -556,6 +556,94 @@ function OperatorPinCard() {
   );
 }
 
+function ModelProviderCard({ onSaved }: { onSaved: () => void }) {
+  const models = useStore((s) => s.ov?.settings?.models || {});
+  const activeModel = useStore((s) => s.ov?.settings?.model_provider || "gemini");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<KeyResult>(null);
+
+  const switchModel = async (provider: string) => {
+    setBusy(provider);
+    setMsg(null);
+    try {
+      await post("/api/model", { provider });
+      await loadOverview();
+      onSaved();
+      setMsg({ ok: true, text: `Switched active model to ${models?.[provider]?.label || provider}.` });
+    } catch (e: any) {
+      setMsg({ ok: false, text: String(e?.message || e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const testModel = async (provider: string) => {
+    setBusy(`test:${provider}`);
+    setMsg(null);
+    try {
+      const endpoint = provider === "apple" ? "/api/keys/apple/test" : "/api/keys/gemini/test";
+      const r: any = await post(endpoint);
+      setMsg(
+        r.ok
+          ? { ok: true, text: `${models?.[provider]?.label || provider} reachable in ${r.latency_ms} ms.` }
+          : { ok: false, text: String(r.error || "Connection test failed.") }
+      );
+    } catch (e: any) {
+      setMsg({ ok: false, text: String(e?.message || e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <AccordionCard
+      logo={<ModelLogo provider={activeModel} size={24} />}
+      title="Model Provider"
+      subtitle={`Active: ${models?.[activeModel]?.label || activeModel}`}
+      statusText={models?.[activeModel]?.configured ? "Ready" : "Needs setup"}
+      statusTone={models?.[activeModel]?.configured ? "ok" : "warn"}
+      defaultOpen={false}
+    >
+      <p>Choose the forecasting model. Apple Intelligence runs on this Mac and needs no API key.</p>
+      <div className="keys-stack" style={{ gap: 8 }}>
+        {Object.entries(models || {}).map(([provider, m]: [string, any]) => (
+          <div key={provider} className="keys-row" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <ModelLogo provider={provider} size={20} />
+            <div style={{ flex: 1, minWidth: 160 }}>
+              <b>{m?.label || provider}</b>
+              <div className="muted" style={{ fontSize: 12 }}>
+                {m?.vendor || ""} · {m?.configured ? "Ready" : "Not available"}
+              </div>
+            </div>
+            <button
+              className="btn sm"
+              type="button"
+              disabled={busy !== null || activeModel === provider || !m?.configured}
+              onClick={() => switchModel(provider)}
+            >
+              {activeModel === provider ? "In use" : "Use"}
+            </button>
+            <button
+              className="btn sm"
+              type="button"
+              disabled={busy !== null || !m?.configured}
+              onClick={() => testModel(provider)}
+            >
+              {busy === `test:${provider}` ? "Testing…" : "Test"}
+            </button>
+          </div>
+        ))}
+      </div>
+      {msg && (
+        <div className={`keys-banner ${msg.ok ? "ok" : "bad"}`} role="status" style={{ marginTop: 10 }}>
+          {msg.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+          <span>{msg.text}</span>
+        </div>
+      )}
+    </AccordionCard>
+  );
+}
+
 export function KeysModal({
   Dialog,
   PhIcon,
@@ -673,6 +761,7 @@ export function KeysModal({
           </div>
 
           <div className="keys-stack">
+            <ModelProviderCard onSaved={saved} />
             <GeminiCard k={k} active={activeModel === "gemini"} onSaved={saved} />
             <BinanceCard
               venue="binance"

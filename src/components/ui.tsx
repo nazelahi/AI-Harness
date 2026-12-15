@@ -4,7 +4,7 @@
 import { useState } from "react";
 import { COIN_LOGOS } from "@/lib/coins";
 import {
-  Activity, ArrowLeftRight, BarChart3, Bell, Bolt, BookOpen, Brain, CandlestickChart, ChartNoAxesCombined, CircleGauge, Clock,
+  Activity, Apple, ArrowLeftRight, BarChart3, Bell, Bolt, BookOpen, Brain, CandlestickChart, ChartNoAxesCombined, CircleGauge, Clock,
   Cpu, FileJson, Flame, Gauge, Globe, Grid3x3, Hash, Layers, LayoutGrid, LineChart, ListTree, Lock, Newspaper, Radar, ScrollText,
   Maximize2, Minimize2, ShieldAlert, ShieldCheck, Sigma, SlidersHorizontal, Sparkles, Target, Timer, TrendingUp, Wallet, Waves, Workflow, type LucideIcon,
 } from "lucide-react";
@@ -130,6 +130,9 @@ export function Seg<T extends string>({ options, value, onChange, label, disable
 /** Logo of the forecasting model provider (Gemini). */
 export function ModelLogo({ provider, size = 16 }: { provider: string; size?: number }) {
   const p = String(provider || "").toLowerCase();
+  if (p === "apple") {
+    return <Apple className="model-logo apple" size={size} strokeWidth={1.7} aria-hidden="true" />;
+  }
   if (p === "gemini") {
     return (
       <svg className="model-logo gemini" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
