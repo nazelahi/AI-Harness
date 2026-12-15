@@ -6,6 +6,16 @@
  * mode, wallet check, ownership-safe cleanup) live in the core and are covered
  * by mocked orchestration tests — see tests/testnetOrchestration.test.ts.
  *
+ * REQUIRED TESTNET ACCOUNT ISOLATION:
+ * - Use a dedicated Binance Futures Testnet account or isolated test environment.
+ * - Do not trade manually on the account during the lifecycle run.
+ * - Do not run other automated trading processes on the same account/symbol.
+ * - Do not keep unrelated open positions or orders on the account/symbol.
+ * - CONFIRM_TESTNET_LIFECYCLE=YES is required for explicit Testnet confirmation.
+ *
+ * The local lifecycle lock prevents only concurrent executions of this script.
+ * It does NOT prevent manual or external trading activity on the account.
+ *
  * Run: CONFIRM_TESTNET_LIFECYCLE=YES npx tsx scripts/testnet-lifecycle.ts
  */
 import "dotenv/config";

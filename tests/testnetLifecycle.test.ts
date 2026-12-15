@@ -16,6 +16,7 @@ import {
   cleanupRun,
   acquireLifecycleLock,
   CleanupError,
+  CleanupAmbiguousError,
   LockError,
   type PrivateClientLike,
 } from "../scripts/testnet-lifecycle-core.ts";
@@ -31,13 +32,21 @@ class MockClient implements PrivateClientLike {
   failPlace = false;
   failOrdersFetch = false;
   failOrderLookup = false;
+  failFinalPositions = false;
+  failFinalOrders = false;
+  positionCalls = 0;
+  openOrderCalls = 0;
 
   async getPositions() {
+    this.positionCalls++;
     if (this.failOrdersFetch) throw new Error("positions fetch failed");
+    if (this.failFinalPositions && this.positionCalls > 1) throw new Error("final positions timeout");
     return this.positions;
   }
   async getOpenOrders(symbol?: string) {
+    this.openOrderCalls++;
     if (this.failOrdersFetch) throw new Error("orders fetch failed");
+    if (this.failFinalOrders && this.openOrderCalls > 1) throw new Error("final orders timeout");
     return this.orders.filter((o) => !symbol || o.symbol === symbol);
   }
   async placeOrder(order: any) {
@@ -136,22 +145,70 @@ test("lifecycle: cleanup closes only attributable qty via reduce-only order", as
   assert.ok(res.cancelledOrders.includes("algo:7001"));
 });
 
-test("lifecycle: external position growth is preserved — only attributable qty closed", async () => {
+test("lifecycle: external position increase after preflight is CLEANUP_AMBIGUOUS and blocks close/cancel", async () => {
   const c = new MockClient();
   const run = newRun("cb_tn_x", 0.002, "runx");
   run.exclusiveWindow = true;
   // Run executed 0.002 but position is now 0.005 — external actor added 0.003
   c.positions = [pos("LONG", 0.005)];
+  c.orders = [ord("algo:7001")];
   run.executedQty = 0.002;
   run.side = "long";
   run.positionSide = "LONG";
   run.entryOrderId = "9001";
+  run.protectiveOrderIds = ["algo:7001"];
 
-  const res = await cleanupRun(c, run, SYM);
-  assert.equal(res.closedQty, 0.002, "only the run's attributable qty may close");
-  assert.equal(c.positions.length, 1, "external remainder must survive");
-  assert.equal(Math.abs(c.positions[0].size), 0.003);
-  assert.equal(res.externalResidualQty, 0.003);
+  await assert.rejects(
+    () => cleanupRun(c, run, SYM),
+    (e: any) =>
+      e instanceof CleanupAmbiguousError &&
+      /CLEANUP_AMBIGUOUS/.test(e.message) &&
+      /symbol=BTCUSDT/.test(e.message) &&
+      /side=long/.test(e.message) &&
+      /clientOrderId=cb_tn_x/.test(e.message)
+  );
+  assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0, "ambiguous position must NOT be closed");
+  assert.equal(c.cancelCalls.length, 0, "ambiguous protective order must NOT be cancelled");
+  assert.equal(c.positions.length, 1, "exposure preserved for manual recovery");
+  assert.equal(c.orders.length, 1, "protective order preserved for manual recovery");
+});
+
+test("lifecycle: external position reduction after preflight is CLEANUP_AMBIGUOUS", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.001)];
+  const run = newRun("cb_tn_reduce", 0.002, "runreduce");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_AMBIGUOUS.*quantity mismatch/);
+  assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0);
+});
+
+test("lifecycle: position changed to opposite side is CLEANUP_AMBIGUOUS", async () => {
+  const c = new MockClient();
+  c.positions = [pos("SHORT", 0.002, -1)];
+  const run = newRun("cb_tn_flip", 0.002, "runflip");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_AMBIGUOUS.*unexpected BTCUSDT exposure/);
+  assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0);
+});
+
+test("lifecycle: any unexpected position quantity difference blocks automatic close", async () => {
+  for (const observed of [0.0015, 0.0025, 0.003]) {
+    const c = new MockClient();
+    c.positions = [pos("LONG", observed)];
+    const run = newRun("cb_tn_diff", 0.002, `rundiff-${observed}`);
+    run.executedQty = 0.002;
+    run.side = "long";
+    run.positionSide = "LONG";
+    run.entryOrderId = "9001";
+    await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_AMBIGUOUS.*quantity mismatch/);
+    assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0);
+  }
 });
 
 test("lifecycle: unrelated open orders are NOT cancelled without exclusive ownership", async () => {
@@ -249,7 +306,7 @@ test("lifecycle: protective orders of this run are cancelled; verification fails
   run2.exclusiveWindow = true;
   run2.protectiveOrderIds = ["algo:7001"];
   c2.cancelOrder = async () => ({ order_id: "x", status: "Cancelled" }); // lies: order stays
-  await assert.rejects(() => cleanupRun(c2, run2, SYM), /orders are still open/);
+  await assert.rejects(() => cleanupRun(c2, run2, SYM), /CLEANUP_FAILED.*tracked orders still open/);
 });
 
 test("lifecycle: uncertain entry lookup failure halts cleanup with manual recovery", async () => {
@@ -259,7 +316,10 @@ test("lifecycle: uncertain entry lookup failure halts cleanup with manual recove
   const run = newRun("cb_tn_lookup", 0.002, "runlookup");
   run.positionSide = "LONG";
   run.entryAttempted = true;
-  await assert.rejects(() => cleanupRun(c, run, SYM), (e) => e instanceof CleanupError && /AMBIGUOUS/.test(e.message));
+  await assert.rejects(
+    () => cleanupRun(c, run, SYM),
+    (e: any) => e instanceof CleanupError && /CLEANUP_AMBIGUOUS/.test(e.message) && /symbol=BTCUSDT/.test(e.message)
+  );
   assert.equal(c.placeCalls.filter((o) => o.reduceOnly).length, 0);
   assert.equal(c.positions.length, 1);
 });
@@ -278,8 +338,73 @@ test("lifecycle: cleanup verification fails when our attributable exposure remai
     c.placeCalls.push(order);
     return { order_id: "lie-close", executed_qty: order.qty, status: "Filled" };
   };
-  await assert.rejects(() => cleanupRun(c, run, SYM), /Cleanup verification FAILED/);
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_FAILED.*cleanup verification failed/);
   assert.equal(c.positions.length, 1, "residual position remains visible");
+});
+
+test("lifecycle: final position query failure is CLEANUP_FAILED, never flat", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.002)];
+  c.failFinalPositions = true;
+  const run = newRun("cb_tn_vp", 0.002, "runvp");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_FAILED.*final verification query failed/);
+  assert.equal(c.positions.length, 0, "mock close happened but verification failed");
+});
+
+test("lifecycle: final order query failure is CLEANUP_FAILED, never zero orders", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.002)];
+  c.failFinalOrders = true;
+  c.openOrderCalls = 1; // cleanupRun itself has no earlier getOpenOrders call
+  const run = newRun("cb_tn_vo", 0.002, "runvo");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  await assert.rejects(() => cleanupRun(c, run, SYM), /CLEANUP_FAILED.*final verification query failed/);
+});
+
+test("lifecycle: failed close order is visible and leaves exposure/orders untouched", async () => {
+  const c = new MockClient();
+  c.positions = [pos("LONG", 0.002)];
+  c.orders = [ord("algo:7001")];
+  c.failPlace = true;
+  const run = newRun("cb_tn_closefail", 0.002, "runclosefail");
+  run.executedQty = 0.002;
+  run.side = "long";
+  run.positionSide = "LONG";
+  run.entryOrderId = "9001";
+  run.protectiveOrderIds = ["algo:7001"];
+  await assert.rejects(
+    () => cleanupRun(c, run, SYM),
+    (e: any) => e instanceof CleanupError && /CLEANUP_FAILED: close order submission failed/.test(e.message) && /protectiveOrderIds=\[algo:7001\]/.test(e.message)
+  );
+  assert.equal(c.positions.length, 1);
+  assert.equal(c.orders.length, 1);
+  assert.equal(c.cancelCalls.length, 0);
+});
+
+test("lifecycle: failed protective cancellation remains visible and fails verification", async () => {
+  const c = new MockClient();
+  c.orders = [ord("algo:7001")];
+  c.cancelOrder = async (symbol: string, id: string) => {
+    c.cancelCalls.push(id);
+    throw new Error("cancel endpoint timeout");
+  };
+  const run = newRun("cb_tn_cancel", 0.002, "runcancel");
+  run.protectiveOrderIds = ["algo:7001"];
+  await assert.rejects(
+    () => cleanupRun(c, run, SYM),
+    (e: any) =>
+      e instanceof CleanupError &&
+      /CLEANUP_FAILED/.test(e.message) &&
+      /tracked orders still open: algo:7001/.test(e.message) &&
+      /failedCancels=\[algo:7001\]/.test(e.message)
+  );
 });
 
 test("lifecycle: corrupt lock fails closed and is not auto-removed", () => {

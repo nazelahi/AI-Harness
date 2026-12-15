@@ -98,6 +98,8 @@ test("orchestration: happy path executes entry then cleans up fully", async () =
   const c = new OrchClient();
   const out = await runTestnetLifecycle({ client: c, env: ENV, lockDir: lockDir(), log: () => {} });
   assert.equal(out.aborted, false);
+  assert.equal(out.cleanupStatus, "CLEANED");
+  assert.equal(out.cleanupError, null);
   assert.equal(entryCalls(c).length, 1, "exactly one entry order");
   assert.equal(c.positions.length, 0, "flat after cleanup");
   assert.equal(c.orders.length, 0, "no leftover orders");
@@ -184,6 +186,7 @@ test("orchestration: entry failure skips trading stages but cleanup still verifi
   c.fail.place = new Error("exchange rejected");
   const out = await runTestnetLifecycle({ client: c, env: ENV, lockDir: lockDir(), log: () => {} });
   assert.equal(out.aborted, false, "entry failure is non-fatal");
+  assert.equal(out.cleanupStatus, "CLEANED");
   assert.equal(entryCalls(c).length, 1);
   assert.equal(c.positions.length, 0);
   const entryStep = out.steps.find((s) => s.name === "market_entry");
@@ -192,7 +195,7 @@ test("orchestration: entry failure skips trading stages but cleanup still verifi
   assert.equal(out.steps.find((s) => s.name === "protective_sl_tp"), undefined);
 });
 
-test("orchestration: external position opened mid-run is preserved, not flattened", async () => {
+test("orchestration: external position increase mid-run is CLEANUP_AMBIGUOUS and blocks close", async () => {
   const c = new OrchClient();
   // Simulate external actor: after entry fills, position grows beyond our qty
   const origPlace = c.placeOrder.bind(c);
@@ -204,15 +207,15 @@ test("orchestration: external position opened mid-run is preserved, not flattene
     return res;
   };
   const out = await runTestnetLifecycle({ client: c, env: ENV, lockDir: lockDir(), log: () => {} });
-  // Our attributable 0.002 closed; external 0.003 (or residual) must remain
-  const remaining = c.positions.filter((p) => p.symbol === SYM);
-  const ourClosed = out.cleanup?.closedQty ?? 0;
-  assert.ok(ourClosed <= 0.002 + 1e-9, "never closed more than attributable");
-  assert.ok(remaining.length >= 0);
-  if (remaining.length) {
-    assert.ok(Math.abs(remaining[0].size - 0.003) < 0.001 || remaining[0].size <= 0.003 + 1e-9,
-      "external residual preserved");
-  }
+  assert.equal(out.aborted, true, "ambiguous cleanup is a non-success result");
+  assert.equal(out.cleanupStatus, "CLEANUP_AMBIGUOUS");
+  assert.match(out.cleanupError || "", /CLEANUP_AMBIGUOUS.*quantity mismatch/);
+  assert.equal(out.cleanup?.closedQty ?? 0, 0, "no automatic cleanup close");
+  assert.equal(c.placeCalls.filter((o) => String(o.clientOrderId || "").endsWith("_flat")).length, 0);
+  // Exposure remains for manual recovery; only the earlier partial reduction was made.
+  assert.ok(c.positions.length > 0, "ambiguous exposure preserved");
+  const verifyStep = out.steps.find((s) => s.name === "final_flat_verify");
+  assert.equal(verifyStep?.ok, false, "final verification cannot succeed after ambiguous cleanup");
 });
 
 test("orchestration: two simultaneous invocations cannot both pass the lock", async () => {
@@ -230,7 +233,7 @@ test("orchestration: two simultaneous invocations cannot both pass the lock", as
   assert.ok(!fs.existsSync(path.join(dir, "testnet-lifecycle.lock")), "lock released after both finish");
 });
 
-test("orchestration: external position opened after preflight is preserved", async () => {
+test("orchestration: external opposite-side position after preflight is CLEANUP_AMBIGUOUS", async () => {
   const c = new OrchClient();
   c.dualMode = true; // hedge mode allows an unrelated opposite-side position to exist
   const origDual = c.getDualSidePosition.bind(c);
@@ -241,11 +244,13 @@ test("orchestration: external position opened after preflight is preserved", asy
     return mode;
   };
   const out = await runTestnetLifecycle({ client: c, env: ENV, lockDir: lockDir(), log: () => {} });
-  assert.equal(out.aborted, false);
+  assert.equal(out.aborted, true);
+  assert.equal(out.cleanupStatus, "CLEANUP_AMBIGUOUS");
+  assert.match(out.cleanupError || "", /CLEANUP_AMBIGUOUS/);
   const external = c.positions.find((p) => p.positionSide === "SHORT");
   assert.ok(external, "external SHORT position must survive");
   assert.equal(external.size, -0.01, "external size unchanged");
-  assert.equal(c.placeCalls.filter((o) => o.reduceOnly && o.side === "Buy").length, 0, "no close against external short");
+  assert.equal(c.placeCalls.filter((o) => String(o.clientOrderId || "").endsWith("_flat")).length, 0, "no automatic close against ambiguous exposure");
 });
 
 test("orchestration: unrelated order placed after preflight is reported, never cancelled", async () => {
@@ -272,6 +277,28 @@ test("orchestration: non-boolean position mode response aborts", async () => {
   assert.equal(out.aborted, true);
   assert.match(out.abortReason || "", /position_mode_read|boolean/i);
   assert.equal(c.placeCalls.length, 0);
+});
+
+test("orchestration: cleanup verification failure is non-success and keeps lock release safe", async () => {
+  const dir = lockDir();
+  const c = new OrchClient();
+  // Make the cleanup reduce-only close report filled without shrinking the position.
+  const origPlace = c.placeOrder.bind(c);
+  c.placeOrder = async (order: any) => {
+    if (order.reduceOnly && String(order.clientOrderId || "").endsWith("_flat")) {
+      c.placeCalls.push(order);
+      return { order_id: "lie-close", executed_qty: order.qty, status: "Filled" };
+    }
+    return origPlace(order);
+  };
+  const out = await runTestnetLifecycle({ client: c, env: ENV, lockDir: dir, log: () => {} });
+  assert.equal(out.aborted, true);
+  assert.equal(out.cleanupStatus, "CLEANUP_FAILED");
+  assert.match(out.cleanupError || "", /CLEANUP_FAILED.*cleanup verification failed/);
+  assert.ok(c.positions.length > 0, "residual exposure remains visible");
+  const verifyStep = out.steps.find((s) => s.name === "final_flat_verify");
+  assert.equal(verifyStep?.ok, false);
+  assert.ok(!fs.existsSync(path.join(dir, "testnet-lifecycle.lock")), "lock released after cleanup failure");
 });
 
 test("orchestration: lock is released on abort and on success", async () => {
