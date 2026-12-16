@@ -573,11 +573,11 @@ export function NewsView() {
       )}
 
       <div className="grid-eval">
-        <section className="pnl span2">
-          <div className="ph"><PhIcon code="CAT" /><span className="ph-title">{modelLabel} event catalysts</span><span className="ph-r">{forecasts.length ? `${forecasts.length} analyzed · injected into 4h context` : "awaiting headlines"}<ExpandBtn /></span></div>
-          <div className="pb tight">
+        <section className="pnl" style={{ height: 500, display: "flex", flexDirection: "column" }}>
+          <div className="ph" style={{ flex: "none" }}><PhIcon code="CAT" /><span className="ph-title">{modelLabel} event catalysts</span><span className="ph-r">{forecasts.length ? `${forecasts.length} analyzed · injected into 4h context` : "awaiting headlines"}<ExpandBtn /></span></div>
+          <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
             {forecasts.length ? (
-              <div className="table-scroll">
+              <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
                 <table className="t">
                   <thead><tr><th>Time</th><th>Impact</th><th>Sentiment</th><th>Horizon</th><th>Affected</th><th>Headline &amp; implication</th></tr></thead>
                   <tbody>
@@ -612,11 +612,11 @@ export function NewsView() {
             )}
           </div>
         </section>
-        <section className="pnl span2">
-          <div className="ph"><PhIcon code="TOP" /><span className="ph-title">Headlines</span><span className="ph-r">{headlines.length ? `${headlines.length} items` : "empty"}<ExpandBtn /></span></div>
-          <div className="pb tight">
+        <section className="pnl" style={{ height: 500, display: "flex", flexDirection: "column" }}>
+          <div className="ph" style={{ flex: "none" }}><PhIcon code="TOP" /><span className="ph-title">Headlines</span><span className="ph-r">{headlines.length ? `${headlines.length} items` : "empty"}<ExpandBtn /></span></div>
+          <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
             {headlines.length ? (
-              <div className="table-scroll">
+              <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
                 <table className="t"><tbody>
                   {headlines.map((h: any) => {
                     const href = safeHref(h.link);
@@ -786,11 +786,11 @@ export function LogView() {
       })()}
       <div className="grid-eval">
         {tab !== "events" && (
-          <section className="pnl span2">
-            <div className="ph"><PhIcon code="DIAG" /><span className="ph-title">Structured diagnostics</span><span className="ph-r">{diags.length}{diags.length !== allDiags.length ? ` of ${allDiags.length}` : ""} entries<ExpandBtn /></span></div>
-            <div className="pb tight">
+          <section className="pnl" style={{ height: 480, display: "flex", flexDirection: "column" }}>
+            <div className="ph" style={{ flex: "none" }}><PhIcon code="DIAG" /><span className="ph-title">Structured diagnostics</span><span className="ph-r">{diags.length}{diags.length !== allDiags.length ? ` of ${allDiags.length}` : ""} entries<ExpandBtn /></span></div>
+            <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
               {diags.length ? (
-                <div className="table-scroll">
+                <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
                   <table className="t">
                     <thead><tr><th>Time</th><th>Severity</th><th>Category</th><th>Market</th><th>Message</th></tr></thead>
                     <tbody>
@@ -811,11 +811,11 @@ export function LogView() {
           </section>
         )}
         {tab !== "diag" && (
-          <section className="pnl span2">
-            <div className="ph"><PhIcon code="LOG" /><span className="ph-title">System events</span><span className="ph-r">{filteredEv.length}{filteredEv.length !== ev.length ? ` of ${ev.length}` : ""} · live<ExpandBtn /></span></div>
-            <div className="pb tight">
+          <section className="pnl" style={{ height: 480, display: "flex", flexDirection: "column" }}>
+            <div className="ph" style={{ flex: "none" }}><PhIcon code="LOG" /><span className="ph-title">System events</span><span className="ph-r">{filteredEv.length}{filteredEv.length !== ev.length ? ` of ${ev.length}` : ""} · live<ExpandBtn /></span></div>
+            <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
               {filteredEv.length ? (
-                <div className="table-scroll">
+                <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
                   <table className="t">
                     <thead><tr><th>Time</th><th>Level</th><th>Kind</th><th>Market</th><th>Message</th></tr></thead>
                     <tbody>{filteredEv.map((e) => <tr key={e.id}><td className="muted">{dt(e.ts)}</td><td><span className={`tag ${lvl(e.level)}`}>{String(e.level)}</span></td><td>{e.kind}</td><td className="sym">{e.symbol ? <Sym symbol={e.symbol} size={14} /> : ""}</td><td className="wrap">{e.message ?? e.msg}</td></tr>)}</tbody>

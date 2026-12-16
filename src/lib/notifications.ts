@@ -3,7 +3,7 @@
 import { sound } from "./sound";
 import { selectSymbol } from "./data";
 import { openDecision } from "@/components/Monitor";
-import { setState } from "./store";
+import { getState, setState } from "./store";
 import { fx, px, sg, short, usd } from "./format";
 
 export type ToastType = "signal" | "trade" | "info" | "warn" | "error";
@@ -20,7 +20,7 @@ export type MacOSToast = {
   tag: string;
   title: string;
   symbol?: string;
-  action?: "long" | "short" | "flat" | "buy" | "sell" | "maker" | "close" | string;
+  action?: "long" | "short" | "flat" | "buy" | "sell" | "maker" | "close" | "error" | string;
   headline: string;
   details: ToastDetail[];
   reason?: string;
@@ -30,6 +30,31 @@ export type MacOSToast = {
   paused: boolean;
   onClick?: () => void;
 };
+
+const FLAT_PREF_KEY = "calibrain_notify_flat";
+
+let notifyFlatSignals = false;
+if (typeof window !== "undefined") {
+  try {
+    notifyFlatSignals = localStorage.getItem(FLAT_PREF_KEY) === "true";
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getNotifyFlatSignals(): boolean {
+  return notifyFlatSignals;
+}
+
+export function setNotifyFlatSignals(val: boolean): void {
+  notifyFlatSignals = Boolean(val);
+  try {
+    localStorage.setItem(FLAT_PREF_KEY, String(notifyFlatSignals));
+  } catch {
+    // ignore storage errors
+  }
+  listeners.forEach((fn) => fn());
+}
 
 let toasts: MacOSToast[] = [];
 const listeners = new Set<() => void>();
@@ -45,6 +70,8 @@ function syncTickTimer() {
       const next: MacOSToast[] = [];
       for (const t of toasts) {
         if (t.paused) {
+          // Keep relative timestamp fresh while hovered/paused
+          changed = true;
           next.push(t);
           continue;
         }
@@ -110,15 +137,25 @@ function recordRecent(key: string, ttlMs = 4000): boolean {
   return true;
 }
 
+function signalTagFor(dec: any): string {
+  const raw = String(dec?.model_provider || getState().ov?.kairos?.provider || "").trim().toLowerCase();
+  if (raw === "apple") return "APPLE SIGNAL";
+  if (raw === "gemini") return "GEMINI SIGNAL";
+  const label = String(getState().ov?.kairos?.label || "").trim().toUpperCase();
+  return label ? `${label} SIGNAL` : "MODEL SIGNAL";
+}
+
 /**
  * Trigger Signal Notification + macOS Chime
  */
-export function notifySignal(dec: any) {
+export function notifySignal(dec: any, opts?: { force?: boolean }) {
   if (!dec || !dec.symbol) return;
-  const dedupKey = `sig_${dec.id || ""}_${dec.symbol}_${dec.action}_${Math.floor((dec.ts || Date.now() / 1000) / 10)}`;
+  const action = (dec.action || "flat").toLowerCase();
+  if (action === "flat" && !notifyFlatSignals && !opts?.force) return;
+
+  const dedupKey = `sig_${dec.id || ""}_${dec.symbol}_${action}_${Math.floor((dec.ts || Date.now() / 1000) / 10)}`;
   if (!recordRecent(dedupKey)) return;
 
-  const action = (dec.action || "flat").toLowerCase();
   const symbol = dec.symbol;
 
   // Play macOS Signal Glass Chime
@@ -166,8 +203,8 @@ export function notifySignal(dec: any) {
   const toast: MacOSToast = {
     id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: "signal",
-    tag: "GEMINI SIGNAL",
-    title: `${short(symbol)} · ${action.toUpperCase()}`,
+    tag: signalTagFor(dec),
+    title: short(symbol),
     symbol,
     action,
     headline: action === "flat" ? "Neutral: No trade on this bar" : `${action.toUpperCase()} Signal Generated`,
@@ -235,8 +272,8 @@ export function notifyTrade(tr: any) {
   const toast: MacOSToast = {
     id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: "trade",
-    tag: "AUTO TRADE TRIGGERED",
-    title: `${short(tr.symbol)} · ${isClosed ? "CLOSED" : action.toUpperCase()}`,
+    tag: isClosed ? "POSITION CLOSED" : "AUTO TRADE",
+    title: short(tr.symbol),
     symbol: tr.symbol,
     action: isClosed ? "close" : action,
     headline,
@@ -257,13 +294,16 @@ export function notifyTrade(tr: any) {
 }
 
 /**
- * Handle server events (e.g. trade_open, trade_close, maker_fallback)
+ * Handle server events (trade_open, trade_close, maker_fallback, halt, order_error, error)
  */
 export function notifyEvent(ev: any) {
   if (!ev) return;
-  if (ev.kind === "trade_open" || ev.kind === "maker_fallback") {
+  const kind = String(ev.kind || "");
+  const level = String(ev.level || "");
+
+  if (kind === "trade_open" || kind === "maker_fallback") {
     if (ev.symbol && !recordRecent(`trd_ev_${ev.symbol}_open`, 2500)) return;
-    const dedupKey = `ev_${ev.kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
+    const dedupKey = `ev_${kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
     if (!recordRecent(dedupKey)) return;
     const msgStr = String(ev.msg || ev.message || "");
     const inferredAction = /\bshort\b|\bsell\b/i.test(msgStr) ? "short" : /\blong\b|\bbuy\b/i.test(msgStr) ? "long" : "trade";
@@ -272,7 +312,7 @@ export function notifyEvent(ev: any) {
       id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: "trade",
       tag: "AUTO TRADE",
-      title: `${ev.symbol ? short(ev.symbol) : "HARNESS"} · ORDER FILLED`,
+      title: ev.symbol ? short(ev.symbol) : "HARNESS",
       symbol: ev.symbol,
       action: inferredAction,
       headline: msgStr || "Auto-trade order executed",
@@ -288,9 +328,9 @@ export function notifyEvent(ev: any) {
     };
     toasts = [toast, ...toasts.slice(0, 3)];
     notifyChange();
-  } else if (ev.kind === "trade_close") {
+  } else if (kind === "trade_close") {
     if (ev.symbol && !recordRecent(`trd_ev_${ev.symbol}_close`, 2500)) return;
-    const dedupKey = `ev_${ev.kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
+    const dedupKey = `ev_${kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 3)}`;
     if (!recordRecent(dedupKey)) return;
     const msgStr = String(ev.msg || ev.message || "");
     sound.playTradeSound("close");
@@ -298,7 +338,7 @@ export function notifyEvent(ev: any) {
       id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       type: "trade",
       tag: "POSITION CLOSED",
-      title: `${ev.symbol ? short(ev.symbol) : "HARNESS"} · POSITION EXIT`,
+      title: ev.symbol ? short(ev.symbol) : "HARNESS",
       symbol: ev.symbol,
       action: "close",
       headline: msgStr || "Position closed",
@@ -314,6 +354,32 @@ export function notifyEvent(ev: any) {
     };
     toasts = [toast, ...toasts.slice(0, 3)];
     notifyChange();
+  } else if (level === "error" || kind === "halt" || kind === "order_error" || kind === "emergency") {
+    const dedupKey = `ev_err_${kind}_${ev.symbol || "global"}_${Math.floor((ev.ts || Date.now() / 1000) / 5)}`;
+    if (!recordRecent(dedupKey)) return;
+    const msgStr = String(ev.msg || ev.message || "Execution or risk alert triggered");
+    sound.playTradeSound("error");
+    const isHalt = kind === "halt" || /halt/i.test(msgStr);
+    const toast: MacOSToast = {
+      id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: "error",
+      tag: isHalt ? "RISK HALT" : "ENGINE ALERT",
+      title: ev.symbol ? short(ev.symbol) : "HARNESS",
+      symbol: ev.symbol,
+      action: "error",
+      headline: msgStr,
+      details: [{ label: "Severity", value: isHalt ? "Halted" : "Error", tone: "dn" }],
+      ts: Date.now(),
+      duration: 9500,
+      remainingMs: 9500,
+      paused: false,
+      onClick: () => {
+        if (ev.symbol) selectSymbol(ev.symbol);
+        setState({ view: "log" });
+      },
+    };
+    toasts = [toast, ...toasts.slice(0, 3)];
+    notifyChange();
   }
 }
 
@@ -321,20 +387,23 @@ export function notifyEvent(ev: any) {
  * Interactive test triggers for user verification
  */
 export function testSignalNotification(action: "long" | "short" = "long") {
-  notifySignal({
-    id: "test_" + Date.now(),
-    ts: Date.now() / 1000,
-    symbol: "BTCUSDT",
-    action,
-    price: 94350.25,
-    ev_long_r: action === "long" ? 1.62 : -0.74,
-    ev_short_r: action === "short" ? 1.48 : -0.85,
-    p_up: action === "long" ? 0.68 : 0.32,
-    sl_bp: 120,
-    tp_bp: 250,
-    setup_quality: 3.8,
-    reason: action === "long" ? "Strong taker volume burst + 4h trend alignment above EMA50" : "Bearish order book delta divergence + rejection at 24h high",
-  });
+  notifySignal(
+    {
+      id: "test_" + Date.now(),
+      ts: Date.now() / 1000,
+      symbol: "BTCUSDT",
+      action,
+      price: 94350.25,
+      ev_long_r: action === "long" ? 1.62 : -0.74,
+      ev_short_r: action === "short" ? 1.48 : -0.85,
+      p_up: action === "long" ? 0.68 : 0.32,
+      sl_bp: 120,
+      tp_bp: 250,
+      setup_quality: 3.8,
+      reason: action === "long" ? "Strong taker volume burst + 4h trend alignment above EMA50" : "Bearish order book delta divergence + rejection at 24h high",
+    },
+    { force: true }
+  );
 }
 
 export function testTradeNotification() {
@@ -349,5 +418,15 @@ export function testTradeNotification() {
     status: "open",
     sl: 93215.0,
     tp: 96700.0,
+  });
+}
+
+export function testErrorNotification() {
+  notifyEvent({
+    kind: "order_error",
+    level: "error",
+    symbol: "BTCUSDT",
+    ts: Date.now() / 1000,
+    msg: "Order rejected: margin check failed — automation paused",
   });
 }

@@ -498,13 +498,22 @@ export class AuthManager {
   }
 }
 
+const DEFAULT_FRAME_CSP =
+  "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://*.corp.google.com";
+
 export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-XSS-Protection", "0");
-  res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
-  if (req.path.startsWith("/api/") || req.path === "/stream") {
+  const isApiOrStream = req.path.startsWith("/api/") || req.path === "/stream";
+  if (isApiOrStream || process.env.CALIBRAIN_DENY_FRAME === "1") {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+  } else {
+    const envCsp = process.env.CSP_HEADER_VALUE?.trim();
+    res.setHeader("Content-Security-Policy", envCsp || DEFAULT_FRAME_CSP);
+  }
+  if (isApiOrStream) {
     res.setHeader("Cache-Control", "no-store");
   }
   next();

@@ -695,6 +695,8 @@ box-shadow: var(--shadow); overflow: hidden; }
 .a-mon .pb.tight > .t td:first-child, .a-mon .pb.tight > .t th:first-child { padding-left: 12px; }
 .a-mon .pb.tight > .t td:last-child, .a-mon .pb.tight > .t th:last-child { padding-right: 12px; }
 .ctlbar .toggle-field { height: 32px; }
+.ctlbar .nav-tabs { padding: 3px; border-radius: 12px; }
+.ctlbar .tab { height: 26px; padding: 0 10px; border-radius: 9px; font-size: 12px; }
 ::-webkit-scrollbar-corner { background: transparent; }
 @media (max-width: 560px) {
   .ctl { flex-wrap: wrap; white-space: normal; }
@@ -2089,7 +2091,7 @@ dialog.keys-sheet {
 /* ================================================================ macOS Toast Notifications */
 .macos-toast-stack {
   position: fixed;
-  top: 16px;
+  top: 62px;
   right: 16px;
   z-index: 9999;
   display: flex;
@@ -2191,15 +2193,23 @@ dialog.keys-sheet {
   transform: translateY(-2px);
   border-color: rgba(94, 234, 212, 0.45);
 }
+.macos-toast-card:focus-visible {
+  outline: 2px solid var(--accent-hi);
+  outline-offset: 2px;
+}
 
 .macos-toast-card.act-up {
-  border-top-color: rgba(52, 211, 153, 0.55);
+  border-color: rgba(52, 211, 153, 0.36);
 }
 .macos-toast-card.act-dn {
-  border-top-color: rgba(248, 113, 113, 0.55);
+  border-color: rgba(248, 113, 113, 0.36);
 }
 .macos-toast-card.macos-toast-trade {
-  border-top-color: rgba(56, 189, 248, 0.65);
+  border-color: rgba(56, 189, 248, 0.38);
+}
+.macos-toast-card.macos-toast-error {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(34, 12, 18, 0.94);
 }
 
 /* macOS Header */
@@ -2227,6 +2237,10 @@ dialog.keys-sheet {
   background: linear-gradient(135deg, rgba(20, 184, 166, 0.5), rgba(15, 118, 110, 0.7));
   color: #fff;
   box-shadow: 0 0 8px rgba(45, 212, 191, 0.4);
+}
+.macos-app-icon.err {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.7), rgba(185, 28, 28, 0.85));
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.45);
 }
 
 .macos-app-name {
@@ -2437,7 +2451,7 @@ dialog.keys-sheet {
 
 .macos-progress-bar {
   height: 100%;
-  transition: width 0.1s linear;
+  transition: width 0.25s linear;
 }
 .macos-progress-bar.up {
   background: linear-gradient(90deg, #10b981, #34d399);
@@ -2508,9 +2522,31 @@ dialog.keys-sheet {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   font: 500 12px var(--sans);
   color: var(--text-2);
   margin-bottom: 10px;
+}
+
+.sound-vol-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.sound-vol-ctl input[type="range"] {
+  width: 84px;
+  accent-color: #2dd4bf;
+  cursor: pointer;
+}
+.sound-vol-ctl input[type="range"]:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.sound-vol-pct {
+  width: 34px;
+  text-align: right;
+  font: 600 11px var(--mono);
+  color: var(--text);
 }
 
 .sound-popover-divider {
@@ -2563,16 +2599,26 @@ dialog.keys-sheet {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .macos-toast-header-bar,
+  .macos-toast-card,
+  .sound-popover {
+    animation: none;
+    transition: none;
+  }
+}
+
 @media (max-width: 600px) {
   .macos-toast-stack {
-    top: 10px;
+    top: 58px;
     right: 10px;
     left: 10px;
     width: auto;
   }
   .sound-popover {
-    right: auto;
-    left: 0;
+    right: 0;
+    left: auto;
+    max-width: calc(100vw - 20px);
   }
 }
 

@@ -6,14 +6,18 @@ import { Engine } from "./server/engine.ts";
 import { closeDb } from "./server/db.ts";
 
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.BIND_HOST?.trim() || "0.0.0.0";
+const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.K_CONFIGURATION);
+const isProd = process.env.NODE_ENV === "production" || (isCloudRun && process.env.NODE_ENV !== "development");
+const rawHost = process.env.BIND_HOST?.trim();
+const HOST =
+  (isCloudRun || isProd) && (!rawHost || rawHost === "127.0.0.1" || rawHost === "localhost" || rawHost === "::1")
+    ? "0.0.0.0"
+    : rawHost || "0.0.0.0";
 
 async function main() {
   const settings = new Settings();
   const engine = new Engine(settings);
-  await engine.start();
 
-  const isProd = process.env.NODE_ENV === "production";
   const { app, auth } = createApp(engine, { serveFrontend: isProd });
 
   if (!isProd) {
@@ -28,8 +32,15 @@ async function main() {
   const server = http.createServer(app);
   attachWebSocket(server, engine, auth);
 
-  server.listen(PORT, HOST, () => {
-    console.log(`AI Harness listening on http://${HOST}:${PORT}`);
+  await new Promise<void>((resolve) => {
+    server.listen(PORT, HOST, () => {
+      console.log(`AI Harness listening on http://${HOST}:${PORT}`);
+      resolve();
+    });
+  });
+
+  engine.start().catch((err) => {
+    console.error("Engine startup error:", err);
   });
 
   const shutdown = () => {

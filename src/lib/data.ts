@@ -164,8 +164,13 @@ export function connectSocket() {
       else if (kind === "settings") soon("ov", loadOverview);
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);
       else if (kind === "event") {
-        if (msg.data?.level === "trade" || (msg.data?.kind && String(msg.data.kind).startsWith("trade_"))) {
-          notifyEvent(msg.data);
+        const ev = msg.data;
+        if (
+          ev?.level === "trade" ||
+          ev?.level === "error" ||
+          (ev?.kind && (String(ev.kind).startsWith("trade_") || ev.kind === "halt" || ev.kind === "order_error" || ev.kind === "emergency"))
+        ) {
+          notifyEvent(ev);
         }
         setState((s) => ({ rev: { ...s.rev, events: s.rev.events + 1 } }));
       } else if (kind === "diagnostic") setState((s) => ({ rev: { ...s.rev, diagnostics: s.rev.diagnostics + 1 } }));

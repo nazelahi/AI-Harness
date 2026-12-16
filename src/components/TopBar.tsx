@@ -156,6 +156,10 @@ export function AppHeader() {
   };
 
 
+  const st = ov?.settings;
+  const explore = !!st?.exploration_mode;
+  const trading = !!st?.trading_enabled;
+
   return (
     <header className="app-header">
       <div className="brand" title="AI Harness: forward-testing harness for classification models">
@@ -211,16 +215,20 @@ export function AppHeader() {
         )}
       </form>
       <div className="cmd-right">
-        <nav className="nav-tabs" aria-label="Screens">
-          {VIEWS.map(([v, k, l, Icon]) => (
-            <button key={v} type="button" className={`tab${view === v ? " on" : ""}`} aria-current={view === v ? "page" : undefined}
-              aria-label={l} onClick={() => setState({ view: v })} data-tip={`${l} (${k})`}>
-              <Icon size={15} strokeWidth={1.6} aria-hidden="true" />{view === v && <span>{l}</span>}
-            </button>
-          ))}
-        </nav>
         {!locked && (
           <>
+            {st && (
+              <>
+                <label className={`toggle-field${explore ? " on-accent" : ""}`} data-tip="Exploration: trade the model's preferred side even when strict quality gates block it, at reduced risk. Safety gates still apply.">
+                  Explore
+                  <Switch checked={explore} onChange={onExplore} label="Explore mode" tone="accent" size="sm" />
+                </label>
+                <label className={`toggle-field${trading ? " on-ok" : ""}`} data-tip={`Allow the bot to place orders on your ${venueOf(st).label} account`}>
+                  Auto-trade
+                  <Switch checked={trading} onChange={onTrading} label="Auto-trade" tone="ok" size="sm" />
+                </label>
+              </>
+            )}
             {panelCustomized && (
               <button
                 className="iconbtn"
@@ -241,8 +249,14 @@ export function AppHeader() {
                 <RotateCcw size={15} strokeWidth={1.7} />
               </button>
             )}
+            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "strategy" } })} aria-label="Strategy" data-tip="Strategy · Brackets, entries, mirror averaging, trade trigger, filters, sizing, drift action">
+              <Workflow size={16} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "config" } })} aria-label="Settings" data-tip="Settings · Venue (demo / testnet), fees and slippage, risk, signal gates, execution, model budget">
+              <SlidersHorizontal size={16} strokeWidth={1.6} aria-hidden="true" />
+            </button>
             <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "keys" } })} aria-label="API keys" data-tip="API keys">
-              <KeyRound size={16} strokeWidth={1.6} />
+              <KeyRound size={16} strokeWidth={1.6} aria-hidden="true" />
             </button>
             <button className="btn danger" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">
               <OctagonX size={15} strokeWidth={1.7} aria-hidden="true" />Stop all
@@ -397,9 +411,9 @@ export async function setPosCap(v?: number) {
 /** Second row: what the bot trades on and with (timeframe, model, strategy, venue). */
 export function ControlBar() {
   const st = useStore((s) => s.ov?.settings);
+  const view = useStore((s) => s.view);
   if (!st) return null;
   const v = venueOf(st);
-  const explore = !!st.exploration_mode, trading = !!st.trading_enabled;
   const hold = st.horizon_minutes >= 60 ? `${st.horizon_minutes / 60}h` : `${st.horizon_minutes}m`;
   return (
     <div className="ctlbar">
@@ -416,23 +430,15 @@ export function ControlBar() {
       </div>
 
       <div className="ctl-group ctl-actions">
-        <label className={`toggle-field${explore ? " on-accent" : ""}`} data-tip="Exploration: trade the model's preferred side even when strict quality gates block it, at reduced risk. Safety gates still apply.">
-          Explore
-          <Switch checked={explore} onChange={onExplore} label="Explore mode" tone="accent" size="sm" />
-        </label>
-        <label className={`toggle-field${trading ? " on-ok" : ""}`} data-tip={`Allow the bot to place orders on your ${venueOf(st).label} account`}>
-          Auto-trade
-          <Switch checked={trading} onChange={onTrading} label="Auto-trade" tone="ok" size="sm" />
-        </label>
+        <nav className="nav-tabs" aria-label="Screens">
+          {VIEWS.map(([tabView, k, l, Icon]) => (
+            <button key={tabView} type="button" className={`tab${view === tabView ? " on" : ""}`} aria-current={view === tabView ? "page" : undefined}
+              aria-label={l} onClick={() => setState({ view: tabView })} data-tip={`${l} (${k})`}>
+              <Icon size={15} strokeWidth={1.6} aria-hidden="true" />{view === tabView && <span>{l}</span>}
+            </button>
+          ))}
+        </nav>
         <span className="ctl-sep" aria-hidden="true" />
-        <button className="btn sm" type="button" onClick={() => setState({ modal: { kind: "strategy" } })}
-          data-tip="Brackets, entries, mirror averaging, trade trigger, filters, sizing, drift action">
-          <Workflow size={14} strokeWidth={1.6} aria-hidden="true" />Strategy
-        </button>
-        <button className="btn sm" type="button" onClick={() => setState({ modal: { kind: "config" } })}
-          data-tip="Venue (demo / testnet), fees and slippage, risk, signal gates, execution, model budget">
-          <SlidersHorizontal size={14} strokeWidth={1.6} aria-hidden="true" />Settings
-        </button>
         <button type="button" className={`venue-chip ${v.isLive ? "live-env" : "test-env"}`} onClick={() => setState({ modal: { kind: "config" } })}
           data-tip={`Orders go to ${v.label}. Signals come from Binance Futures market data. Model ${st.model_id}. Click to change the venue.`}>
           <VenueLogo size={18} />{v.isLive ? "Binance Futures · LIVE" : "Binance Testnet"}
