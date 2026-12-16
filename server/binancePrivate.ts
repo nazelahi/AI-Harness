@@ -1126,7 +1126,7 @@ export class BinancePrivateClient {
   }
 
   /** Fetch exchangeInfo filters for a symbol when the caller didn't supply them. */
-  private async resolveInstrumentFilters(symbol: string): Promise<InstrumentFilters | undefined> {
+  async resolveInstrumentFilters(symbol: string): Promise<InstrumentFilters | undefined> {
     const key = symbol.toUpperCase();
     if (this.filtersCache.has(key)) return this.filtersCache.get(key) || undefined;
     try {
@@ -1937,6 +1937,34 @@ export class BinancePrivateStream {
                   },
                 ]);
               }
+            }
+          } else if (msg.e === "ALGO_UPDATE") {
+            const o = msg.o;
+            if (o && this.cb.onOrder) {
+              const aid = o.aid != null ? String(o.aid) : "";
+              const caid = String(o.caid || "");
+              const rawStatus = String(o.X || "");
+              const status = normalizeAlgoOrderStatus(rawStatus);
+              const ps = (o.ps === "LONG" || o.ps === "SHORT" ? o.ps : "BOTH") as "BOTH" | "LONG" | "SHORT";
+              const spawnedId = o.ai != null && String(o.ai) !== "0" && String(o.ai) !== "" ? String(o.ai) : undefined;
+              this.cb.onOrder([
+                {
+                  isAlgo: true,
+                  symbol: String(o.s || ""),
+                  orderId: aid ? `algo:${aid}` : caid ? `algo:${caid}` : "",
+                  spawnedOrderId: spawnedId,
+                  clientOrderId: caid,
+                  side: o.S === "BUY" ? "Buy" : "Sell",
+                  positionSide: ps,
+                  reduceOnly: Boolean(o.R),
+                  orderStatus: status,
+                  rawStatus,
+                  cumExecQty: Number(o.aq || 0),
+                  origQty: Number(o.q || 0),
+                  avgPrice: Number(o.ap || 0),
+                  rejectReason: String(o.rm || o.r || ""),
+                },
+              ]);
             }
           }
         } catch {
