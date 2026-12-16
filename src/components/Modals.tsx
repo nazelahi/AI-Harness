@@ -57,7 +57,7 @@ function ConfirmModal({ d }: { d: { title: string; message: string; confirmLabel
     setErr(null);
     try {
       await d.onConfirm();
-      setState((s) => (s.modal?.kind === "confirm" ? { modal: null } : {}));
+      setState((s) => (s.modal?.kind === "confirm" && s.modal.data === d ? { modal: null } : {}));
     } catch (e: any) {
       setErr(String(e?.message || e));
       setBusy(false);
@@ -331,7 +331,7 @@ function UniverseModal() {
             <thead><tr><th /><th>Symbol</th><th className="r">24h turnover $</th><th className="r">24h</th><th>{venue.isLive ? "Futures" : "Testnet"}</th><th className="r">{venue.isLive ? "Mainnet" : "Testnet"} bid / ask ≤20bp $</th><th className="r">Spread bp</th><th>Note</th></tr></thead>
             <tbody>
               {rows.map((c: any) => {
-                const on = sel.includes(c.symbol), b = c.testnet_book;
+                const on = sel.includes(c.symbol), b = venue.isLive ? c.mainnet_book : c.testnet_book;
                 const can = c.mainnet && c.testnet;
                 return (
                   <tr key={c.symbol} className={`click ${on ? "on sel" : ""}`} onClick={() => can && toggle(c.symbol)} style={can ? undefined : { opacity: 0.55, cursor: "not-allowed" }}>
@@ -339,7 +339,7 @@ function UniverseModal() {
                     <td className="sym"><Sym symbol={c.symbol} /></td>
                     <td className="r">{usd(c.turnover24h)}</td>
                     <td className={`r ${ud(c.pct24h)}`}>{sg(c.pct24h, 2, "%")}</td>
-                    <td>{c.testnet ? <span className="tag long">listed</span> : <span className="tag err">not listed</span>}</td>
+                    <td>{(venue.isLive ? c.mainnet : c.testnet) ? <span className="tag long">listed</span> : <span className="tag err">not listed</span>}</td>
                     <td className="r">{b?.ok ? `${usd(b.bid_usd_20bp)} / ${usd(b.ask_usd_20bp)}` : b ? <span className="muted">{b.reason}</span> : "—"}</td>
                     <td className="r">{b?.ok ? fx(b.spread_bp, 2) : "—"}</td>
                     <td>{c.asset_type !== "crypto" && <span className="tag amb" data-tip={`Listed as a ${c.asset_type} perp: tracks a market with trading hours.`}>{String(c.asset_type).toUpperCase()}</span>} {b?.ok && b.thin ? <span className="tag part" data-tip={`Less than one max-size order ($${usd(u.thin_depth_usd)}) rests within 20bp on one side: entries will be partly filled`}>THIN BOOK</span> : ""}</td>

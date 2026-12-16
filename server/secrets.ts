@@ -150,7 +150,10 @@ function resolveBackendKey(dir: string): { key: Buffer; backendId: string } {
   if (envKey) return { key: sha256Key(envKey), backendId: "env" };
   if (registeredBackend) {
     const k = registeredBackend.getKey();
-    if (k && k.length === 32) return { key: k, backendId: registeredBackend.id };
+    if (!k || k.length !== 32) {
+      throw new Error("Registered credential backend is unavailable or returned an invalid key");
+    }
+    return { key: k, backendId: registeredBackend.id };
   }
   const k = machineDerivedBackend(dir).getKey();
   if (k) return { key: k, backendId: "machine-derived" };
@@ -292,10 +295,12 @@ export class SecretVault {
   private dir: string;
   private vaultPath: string;
   private migrated = false;
+  private onDiagnostic: (msg: string) => void;
 
-  constructor(baseDir = SECRETS_DIR, fileName = "secrets.enc.json") {
+  constructor(baseDir = SECRETS_DIR, fileName = "secrets.enc.json", onDiagnostic?: (msg: string) => void) {
     this.dir = baseDir;
     this.vaultPath = path.join(baseDir, fileName);
+    this.onDiagnostic = onDiagnostic || ((m) => console.warn(m));
   }
 
   /**
@@ -342,6 +347,9 @@ export class SecretVault {
     } catch {
       fileBad = true;
     }
+    if (dbVault && fileVault) {
+      return Number(fileVault.updated_at || 0) >= Number(dbVault.updated_at || 0) ? fileVault : dbVault;
+    }
     if (dbVault) return dbVault;
     if (fileVault) return fileVault;
     // Stored credential material exists but cannot be read — refuse to silently
@@ -355,11 +363,17 @@ export class SecretVault {
 
   private writeVault(vault: EncryptedVault): void {
     const json = JSON.stringify(vault, null, 2);
-    writeVaultToDb(json);
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.vaultPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, json, { mode: 0o600 });
     fs.renameSync(tmp, this.vaultPath);
+    // Persist to SQLite last so a DB failure leaves the newer file authoritative.
+    // SQLite is best-effort: an unavailable or failing DB must not break credential saves.
+    try {
+      writeVaultToDb(json);
+    } catch (err: any) {
+      this.onDiagnostic(`SQLite vault write failed: ${String(err?.message || err)}`);
+    }
   }
 
   setMany(updates: Record<string, string>): void {

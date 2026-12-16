@@ -142,6 +142,8 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
   }
   if (clone.trend_by_timeframe) {
     for (const blk of Object.values<any>(clone.trend_by_timeframe)) {
+      if (typeof blk.return_last_12_bars_pct === "number") blk.return_last_12_bars_pct = -blk.return_last_12_bars_pct;
+      if (typeof blk.bollinger_position_0_to_1 === "number") blk.bollinger_position_0_to_1 = Math.round((1 - blk.bollinger_position_0_to_1) * 1000) / 1000;
       if (typeof blk.ema20_dist_pct === "number") blk.ema20_dist_pct = -blk.ema20_dist_pct;
       if (typeof blk.ema50_dist_pct === "number") blk.ema50_dist_pct = -blk.ema50_dist_pct;
       if (typeof blk.rsi14 === "number") blk.rsi14 = Math.round((100 - blk.rsi14) * 10) / 10;
@@ -169,6 +171,21 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
     if (typeof clone.derivatives.accounts_long_share === "number") {
       clone.derivatives.accounts_long_share = Math.round((1 - clone.derivatives.accounts_long_share) * 1000) / 1000;
     }
+    const l15 = clone.derivatives.long_liquidations_15m_usd;
+    clone.derivatives.long_liquidations_15m_usd = clone.derivatives.short_liquidations_15m_usd;
+    clone.derivatives.short_liquidations_15m_usd = l15;
+    const l60 = clone.derivatives.long_liquidations_60m_usd;
+    clone.derivatives.long_liquidations_60m_usd = clone.derivatives.short_liquidations_60m_usd;
+    clone.derivatives.short_liquidations_60m_usd = l60;
+    if (clone.derivatives.liquidations_15m && typeof clone.derivatives.liquidations_15m === "object") {
+      const ll = clone.derivatives.liquidations_15m.long_liq_usd;
+      clone.derivatives.liquidations_15m.long_liq_usd = clone.derivatives.liquidations_15m.short_liq_usd;
+      clone.derivatives.liquidations_15m.short_liq_usd = ll;
+    }
+  }
+  if (clone.cross_market && typeof clone.cross_market === "object") {
+    if (typeof clone.cross_market.btc_return_1h_pct === "number") clone.cross_market.btc_return_1h_pct = -clone.cross_market.btc_return_1h_pct;
+    if (typeof clone.cross_market.btc_return_4h_pct === "number") clone.cross_market.btc_return_4h_pct = -clone.cross_market.btc_return_4h_pct;
   }
   if (clone.historical_base_rates) {
     const b = clone.historical_base_rates;
@@ -539,7 +556,7 @@ export class ModelClient {
       status === 502 ||
       status === 504 ||
       statusText === "UNAVAILABLE" ||
-      /UNAVAILABLE|high demand|overloaded|503|timed out|ECONNRESET|ETIMEDOUT/i.test(rawMsg);
+      /UNAVAILABLE|high demand|overloaded|\b503\b|\b500\b|\b502\b|\b504\b|timed out|timeout|aborted|ECONNRESET|ETIMEDOUT/i.test(rawMsg);
 
     if (transient && (status === 503 || statusText === "UNAVAILABLE" || /high demand/i.test(rawMsg))) {
       return {
@@ -777,8 +794,8 @@ export class ModelClient {
       ...res,
       requestedProvider: "gemini",
       actualProvider: "gemini",
-      actualModel: model,
-      fallbackOccurred: false,
+      actualModel: res.actualModel,
+      fallbackOccurred: res.actualModel !== model,
       fallbackReason: null,
       responseStatus: "success",
     };

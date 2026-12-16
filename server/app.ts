@@ -543,6 +543,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         return res.status(409).json({ error: `halted: ${engine.haltedReason}. Send clear_halt=true to resume.` });
       }
       engine.haltedReason = null;
+      engine.riskState.halt_origin = null;
+      engine.scheduleSave(true);
       auditSecurity(req, "warn", "Trading halt cleared and automation resumed");
     }
     engine.s.trading_enabled = enabled;
@@ -666,7 +668,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.post("/api/decision-tf", requireRateLimit(controlLimiter, "decision_tf"), (req, res) => {
     const tf = String(req.body?.tf || "");
-    if (!(tf in TF_PROFILES)) {
+    if (!Object.hasOwn(TF_PROFILES, tf)) {
       return res.status(400).json({ error: `timeframe must be one of ${Object.keys(TF_PROFILES).join(", ")} (minutes)` });
     }
     const need = engine.s.requiredRph(tf, engine.probe_rate);
@@ -806,7 +808,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.post("/api/config", requireRateLimit(controlLimiter, "config"), async (req, res) => {
     const s = engine.s;
     try {
-      const ch = s.parseConfig(req.body || {});
+      const body = req.body || {};
+      const confirmLive = body.confirm_live;
+      const { confirm_live: _confirmLive, confirmation_phrase: _confirmationPhrase, ...configBody } = body;
+      const ch = s.parseConfig(configBody);
       if (!Object.keys(ch).length) return res.json({ ...s.configView(), unchanged: true });
       if ("venue" in ch) {
         const target = ch.venue as "binance" | "binance-testnet";
@@ -817,7 +822,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         if (!k || !sec) {
           return res.status(409).json({ error: `no Binance ${target} keys saved yet; add them in KEYS first` });
         }
-        if (target === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
+        if (target === "binance" && !isLocalDirectRequest(req) && !confirmLive) {
           return res.status(400).json({
             error: "Switching remotely to LIVE Binance Futures requires confirm_live=true",
             live_confirmation_required: true,
@@ -830,8 +835,6 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       if ("kairos_news_max_per_hour" in ch) engine.newsBudget.perHour = ch.kairos_news_max_per_hour;
       if ("venue" in ch) {
         s.trading_enabled = false;
-        engine.haltedReason = null;
-        engine.reconciliationPending = false;
         engine.feed.venueRest = s.venue_spec.public_rest;
         for (const st of Object.values(engine.store.state)) {
           st.testnet_ticker = {};
@@ -848,7 +851,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
             : null;
         await engine.syncAccount();
         if (engine.privateClient) engine.startPrivateStream();
-        void Promise.all(s.symbols.map((sym) => engine.feed.pollDerivs(sym).catch(() => {})));
+        void Promise.all(s.symbols.map((sym) => engine.feed.pollDerivs(sym).catch((err: any) => { engine.recordDiagnostic("market_data", "warn", "pollDerivs failed for " + sym + ": " + String(err?.message || err)); })));
         engine.createRun(`Run ${engine.runs.length + 1} · ${s.venue_spec.label}`, `Switched venue to ${s.venue_spec.label}`);
         auditSecurity(req, "warn", `Switched execution venue to ${s.venue_spec.label}`);
         engine.emit("event", engine.recordEvent("warn", "venue", `switched venue to ${s.venue_spec.label}`));
@@ -916,7 +919,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const key = String(req.body?.api_key || "").trim();
     const secret = String(req.body?.api_secret || "").trim();
     const venue = String(req.body?.venue || engine.s.venue).trim().toLowerCase() as "binance" | "binance-testnet";
-    if (!(venue in VENUES)) return res.status(400).json({ error: "invalid venue" });
+    if (!Object.hasOwn(VENUES, venue)) return res.status(400).json({ error: "invalid venue" });
     if (!key || !secret) return res.status(400).json({ error: "both API key and secret are required" });
     if (key.length < 8 || secret.length < 8 || key.length > 256 || secret.length > 256 || /\s/.test(key) || /\s/.test(secret)) {
       return res.status(400).json({ error: "invalid API key or secret format" });

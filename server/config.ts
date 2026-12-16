@@ -253,6 +253,8 @@ export function saveEnv(updates: Record<string, string>): void {
   const secretUpdates: Record<string, string> = {};
   const plainUpdates: Record<string, string> = {};
   for (const [k, v] of Object.entries(updates)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "number" && !Number.isFinite(v)) continue;
     process.env[k] = v;
     if (SECRET_ENV_KEYS.has(k)) {
       secretUpdates[k] = v;
@@ -261,19 +263,16 @@ export function saveEnv(updates: Record<string, string>): void {
     }
   }
   if (Object.keys(secretUpdates).length) {
-    try {
-      defaultVault.setMany(secretUpdates);
-    } catch {
-      // fallback to process.env only
-    }
+    // Persist secrets before reporting success; failures must surface to callers.
+    defaultVault.setMany(secretUpdates);
   }
   if (!Object.keys(plainUpdates).length) return;
   try {
     const existingRaw = readKvFromDb("settings_env");
     const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, string>) : {};
     writeKvToDb("settings_env", JSON.stringify({ ...existing, ...plainUpdates }));
-  } catch {
-    // ignore db write errors
+  } catch (err: any) {
+    console.warn("settings_env db write failed:", String(err?.message || err));
   }
   const envPath = path.resolve(process.cwd(), ".env");
   try {
@@ -294,8 +293,8 @@ export function saveEnv(updates: Record<string, string>): void {
       if (!seen.has(k)) out.push(`${k}=${v}`);
     }
     fs.writeFileSync(envPath, out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n", { mode: 0o600 });
-  } catch {
-    // Ephemeral filesystem fallback: keep in process.env
+  } catch (err: any) {
+    console.warn("env file write failed:", String(err?.message || err));
   }
 }
 
@@ -392,7 +391,7 @@ export class Settings {
     this.horizon_bars = envInt("CTB_HORIZON_BARS", 24);
     this.atr_tf = process.env.CTB_ATR_TF || "15";
     const requestedProvider = (process.env.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
-    this.model_provider = requestedProvider in MODELS ? requestedProvider : "gemini";
+    this.model_provider = Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
     this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120);
     this.kairos_max_requests_per_hour = envInt("CTB_KAIROS_MAX_RPH", 100);
     this.kairos_concurrency = envInt("CTB_KAIROS_CONCURRENCY", 2);

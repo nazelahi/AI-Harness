@@ -41,6 +41,7 @@ export function EvalView() {
   const runsData = useRuns(revEval);
   const [m, setM] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
+  const evalReqRef = useRef(0);
   const hasFilters = Boolean(f.symbol || f.tf || f.hours || f.qset || f.run || f.model);
 
   const buildQuery = useCallback(() => {
@@ -55,10 +56,14 @@ export function EvalView() {
   }, [f]);
 
   const load = useCallback(async () => {
+    const reqId = ++evalReqRef.current;
     try {
-      setM(await api("/api/metrics?" + buildQuery()));
+      const data = await api("/api/metrics?" + buildQuery());
+      if (reqId !== evalReqRef.current) return;
+      setM(data);
       setErr(null);
     } catch (e: any) {
+      if (reqId !== evalReqRef.current) return;
       setErr(String(e?.message || e));
     }
   }, [buildQuery]);

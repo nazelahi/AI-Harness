@@ -431,6 +431,7 @@ export function PerfChart() {
           color: cssVar(SERIES_C[i % 5]), lineWidth: 2, title: short(sym), priceLineVisible: false, crosshairMarkerRadius: 3,
           priceFormat: { type: "custom", minMove: 0.01, formatter: (v: number) => sg(v, 2, "%") },
         });
+      series.current[sym].applyOptions({ color: cssVar(SERIES_C[i % 5]) });
       const pts = Array.from(
         perf[sym].reduce((acc, [t, v]) => {
           if (Number.isFinite(t) && Number.isFinite(v)) acc.set(t, v);

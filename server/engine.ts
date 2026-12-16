@@ -128,6 +128,7 @@ export interface TradeRecord {
   entry_slip_bp: number | null;
   exit_slip_bp: number | null;
   exit_fills: number | null;
+  exit_order_ids?: string[];
   entry_wait_ms: number | null;
   entry_latency_ms: number | null;
   order_id?: string | null;
@@ -429,6 +430,7 @@ export class Engine {
   syncError: string | null = null;
   haltedReason: string | null = null;
   reconciliationPending = false;
+  restoreFailed = false;
   externalPositions: any[] = [];
   emergencyFailures: EmergencyFailureRecord[] = [];
   riskState: PersistedRiskState;
@@ -441,7 +443,9 @@ export class Engine {
   private nextId = { run: 1, dec: 1, trade: 1, event: 1, reading: 1, diag: 1 };
   private timers: ReturnType<typeof setInterval>[] = [];
   private makerTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private killEpoch = 0;
   private makerReconciling = new Set<number>();
+  private managedCloseFailureCounts = new Map<number, number>();
   private protectionInFlight = new Set<number>();
   private lastDecidedBarT = new Map<string, number>();
   private backfillAbort = new Set<string>();
@@ -503,19 +507,24 @@ export class Engine {
       }
     );
     const restored = this.restorePersistedState();
-    if (!restored) {
+    if (!restored && !this.restoreFailed) {
       this.run = this.createRun("Run 1", "Initial session");
       this.recordEvent("info", "startup", `Harness started on ${settings.venue_spec.label} (${settings.model_spec.label}, ${settings.decision_tf}m)`);
     } else {
       this.fitCalibrator();
-      if (this.persistence.diagnostics.recovered_from_backup) {
-        this.recordDiagnostic("persistence", "warn", `Recovered state from backup after load error: ${this.persistence.diagnostics.last_load_error}`);
+      if (this.restoreFailed) {
+        this.recordDiagnostic("persistence", "error", "Persisted state restore failed; reconciliation pending");
+        this.recordEvent("warn", "restore", "Persisted state restore failed; reconciliation pending");
+      } else {
+        if (this.persistence.diagnostics.recovered_from_backup) {
+          this.recordDiagnostic("persistence", "warn", `Recovered state from backup after load error: ${this.persistence.diagnostics.last_load_error}`);
+        }
+        this.recordEvent(
+          "info",
+          "restore",
+          `Restored ${this.decisions.length} decisions, ${this.trades.length} trades, ${this.runs.length} runs from disk`
+        );
       }
-      this.recordEvent(
-        "info",
-        "restore",
-        `Restored ${this.decisions.length} decisions, ${this.trades.length} trades, ${this.runs.length} runs from disk`
-      );
     }
 
     const dbHealth = getDbHealth();
@@ -688,6 +697,9 @@ export class Engine {
     const snap = this.persistence.load();
     if (!snap) return false;
     try {
+      if (!Array.isArray(snap.runs) || !Array.isArray(snap.decisions) || !Array.isArray(snap.trades) || !Array.isArray(snap.events) || !Array.isArray(snap.readings)) {
+        throw new Error("invalid persisted state arrays");
+      }
       if (snap.next_id) this.nextId = { ...this.nextId, ...snap.next_id };
       if (Array.isArray(snap.runs) && snap.runs.length) this.runs = snap.runs;
       if (Array.isArray(snap.decisions)) this.decisions = snap.decisions;
@@ -769,12 +781,16 @@ export class Engine {
       this.nextId.trade = Math.max(this.nextId.trade, ...this.trades.map((t) => (t.id || 0) + 1));
       this.nextId.event = Math.max(this.nextId.event, ...this.events.map((e) => (e.id || 0) + 1));
       return true;
-    } catch {
+    } catch (err: any) {
+      this.restoreFailed = true;
+      this.recordDiagnostic("persistence", "error", `Failed to restore persisted state: ${String(err?.message || err)}`);
+      this.haltTrading("Persisted state restore failed; awaiting exchange reconciliation", "reconciliation", null, "reconciliation");
+      this.reconciliationPending = true;
       return false;
     }
   }
 
-  private scheduleSave(immediate = false) {
+  scheduleSave(immediate = false) {
     if (immediate) this.persistence.flushNow();
     else this.persistence.scheduleSave(1500);
   }
@@ -901,7 +917,7 @@ export class Engine {
             if (!hasTracked) syncNeeded = true;
           }
         }
-        if (syncNeeded) this.syncAccount().catch(() => {});
+        if (syncNeeded) this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
       },
     });
     this.privateStream = stream;
@@ -1002,7 +1018,7 @@ export class Engine {
     for (const pTr of needProtection) {
       void this.ensureTradeProtection(pTr).catch(() => {});
     }
-    if (shouldSync) this.syncAccount().catch(() => {});
+    if (shouldSync) this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
   }
 
   handlePrivateOrder(rows: any[]): void {
@@ -1082,7 +1098,7 @@ export class Engine {
         }
       }
     }
-    if (shouldSync) this.syncAccount().catch(() => {});
+    if (shouldSync) this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
   }
 
   stopPrivateStream(): void {
@@ -1120,7 +1136,7 @@ export class Engine {
     }).catch(() => {});
 
     if (this.privateClient) {
-      await this.syncAccount().catch(() => {});
+      await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
       this.startPrivateStream();
     }
 
@@ -1133,7 +1149,7 @@ export class Engine {
     this.timers.push(
       setInterval(() => {
         this.labelPendingDecisions();
-        if (this.privateClient) this.syncAccount().catch(() => {});
+        if (this.privateClient) this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
       }, 15_000)
     );
 
@@ -1293,12 +1309,19 @@ export class Engine {
     t.closed_ts = row?.updated_ms ? row.updated_ms / 1000 : nowSec;
     t.exit_price = row?.exit_price || lastPx;
     t.fees = row ? roundTo((t.entry_fee ?? t.fees ?? 0) + (row.close_fee || 0), 4) : t.fees;
-    t.exit_fills = row?.fill_count || 1;
-    t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : t.pnl_usdt ?? 0;
+    t.exit_fills = row?.fill_count || t.exit_fills || 1;
+    if (row) {
+      t.pnl_usdt = roundTo(row.closed_pnl, 4);
+      t.close_error = null;
+    } else {
+      // Refuse to book a zero PnL and leave reconciled to the caller's decision.
+      t.pnl_usdt = t.pnl_usdt ?? null;
+      t.close_error = t.close_error || "No closed PnL row; accounting incomplete";
+    }
     t.realized_pnl = t.pnl_usdt;
-    t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
+    t.r_multiple = t.risk_usd > 0 && t.pnl_usdt != null ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
     t.r_mult = t.r_multiple;
-    t.close_error = null;
+    t.reconciled = Boolean(row);
     if (row && row.order_id && t.tp_order_id && row.order_id === t.tp_order_id) {
       t.close_reason = "target";
     } else if (row && row.order_id && t.sl_order_id && row.order_id === t.sl_order_id) {
@@ -1310,7 +1333,6 @@ export class Engine {
     } else {
       t.close_reason = reasonFallback;
     }
-    t.reconciled = true;
   }
 
   async reconcileWithExchange(
@@ -1336,13 +1358,20 @@ export class Engine {
     let reconciledAny = false;
 
     const findMatchingClosedRow = (t: TradeRecord) => {
-      const exact = closedRows.filter((r: any) => Boolean(r.order_id) && (r.order_id === t.sl_order_id || r.order_id === t.tp_order_id));
+      const exact = closedRows.filter(
+        (r: any) =>
+          Boolean(r.order_id) &&
+          (r.order_id === t.sl_order_id ||
+            r.order_id === t.tp_order_id ||
+            (Array.isArray(t.exit_order_ids) && t.exit_order_ids.includes(String(r.order_id))))
+      );
       if (exact.length) return this.mergeClosedRows(exact);
       return closedRows.find(
         (r: any) =>
           String(r.symbol || "").toUpperCase() === t.symbol &&
           this.positionSideCompatible(t, r) &&
-          r.updated_ms >= t.opened_ts * 1000 - 15_000
+          Number(r.updated_ms || 0) >= t.opened_ts * 1000 - 15_000 &&
+          Number(r.updated_ms || 0) <= now * 1000 + 15_000
       );
     };
 
@@ -1352,6 +1381,39 @@ export class Engine {
 
       if (t.status === "opening") {
         if (livePos && livePos.size > 0) {
+          // Do not absorb a pre-existing/manual position unless this trade's own
+          // order shows a fill. t.qty carries fills already observed in-process.
+          let confirmedFill = Number(t.qty || 0) > 0 || t.order_state === "partially_filled" || t.order_state === "filled";
+          if (!confirmedFill && (t.order_id || t.client_order_id) && this.privateClient && typeof this.privateClient.getOrder === "function") {
+            try {
+              const ord = await this.privateClient.getOrder(t.symbol, {
+                orderId: t.order_id || undefined,
+                clientOrderId: t.client_order_id || undefined,
+              });
+              if (ord && (Number(ord.executed_qty || 0) > 0 || ord.status === "Filled" || ord.status === "PartiallyFilled")) {
+                confirmedFill = true;
+              }
+            } catch {
+              // Lookup failed: do not treat the position as this trade's fill
+            }
+          }
+          const matchingOrdForFill =
+            (t.order_id && openOrdersById.get(String(t.order_id))) ||
+            openOrders.find(
+              (o: any) => o.symbol === t.symbol && t.client_order_id && o.client_order_id === t.client_order_id
+            );
+          if (!confirmedFill && matchingOrdForFill && Number(matchingOrdForFill.executed_qty || 0) > 0) {
+            confirmedFill = true;
+          }
+          if (!confirmedFill) {
+            this.recordDiagnostic(
+              "reconciliation",
+              "warn",
+              `Opening trade #${t.id} ${t.symbol} (${t.side}) not adopted: live position is not confirmed as this trade's fill`,
+              t.symbol
+            );
+            continue;
+          }
           if (!t.order_id && t.client_order_id && this.privateClient && typeof this.privateClient.getOrder === "function") {
             try {
               const ord = await this.privateClient.getOrder(t.symbol, { clientOrderId: t.client_order_id });
@@ -1389,6 +1451,15 @@ export class Engine {
               t.order_state = matchingOrd.executed_qty > 0 ? "partially_filled" : "new";
               reconciledAny = true;
             }
+            // Restored trades have no in-process maker timer; time out stale resting
+            // orders here so they cannot fill later without protection.
+            if (now - t.opened_ts > Math.max(8, this.s.maker_wait_s + 5)) {
+              await this.reconcileMakerEntry(t).catch((err) => {
+                this.recordDiagnostic("order", "error", `Restored maker reconciliation failed for ${t.symbol}: ${String(err?.message || err)}`, t.symbol);
+              });
+              reconciledAny = true;
+              continue;
+            }
             continue; // Still resting on exchange
           }
 
@@ -1416,6 +1487,21 @@ export class Engine {
                 if (ord.executed_qty > 0) {
                   // Order filled/partially filled and subsequently closed before reconciliation ran
                   const closedMatch = findMatchingClosedRow(t);
+                  if (!closedMatch) {
+                    t.status = "closed";
+                    t.closed_ts = now;
+                    t.close_reason = "exchange_closed_unverified";
+                    t.close_error = "No closed PnL row found for recovered opening trade; accounting incomplete";
+                    t.pnl_usdt = null;
+                    t.realized_pnl = null;
+                    t.reconciled = false;
+                    t.order_state = ord.status.toLowerCase() as any;
+                    this.riskState.accounting_state = "INCOMPLETE";
+                    this.riskState.accounting_error = `No closed PnL row for ${t.symbol} (${t.side})`;
+                    reconciledAny = true;
+                    this.recordDiagnostic("reconciliation", "warn", `Recovered opening trade #${t.id} ${t.symbol} closed on exchange but no closed PnL row; accounting incomplete`, t.symbol);
+                    continue;
+                  }
                   this.applyClosedTradeRow(t, closedMatch, "exchange", now);
                   t.order_state = ord.status.toLowerCase() as any;
                   reconciledAny = true;
@@ -1495,6 +1581,20 @@ export class Engine {
 
         // Position for (t.symbol, t.side) is no longer open on Binance: reconcile as closed — NEVER close opposite side
         const row = findMatchingClosedRow(t);
+        if (!row) {
+          t.status = "closed";
+          t.closed_ts = now;
+          t.close_reason = "exchange_closed_unverified";
+          t.close_error = "No closed PnL row found for vanished position; accounting incomplete";
+          t.pnl_usdt = null;
+          t.realized_pnl = null;
+          t.reconciled = false;
+          this.riskState.accounting_state = "INCOMPLETE";
+          this.riskState.accounting_error = `No closed PnL row for ${t.symbol} (${t.side})`;
+          this.recordDiagnostic("reconciliation", "warn", `Position ${t.symbol} (${t.side}) closed on exchange but no closed PnL row was found; accounting incomplete`, t.symbol);
+          reconciledAny = true;
+          continue;
+        }
         this.applyClosedTradeRow(t, row, "exchange", now);
         this.resolveEmergencyFailuresForSide(t.symbol, t.side);
         reconciledAny = true;
@@ -1526,7 +1626,7 @@ export class Engine {
         reconciledAny = true;
         this.recordDiagnostic("reconciliation", "info", `${t.symbol} (${t.side}) external SL update synced @ ${livePos.stop_loss}`, t.symbol);
       }
-      if (livePos.take_profit != null && t.tp_price != null && Math.abs(livePos.take_profit - t.tp_price) / Math.max(1e-9, t.tp_price) > 0.0005) {
+      if (livePos.take_profit != null && (t.tp_price == null || Math.abs(livePos.take_profit - t.tp_price) / Math.max(1e-9, t.tp_price) > 0.0005)) {
         t.tp_price = livePos.take_profit;
         t.tp_order_id = livePos.tp_order_id || t.tp_order_id;
         reconciledAny = true;
@@ -1842,14 +1942,38 @@ export class Engine {
           } else if (row.income_type === "REALIZED_PNL") {
             this.riskState.day_realized_pnl += row.income;
             const rowSec = row.time / 1000;
-            const matchedBot = this.trades.some(
-              (t) =>
-                t.symbol === row.symbol &&
-                (t.status === "closed" || t.status === "open") &&
-                ((t.closed_ts != null && Math.abs(t.closed_ts - rowSec) <= 120) ||
-                  Math.abs(t.opened_ts - rowSec) <= 120 ||
-                  (row.trade_id && t.order_id && String(t.order_id) === String(row.trade_id)))
-            );
+            let matchedById = false;
+            let matchedByTime = false;
+            const matchedBot = this.trades.some((t) => {
+              if (t.symbol !== row.symbol) return false;
+              if (t.status !== "closed" && t.status !== "open") return false;
+              if (row.trade_id) {
+                if (
+                  String(t.order_id || "") === String(row.trade_id) ||
+                  String(t.client_order_id || "") === String(row.trade_id) ||
+                  (Array.isArray(t.exit_order_ids) && t.exit_order_ids.includes(String(row.trade_id)))
+                ) {
+                  matchedById = true;
+                  return true;
+                }
+              }
+              const timeMatch =
+                (t.closed_ts != null && Math.abs(t.closed_ts - rowSec) <= 120) ||
+                Math.abs(t.opened_ts - rowSec) <= 120;
+              if (timeMatch) {
+                matchedByTime = true;
+                return true;
+              }
+              return false;
+            });
+            if (matchedBot && !matchedById && matchedByTime) {
+              this.recordDiagnostic(
+                "reconciliation",
+                "warn",
+                `Bot/manual PnL attribution for ${row.symbol} used time-only fallback for income ${row.tran_id}`,
+                row.symbol
+              );
+            }
             if (matchedBot) {
               this.riskState.day_bot_realized_pnl += row.income;
             } else {
@@ -2028,7 +2152,40 @@ export class Engine {
     };
   }
 
+  private syncInFlight: Promise<void> | null = null;
+  private syncQueued = false;
+  private syncDepth = 0;
+
   async syncAccount(): Promise<void> {
+    // Reentrancy-safe: calls originating inside syncAccountImpl must never await
+    // the in-flight promise (which would deadlock). They schedule a trailing
+    // resync and return immediately.
+    if (this.syncDepth > 0) {
+      this.syncQueued = true;
+      return Promise.resolve();
+    }
+    if (this.syncInFlight) {
+      this.syncQueued = true;
+      return this.syncInFlight;
+    }
+    this.syncQueued = false;
+    this.syncInFlight = (async () => {
+      this.syncDepth++;
+      try {
+        await this.syncAccountImpl();
+      } finally {
+        this.syncDepth--;
+        this.syncInFlight = null;
+        if (this.syncQueued) {
+          this.syncQueued = false;
+          void this.syncAccount();
+        }
+      }
+    })();
+    return this.syncInFlight;
+  }
+
+  async syncAccountImpl(): Promise<void> {
     if (!this.privateClient) {
       this.accountState = null;
       this.syncError = `no Binance ${this.s.venue} keys configured`;
@@ -2209,7 +2366,7 @@ export class Engine {
   }
 
   async setModel(provider: string) {
-    if (!(provider in MODELS)) throw new Error(`unknown model ${provider}`);
+    if (!Object.hasOwn(MODELS, provider)) throw new Error(`unknown model ${provider}`);
     if (provider === "apple" && !appleIntelligenceAvailable()) {
       throw new Error(appleIntelligenceStatus().reason || "Apple Intelligence is not available on this Mac");
     }
@@ -2773,7 +2930,7 @@ export class Engine {
       const positions = await this.privateClient.getPositions(true);
       const livePos = positions.find((p: any) => this.matchesTradePosition(tr, p));
       if (!livePos || livePos.size <= 0) {
-        await this.syncAccount().catch(() => {});
+        await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
         return false;
       }
       tr.qty = livePos.size;
@@ -2849,6 +3006,17 @@ export class Engine {
         await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
         return false;
       }
+    } catch (lookupErr: any) {
+      const msg = `Trade protection lookup failed on ${tr.symbol} (${tr.side}): ${String(lookupErr?.message || lookupErr)}`;
+      this.recordDiagnostic("order", "critical", msg, tr.symbol);
+      tr.protection_verified = false;
+      tr.reconciled = false;
+      if (tr.qty > 0) {
+        await this.emergencyCloseExposedPosition(tr, "protective_order_failure").catch(() => null);
+      } else {
+        await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
+      }
+      return false;
     } finally {
       this.protectionInFlight.delete(tr.id);
     }
@@ -2942,7 +3110,7 @@ export class Engine {
         tr.symbol
       );
       this.scheduleSave(true);
-      await this.syncAccount().catch(() => {});
+      await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
       return { closed: false, remainingSize, error: errMsg };
     }
 
@@ -2989,7 +3157,7 @@ export class Engine {
     this.emit("trade", tr);
     this.emit("event", this.recordEvent("warn", "emergency_close", `Emergency closed ${tr.symbol} (${tr.side}) after protection failure`, tr.symbol));
     this.scheduleSave(true);
-    await this.syncAccount().catch(() => {});
+    await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
     return { closed: true, remainingSize: 0, error: null };
   }
 
@@ -3008,7 +3176,8 @@ export class Engine {
   }
 
   private async executeSignalUnlocked(dec: DecisionRecord): Promise<void> {
-    if (!this.privateClient || dec.action === "flat" || !this.s.trading_enabled || this.haltedReason || this.reconciliationPending) return;
+    const startKillEpoch = this.killEpoch;
+    if (!this.privateClient || dec.action === "flat" || !this.s.trading_enabled || this.haltedReason || this.reconciliationPending || this.killEpoch !== startKillEpoch) return;
     if (this.emergencyFailures.some((f) => !f.resolved)) return;
     if (this.trades.some((t) => (t.status === "opening" || t.status === "open") && t.order_state === "uncertain")) return;
 
@@ -3185,11 +3354,17 @@ export class Engine {
         : this.trades.some((t) => t.symbol === dec.symbol && (t.status === "open" || t.status === "opening"));
       if (hasLocalConflict) return;
 
-      if (positions.length >= this.s.max_positions) {
-        rejectSignal("gate_skip", `max positions reached (${positions.length}/${this.s.max_positions})`);
+      const representedPosKeys = new Set(positions.map((p: any) => `${String(p.symbol || "").toUpperCase()}:${p.side}`));
+      const pendingOpening = this.trades.filter(
+        (t) => t.status === "opening" && !representedPosKeys.has(`${t.symbol}:${t.side}`)
+      );
+      const effectivePositionCount = positions.length + pendingOpening.length;
+      if (effectivePositionCount >= this.s.max_positions) {
+        rejectSignal("gate_skip", `max positions reached (${effectivePositionCount}/${this.s.max_positions})`);
         return;
       }
-      const sameSide = positions.filter((p: any) => p.side === dec.action).length;
+      const pendingSameSide = pendingOpening.filter((t) => t.side === dec.action).length;
+      const sameSide = positions.filter((p: any) => p.side === dec.action).length + pendingSameSide;
       if (sameSide >= this.s.max_same_side) {
         rejectSignal("gate_skip", `max same-side positions reached (${sameSide}/${this.s.max_same_side})`);
         return;
@@ -3429,6 +3604,10 @@ export class Engine {
 
       let orderRes: Awaited<ReturnType<BinancePrivateClient["placeOrder"]>>;
       try {
+        if (this.killEpoch !== startKillEpoch) {
+          removeProvisionalIfUntouched();
+          return;
+        }
         orderRes = await this.privateClient.placeOrder(
           {
             symbol: dec.symbol,
@@ -3624,17 +3803,39 @@ export class Engine {
       tr.status === "opening" ||
       (tr.status === "open" && (tr.order_state === "partially_filled" || tr.order_state === "new"));
     if (!this.privateClient || !stillActive || this.makerReconciling.has(tr.id)) return;
+    const startKillEpoch = this.killEpoch;
     this.makerReconciling.add(tr.id);
     const filters = this.getInstrumentFilters(tr.symbol);
     try {
       let cancelRes: Awaited<ReturnType<BinancePrivateClient["cancelOrder"]>> = null;
+      let cancelConfirmed = false;
+      const isTerminal = (status: string | undefined) =>
+        /^(cancelled|canceled|expired|filled|closed|rejected|expired_in_match)/i.test(String(status || ""));
       if (tr.order_id && typeof this.privateClient.cancelOrder === "function") {
         cancelRes = await this.privateClient.cancelOrder(tr.symbol, tr.order_id).catch(() => null);
+        if (cancelRes && isTerminal(cancelRes.status)) cancelConfirmed = true;
       } else if (!tr.order_id && tr.client_order_id && typeof this.privateClient.getOrder === "function") {
         const found = await this.privateClient.getOrder(tr.symbol, { clientOrderId: tr.client_order_id }).catch(() => null);
         if (found?.order_id && typeof this.privateClient.cancelOrder === "function") {
           tr.order_id = found.order_id;
           cancelRes = await this.privateClient.cancelOrder(tr.symbol, found.order_id).catch(() => null);
+          if (cancelRes && isTerminal(cancelRes.status)) cancelConfirmed = true;
+        }
+      }
+      // Verify cancellation actually landed; never assume a failed cancel succeeded.
+      if (!cancelConfirmed && tr.order_id && typeof this.privateClient.getOrder === "function") {
+        const ord = await this.privateClient.getOrder(tr.symbol, { orderId: tr.order_id }).catch(() => null);
+        if (!ord) cancelConfirmed = true; // not found => terminal/cancelled
+        else if (isTerminal(ord.status)) cancelConfirmed = true;
+      }
+      if (!cancelConfirmed && typeof this.privateClient.getOpenOrders === "function") {
+        try {
+          const open = await this.privateClient.getOpenOrders(tr.symbol);
+          if (!open.some((o: any) => String(o.order_id) === String(tr.order_id) || String(o.client_order_id) === String(tr.client_order_id))) {
+            cancelConfirmed = true;
+          }
+        } catch {
+          // state unknown; leave unconfirmed
         }
       }
 
@@ -3692,13 +3893,39 @@ export class Engine {
         // Order had fills and was already closed externally before reconciliation ran
         await this.syncAccount();
         return;
+      } else if (!cancelConfirmed) {
+        tr.order_state = "uncertain";
+        tr.reconciled = false;
+        this.recordDiagnostic("order", "critical", `Maker cancel unconfirmed for ${tr.symbol}; keeping trade opening for retry`, tr.symbol);
+        await this.syncAccount();
+        return;
       } else if (this.s.maker_fallback_taker && tr.ev_r != null && tr.ev_r >= this.s.min_edge_r) {
+        if (this.killEpoch !== startKillEpoch) {
+          tr.status = "unfilled";
+          tr.order_state = "cancelled";
+          tr.closed_ts = Date.now() / 1000;
+          tr.close_reason = "kill_switch";
+          tr.qty = 0;
+          tr.reconciled = true;
+          await this.syncAccount();
+          return;
+        }
         const { bid1, ask1 } = await this.getVenueBbo(tr.symbol, true);
         const mid = bid1 && ask1 ? (bid1 + ask1) / 2 : 0;
         const spreadBp = mid > 0 ? ((ask1 - bid1) / mid) * 10000 : 999;
         if (spreadBp <= this.s.max_spread_bp && bid1 && ask1) {
           const cap = this.s.max_entry_slip_bp / 10000;
           const capPx = roundStep(tr.side === "long" ? ask1 * (1 + cap) : bid1 * (1 - cap), filters.tickSize, "nearest");
+          if (this.killEpoch !== startKillEpoch) {
+            tr.status = "unfilled";
+            tr.order_state = "cancelled";
+            tr.closed_ts = Date.now() / 1000;
+            tr.close_reason = "kill_switch";
+            tr.qty = 0;
+            tr.reconciled = true;
+            await this.syncAccount();
+            return;
+          }
           const fbRes = await this.privateClient.placeOrder(
             {
               symbol: tr.symbol,
@@ -3733,6 +3960,16 @@ export class Engine {
             tr.entry_slip_bp = roundTo(((tr.side === "long" ? fillPx - tr.decision_price : tr.decision_price - fillPx) / tr.decision_price) * 10000, 2);
             tr.entry_fee = tr.fees;
             tr.reconciled = true;
+            if (this.killEpoch !== startKillEpoch) {
+              tr.status = "unfilled";
+              tr.order_state = "cancelled";
+              tr.closed_ts = Date.now() / 1000;
+              tr.close_reason = "kill_switch";
+              tr.qty = 0;
+              tr.reconciled = true;
+              await this.syncAccount();
+              return;
+            }
             try {
               const prot = await this.privateClient.placeProtectiveOrders({
                 symbol: tr.symbol,
@@ -3789,7 +4026,7 @@ export class Engine {
       const msg = redactSecrets(String(err?.message || err));
       this.recordDiagnostic("order", "error", `Maker entry reconciliation failed for ${tr.symbol}: ${msg}`, tr.symbol);
       tr.reconciled = false;
-      await this.syncAccount().catch(() => {});
+      await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
     } finally {
       this.makerReconciling.delete(tr.id);
     }
@@ -3973,6 +4210,7 @@ export class Engine {
       tr.close_reason = reason;
       tr.close_error = null;
       tr.exit_price = exitPx;
+      tr.exit_order_ids = exitOrderIds.slice();
       tr.exit_fills = fills || row?.fill_count || 1;
       tr.reconciled = true;
       if (refExit > 0) {
@@ -3990,14 +4228,29 @@ export class Engine {
       this.validationEpoch++;
       this.emit("trade", tr);
       this.emit("event", this.recordEvent("trade", "trade_close", `Managed exit ${tr.symbol} (${reason}, ${tr.exit_fills ?? 1} fill${(tr.exit_fills ?? 1) > 1 ? "s" : ""}) PnL ${tr.pnl_usdt} USDT`, tr.symbol));
+      this.managedCloseFailureCounts.delete(tr.id);
       this.scheduleSave(true);
       await this.syncAccount();
       return true;
     } catch (err: any) {
       const msg = redactSecrets(String(err?.message || err));
       tr.close_error = msg;
+      const count = (this.managedCloseFailureCounts.get(tr.id) || 0) + 1;
+      this.managedCloseFailureCounts.set(tr.id, count);
       this.recordDiagnostic("order", "error", `Managed exit failed on ${tr.symbol}: ${msg}`, tr.symbol);
       this.emit("event", this.recordEvent("error", "managed_exit_err", `${tr.symbol}: ${msg}`, tr.symbol));
+      if (count >= 2) {
+        this.recordEmergencyFailure({
+          symbol: tr.symbol,
+          side: tr.side,
+          position_side: tr.position_side || "BOTH",
+          context: "managed_exit",
+          remaining_size: tr.qty || 0,
+          error: msg,
+        });
+        this.haltTrading(`Managed exit failed on ${tr.symbol}: ${msg}`, "order", tr.symbol);
+      }
+      this.scheduleSave(true);
       return false;
     } finally {
       this.closingSymbols.delete(lockKey);
@@ -4168,6 +4421,7 @@ export class Engine {
   }
 
   async killAll(reason = "dashboard kill switch"): Promise<KillResult> {
+    this.killEpoch++;
     // Immediately block all new entries and pending maker fallback/entry timers before awaiting exchange calls
     this.s.trading_enabled = false;
     this.haltedReason = `Kill switch active: ${redactSecrets(reason)}`;
@@ -4242,6 +4496,7 @@ export class Engine {
       this.haltTrading(`Kill switch incomplete: ${failures.join("; ") || "remaining exposure unverified"}`, "halt");
     } else {
       this.haltedReason = `Kill switch completed: ${redactSecrets(reason)}`;
+      this.riskState.halt_origin = "halt";
       this.recordDiagnostic("halt", "warn", `Kill switch executed cleanly and verified flat: ${reason}`);
     }
     this.emit("event", this.recordEvent(verifiedFlat ? "warn" : "error", "kill", `Kill switch triggered (${verifiedFlat ? "verified flat" : "incomplete"}): ${reason}`));

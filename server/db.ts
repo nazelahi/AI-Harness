@@ -277,7 +277,13 @@ export function readVaultFromDb(): string | null {
 }
 
 export function writeVaultToDb(vaultJson: string): void {
-  writeKvToDb("secrets_vault", vaultJson);
+  const conn = initDb();
+  if (!conn) return; // SQLite unavailable: file is authoritative; best-effort only
+  try {
+    conn.prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)").run("secrets_vault", vaultJson, Date.now());
+  } catch (err: any) {
+    throw new Error(`SQLite vault write failed: ${String(err?.message || err)}`);
+  }
 }
 
 /**

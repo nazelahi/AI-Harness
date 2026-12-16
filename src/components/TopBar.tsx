@@ -83,6 +83,7 @@ export function AppHeader() {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState(0);
+  const [navigated, setNavigated] = useState(false);
 
   useEffect(() => {
     if (typeof navigator !== "undefined" && navigator.userAgent.includes("Electron")) {
@@ -121,7 +122,6 @@ export function AppHeader() {
     const views: Record<string, any> = { MON: "mon", EVAL: "eval", VALID: "valid", VAL: "valid", TRD: "trades", TRADES: "trades", NEWS: "news", N: "news", LOG: "log" };
     if (pc) return setPosCap(Number(pc[1]));
     if (ttf) return setState({ modal: { kind: "tf", data: ({ "1M": "1", "5M": "5", "15M": "15", "1H": "60" } as any)[ttf[1]] } });
-    if (sym) return selectSymbol(sym);
     if (tfm) return selectTf(tfm);
     if (views[raw]) return setState({ view: views[raw] });
     if (raw === "ASK" || raw === "PRB") return ask(raw === "PRB");
@@ -130,6 +130,7 @@ export function AppHeader() {
     if (["CONFIG", "CFG", "SET", "SETTINGS", "PREFS", "VENUE"].includes(raw)) return setState({ modal: { kind: "config" } });
     if (raw === "UNIV" || raw === "SYMBOLS" || raw === "SYM") return setState({ modal: { kind: "universe" } });
     if (raw === "HELP" || raw === "?") return setState({ modal: { kind: "help" } });
+    if (sym) return selectSymbol(sym);
     flash(`Unknown command "${raw}". Type HELP for the list.`);
   };
 
@@ -148,7 +149,7 @@ export function AppHeader() {
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (open && suggestions.length > 0 && suggestions[sel]) {
+    if (open && suggestions.length > 0 && navigated && suggestions[sel]) {
       return runCommand(suggestions[sel].value);
     }
     return runCommand(query);
@@ -168,15 +169,17 @@ export function AppHeader() {
           id="cmd"
           ref={input}
           value={query}
-          onChange={(e) => { setQuery(e.target.value); setOpen(true); setSel(0); }}
+          onChange={(e) => { setQuery(e.target.value); setOpen(true); setSel(0); setNavigated(false); }}
           onFocus={() => setOpen(true)}
           onBlur={() => setTimeout(() => setOpen(false), 120)}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown" && suggestions.length) {
               e.preventDefault();
+              setNavigated(true);
               setSel((i) => (i + 1) % suggestions.length);
             } else if (e.key === "ArrowUp" && suggestions.length) {
               e.preventDefault();
+              setNavigated(true);
               setSel((i) => (i - 1 + suggestions.length) % suggestions.length);
             } else if (e.key === "Escape") {
               setOpen(false);

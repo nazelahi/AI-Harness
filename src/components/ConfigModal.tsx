@@ -267,7 +267,10 @@ export function ConfigModal({
     setBusy(true);
     setMsg(null);
     try {
-      const r: any = await post("/api/config", { ...body, ...(draft.venue === "binance" ? { confirm_live: true } : {}) });
+      const r: any = await post("/api/config", {
+        ...body,
+        ...(venueChange?.k === "venue" && draft.venue === "binance" ? { confirm_live: true } : {}),
+      });
       setCur(r.values);
       setDraft(r.values);
       if (r.venue_switched) {

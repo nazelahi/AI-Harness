@@ -540,7 +540,7 @@ export class BinancePublicFeed {
         }
       }
       // Mark price, index price and funding: one batch call for all symbols.
-      const premiums = await binanceGet(MAINNET_REST, "/fapi/v1/premiumIndex").catch(() => null);
+      const premiums = await binanceGet(MAINNET_REST, "/fapi/v1/premiumIndex").catch((err) => { this.reportError("rest_poll", err); return null; });
       if (Array.isArray(premiums)) {
         for (const row of premiums) {
           const sym = String(row?.symbol || "");
@@ -560,7 +560,7 @@ export class BinancePublicFeed {
       }
       if (full) {
         // 24h stats, open interest and recent trades (tape + flow) also refresh every 10 s.
-        const stats = await binanceGet(MAINNET_REST, "/fapi/v1/ticker/24hr").catch(() => null);
+        const stats = await binanceGet(MAINNET_REST, "/fapi/v1/ticker/24hr").catch((err) => { this.reportError("rest_poll", err); return null; });
         if (Array.isArray(stats)) {
           const ts = Date.now() / 1000;
           for (const row of stats) {
@@ -588,8 +588,8 @@ export class BinancePublicFeed {
         await Promise.all(
           this.store.symbols.map(async (symbol) => {
             const [oi, trades] = await Promise.all([
-              binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol }).catch(() => null),
-              binanceGet(MAINNET_REST, "/fapi/v1/aggTrades", { symbol, limit: 100 }).catch(() => null),
+              binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol }).catch((err) => { this.reportError("rest_poll", err); return null; }),
+              binanceGet(MAINNET_REST, "/fapi/v1/aggTrades", { symbol, limit: 100 }).catch((err) => { this.reportError("rest_poll", err); return null; }),
             ]);
             const st = this.store.get(symbol);
             const oiQty = Number(oi?.openInterest);
@@ -629,7 +629,7 @@ export class BinancePublicFeed {
       }
       await Promise.all(
         Array.from(pairs.values()).map(async ({ symbol, tf }) => {
-          const rows = await binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 2 }).catch(() => null);
+          const rows = await binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 2 }).catch((err) => { this.reportError("rest_poll", err); return null; });
           if (!Array.isArray(rows) || !rows.length) return;
           const st = this.store.get(symbol);
           const bars = normalizeBinanceBars(rows, tf, Date.now());
@@ -692,9 +692,9 @@ export class BinancePublicFeed {
     const st = this.store.get(symbol);
     const nowMs = Date.now();
     const [ticker, ...klineRows] = await Promise.all([
-      binanceGet(MAINNET_REST, "/fapi/v1/ticker/24hr", { symbol }).catch(() => null),
+      binanceGet(MAINNET_REST, "/fapi/v1/ticker/24hr", { symbol }).catch((err) => { this.reportError("rest_poll", err); return null; }),
       ...TIMEFRAMES.map((tf) =>
-        binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 3 }).catch(() => null)
+        binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 3 }).catch((err) => { this.reportError("rest_poll", err); return null; })
       ),
     ]);
     if (ticker) {
@@ -845,7 +845,8 @@ export class BinancePublicFeed {
       const res = st.upsertBar(tf, bar);
       // Streaming klines carry the current price ~every 250ms-1s; count them as
       // fresh ticker evidence so a quiet aggTrade/ticker stream can't stale the gate.
-      if (Number.isFinite(bar.c) && bar.c > 0) {
+      // Rejected stale/out-of-order bars must not overwrite ticker price/freshness.
+      if (!res.staleIgnored && Number.isFinite(bar.c) && bar.c > 0) {
         st.ticker = { ...st.ticker, lastPrice: bar.c };
         st.ticker_ts = Date.now() / 1000;
       }

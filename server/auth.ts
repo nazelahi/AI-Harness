@@ -13,6 +13,7 @@ export interface AuthFileData {
   hash: string;
   claimed_at: number;
   kind?: PasscodeKind;
+  generation?: number;
 }
 
 export interface AuthStatus {
@@ -29,6 +30,7 @@ export interface SessionPayload {
   jti: string;
   iat: number;
   exp: number;
+  gen?: number;
 }
 
 const TOKEN_TTL_SEC = 12 * 3600;
@@ -150,20 +152,20 @@ export function validatePasscodeFormat(passcode: string): { ok: true; clean: str
 
 export class AuthManager {
   private authFilePath: string;
+  private revokedPath: string;
   private signingSecret: string;
   private revokedJtis = new Map<string, number>();
   private claimedRecord: AuthFileData | null = null;
+  private authFileCorrupt = false;
+  private credentialGeneration = 0;
   private failByIp = new Map<string, { count: number; lockoutUntilMs: number }>();
 
   constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
     const defaultDir = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data");
     this.authFilePath = opts.authFilePath || path.join(defaultDir, "auth.json");
-    let secret =
-      opts.signingSecret ||
-      process.env.CALIBRAIN_SESSION_SECRET?.trim() ||
-      process.env.CALIBRAIN_ACCESS_TOKEN?.trim() ||
-      "";
-    if (!secret) {
+    this.revokedPath = `${this.authFilePath}.revoked.json`;
+    let secret = (opts.signingSecret || process.env.CALIBRAIN_SESSION_SECRET?.trim() || "").trim();
+    if (secret.length < 32) {
       const persisted = readKvFromDb("session_signing_secret")?.trim();
       if (persisted && persisted.length >= 32) {
         secret = persisted;
@@ -174,6 +176,7 @@ export class AuthManager {
     }
     this.signingSecret = secret;
     this.loadClaimed();
+    this.loadRevoked();
   }
 
   private get envAccessToken(): string {
@@ -181,6 +184,7 @@ export class AuthManager {
   }
 
   private loadClaimed(): void {
+    this.authFileCorrupt = false;
     try {
       if (!fs.existsSync(this.authFilePath)) {
         this.claimedRecord = null;
@@ -189,8 +193,13 @@ export class AuthManager {
       const parsed = JSON.parse(fs.readFileSync(this.authFilePath, "utf8")) as AuthFileData;
       if (parsed && parsed.salt && parsed.hash) {
         this.claimedRecord = parsed;
+        this.credentialGeneration = Number(parsed.generation || 1);
+      } else {
+        this.authFileCorrupt = true;
+        this.claimedRecord = null;
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") this.authFileCorrupt = true;
       this.claimedRecord = null;
     }
   }
@@ -207,6 +216,48 @@ export class AuthManager {
       // ignore chmod failures on unsupported filesystems
     }
     this.claimedRecord = record;
+  }
+
+  private loadRevoked(): void {
+    try {
+      if (!fs.existsSync(this.revokedPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.revokedPath, "utf8"));
+      if (!Array.isArray(parsed)) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const entry of parsed) {
+        if (entry && typeof entry.jti === "string" && typeof entry.exp === "number" && entry.exp > nowSec) {
+          this.revokedJtis.set(entry.jti, entry.exp);
+        }
+      }
+      this.pruneRevoked();
+    } catch {
+      // Ignore corrupt revocation file; do not block startup.
+    }
+  }
+
+  private saveRevoked(): void {
+    try {
+      const dir = path.dirname(this.revokedPath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.revokedPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Array.from(this.revokedJtis.entries()).map(([jti, exp]) => ({ jti, exp })), null, 2), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, this.revokedPath);
+    } catch {
+      // Best-effort persistence; in-memory revocation still applies this process.
+    }
+  }
+
+  private pruneRevoked(): void {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of this.revokedJtis.entries()) {
+      if (exp <= nowSec) this.revokedJtis.delete(jti);
+    }
+    if (this.revokedJtis.size > 2000) {
+      const entries = Array.from(this.revokedJtis.entries()).sort((a, b) => a[1] - b[1]);
+      for (let i = 0; i + 2000 < entries.length; i++) {
+        this.revokedJtis.delete(entries[i][0]);
+      }
+    }
   }
 
   private hashPasscode(passcode: string, saltHex: string): string {
@@ -227,13 +278,14 @@ export class AuthManager {
     return null;
   }
 
-  issueSessionToken(sub = "operator"): { token: string; expiresAt: number } {
+  issueSessionToken(sub = "operator", gen = this.credentialGeneration): { token: string; expiresAt: number } {
     const now = Math.floor(Date.now() / 1000);
     const payload: SessionPayload = {
       sub,
       jti: crypto.randomBytes(16).toString("hex"),
       iat: now,
       exp: now + TOKEN_TTL_SEC,
+      gen,
     };
     const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
     const sig = crypto.createHmac("sha256", this.signingSecret).update(body).digest("base64url");
@@ -260,6 +312,7 @@ export class AuthManager {
       if (!payload || !payload.jti || typeof payload.exp !== "number") return null;
       if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
       if (this.revokedJtis.has(payload.jti)) return null;
+      if (this.claimedRecord && payload.gen !== this.credentialGeneration) return null;
       return payload;
     } catch {
       return null;
@@ -269,18 +322,9 @@ export class AuthManager {
   revokeToken(rawToken: string | undefined | null): void {
     const payload = this.verifyToken(rawToken);
     if (payload?.jti && payload.jti !== "env") {
-      const nowSec = Math.floor(Date.now() / 1000);
       this.revokedJtis.set(payload.jti, payload.exp);
-      if (this.revokedJtis.size > 2000) {
-        for (const [jti, exp] of this.revokedJtis.entries()) {
-          if (exp <= nowSec) this.revokedJtis.delete(jti);
-        }
-        while (this.revokedJtis.size > 5000) {
-          const oldestKey = this.revokedJtis.keys().next().value;
-          if (!oldestKey) break;
-          this.revokedJtis.delete(oldestKey);
-        }
-      }
+      this.pruneRevoked();
+      this.saveRevoked();
     }
   }
 
@@ -375,6 +419,7 @@ export class AuthManager {
   }
 
   claim(passcode: string): { token: string; expiresAt: number } {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to claim");
     if (this.envAccessToken) {
       throw new Error("Operator passcode is already managed by CALIBRAIN_ACCESS_TOKEN");
     }
@@ -387,12 +432,15 @@ export class AuthManager {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = this.hashPasscode(parsed.clean, salt);
-    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind });
+    const generation = (this.credentialGeneration || 0) + 1;
+    this.credentialGeneration = generation;
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });
     this.clearFailures();
-    return this.issueSessionToken("operator");
+    return this.issueSessionToken("operator", generation);
   }
 
   login(passcode: string, clientKey = "global"): { token: string; expiresAt: number } {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to log in");
     const now = Date.now();
     this.assertNotLockedOut(clientKey, now);
     const clean = (passcode || "").trim();
@@ -421,6 +469,7 @@ export class AuthManager {
     bypassCurrentCheck = false,
     clientKey = "global",
   ): { token: string; expiresAt: number } {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to change passcode");
     if (this.envAccessToken) {
       throw new Error("Operator passcode is managed by CALIBRAIN_ACCESS_TOKEN");
     }
@@ -441,9 +490,11 @@ export class AuthManager {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = this.hashPasscode(parsed.clean, salt);
-    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind });
+    const generation = (this.credentialGeneration || 0) + 1;
+    this.credentialGeneration = generation;
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });
     this.clearFailures();
-    return this.issueSessionToken("operator");
+    return this.issueSessionToken("operator", generation);
   }
 }
 
@@ -451,6 +502,8 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-XSS-Protection", "0");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
   if (req.path.startsWith("/api/") || req.path === "/stream") {
     res.setHeader("Cache-Control", "no-store");
   }

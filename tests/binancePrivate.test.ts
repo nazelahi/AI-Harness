@@ -573,7 +573,7 @@ test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and d
   const out = await client.closePositionMarket("BTCUSDT", SAMPLE_FILTERS);
   assert.equal(out.closed, false);
   assert.equal(out.remainingSize, 0.02);
-  assert.deepEqual(cancelledOrderIds, ["6001"]);
+  assert.deepEqual(cancelledOrderIds, []);
 });
 
 test("BinancePrivateStream handles listen-key renewal, listenKeyExpired reconnect, single-connection guard, and updates", async () => {

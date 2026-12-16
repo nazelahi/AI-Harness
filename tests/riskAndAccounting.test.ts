@@ -705,3 +705,246 @@ test("Phase 2 [12]: Max drawdown & consecutive loss emergency halts trigger and 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("syncAccount reentrancy: reconciliation triggering reconcileMakerEntry does not deadlock", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-sync-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir);
+    const now = Date.now() / 1000;
+    eng.privateClient = {
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 0, currency: "USDT" }),
+      getClosedPnl: async () => [],
+      getInstrumentFilters: () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 }),
+      cancelOrder: async () => ({ status: "Cancelled", executed_qty: 0 }),
+      getOrder: async () => null,
+      placeProtectiveOrders: async () => ({ slOrder: { order_id: "sl" }, tpOrder: { order_id: "tp" }, verified: true }),
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    eng.trades.push({
+      id: 1, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "opening", entry_mode: "maker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 0, notional: 50000, risk_usd: 10, ev_r: 0.2,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: null, tp_order_id: null, reconciled: false, protection_verified: false,
+      order_state: "new", client_order_id: "cid", order_id: "oid",
+    } as any);
+    const orig = (eng as any).reconcileWithExchange.bind(eng);
+    (eng as any).reconcileWithExchange = async (...args: any[]) => {
+      await (eng as any).reconcileMakerEntry(eng.trades[0]);
+      return { discrepancies: [] };
+    };
+    let resolved = false;
+    const p = eng.syncAccount().then(() => { resolved = true; });
+    await Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("syncAccount deadlock")), 3000))]);
+    assert.equal(resolved, true);
+    (eng as any).reconcileWithExchange = orig;
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("closed-PnL missing row marks accounting incomplete", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-closedpnl-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir);
+    eng.s.symbols = ["BTCUSDT"];
+    const now = Date.now() / 1000;
+    eng.privateClient = {
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getClosedPnl: async () => [],
+      getWalletBalance: async () => ({ total: 1000, available: 900, equity: 1000, unrealized_pnl: 0, currency: "USDT" }),
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    eng.trades.push({
+      id: 1, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "open", entry_mode: "taker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 1, notional: 50000, risk_usd: 10, ev_r: 0.2,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: "sl", tp_order_id: "tp", reconciled: true, protection_verified: true,
+    } as any);
+    await eng.reconcileWithExchange(
+      { total: 1000, available: 900, equity: 1000, unrealized_pnl: 0 },
+      [],
+      [],
+      []
+    );
+    const t = eng.trades[0];
+    assert.equal(t.status, "closed");
+    assert.equal(t.pnl_usdt, null);
+    assert.equal(t.reconciled, false);
+    assert.equal(eng.riskState.accounting_state, "INCOMPLETE");
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale maker cancel failure keeps trade uncertain", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-maker-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir);
+    const now = Date.now() / 1000;
+    let protectedCalled = false;
+    eng.privateClient = {
+      getPositions: async () => [],
+      getOpenOrders: async () => [{ order_id: "oid", client_order_id: "cid" }],
+      getOrder: async () => ({ order_id: "oid", status: "New", executed_qty: 0 }),
+      cancelOrder: async () => { throw new Error("network"); },
+      placeProtectiveOrders: async () => { protectedCalled = true; return { slOrder: { order_id: "sl" }, tpOrder: { order_id: "tp" }, verified: true }; },
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    const tr = {
+      id: 1, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "opening", entry_mode: "maker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 0, notional: 50000, risk_usd: 10, ev_r: 0.2,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: null, tp_order_id: null, reconciled: false, protection_verified: false,
+      order_state: "new", client_order_id: "cid", order_id: "oid",
+    } as any;
+    eng.trades.push(tr);
+    await (eng as any).reconcileMakerEntry(tr);
+    assert.equal(tr.status, "opening");
+    assert.equal(tr.order_state, "uncertain");
+    assert.equal(protectedCalled, false);
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale maker cancel success marks unfilled", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-maker-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir);
+    const now = Date.now() / 1000;
+    eng.privateClient = {
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getOrder: async () => null,
+      cancelOrder: async () => ({ status: "Cancelled", executed_qty: 0 }),
+      placeProtectiveOrders: async () => ({ slOrder: { order_id: "sl" }, tpOrder: { order_id: "tp" }, verified: true }),
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    const tr = {
+      id: 2, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "opening", entry_mode: "maker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 0, notional: 50000, risk_usd: 10, ev_r: 0.1,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: null, tp_order_id: null, reconciled: false, protection_verified: false,
+      order_state: "new", client_order_id: "cid2", order_id: "oid2",
+    } as any;
+    eng.trades.push(tr);
+    await (eng as any).reconcileMakerEntry(tr);
+    assert.equal(tr.status, "unfilled");
+    assert.equal(tr.order_state, "expired");
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale maker partial fill protects position", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-maker-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir);
+    const now = Date.now() / 1000;
+    let protectedCalled = false;
+    eng.privateClient = {
+      getPositions: async () => [{ symbol: "BTCUSDT", side: "long", positionSide: "LONG", size: 0.5, entry_price: 50000 }],
+      getOpenOrders: async () => [],
+      getOrder: async () => ({ status: "Cancelled", executed_qty: 0.5 }),
+      cancelOrder: async () => ({ status: "Cancelled", executed_qty: 0.5 }),
+      placeProtectiveOrders: async () => { protectedCalled = true; return { slOrder: { order_id: "sl" }, tpOrder: { order_id: "tp" }, verified: true }; },
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    const tr = {
+      id: 3, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "opening", entry_mode: "maker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 1, notional: 50000, risk_usd: 10, ev_r: 0.2,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: null, tp_order_id: null, reconciled: false, protection_verified: false,
+      order_state: "new", client_order_id: "cid3", order_id: "oid3",
+    } as any;
+    eng.trades.push(tr);
+    await (eng as any).reconcileMakerEntry(tr);
+    assert.equal(tr.status, "open");
+    assert.equal(protectedCalled, true);
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("kill epoch during maker fallback prevents order placement", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-kill-"));
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  try {
+    const { eng } = makeFreshEngine(dir, { maker_fallback_taker: true, min_edge_r: 0, max_spread_bp: 1000, max_entry_slip_bp: 100 } as any);
+    const now = Date.now() / 1000;
+    let placeOrderCalled = false;
+    eng.privateClient = {
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getOrder: async () => null,
+      cancelOrder: async () => ({ status: "Cancelled", executed_qty: 0 }),
+      getVenueBbo: async () => {
+        (eng as any).killEpoch++;
+        return { bid1: 50000, ask1: 50001 };
+      },
+      placeOrder: async () => { placeOrderCalled = true; return { order_id: "fb" }; },
+      placeProtectiveOrders: async () => ({ slOrder: { order_id: "sl" }, tpOrder: { order_id: "tp" }, verified: true }),
+    } as any;
+    (eng as any).getInstrumentFilters = () => ({ tickSize: 0.1, qtyStep: 0.001, minQty: 0.001, minNotional: 5 });
+    (eng as any).getVenueBbo = async () => {
+      (eng as any).killEpoch++;
+      return { bid1: 50000, ask1: 50001 };
+    };
+    const tr = {
+      id: 4, run_id: 1, decision_id: 1, symbol: "BTCUSDT", side: "long", position_side: "LONG",
+      mode: "strict", status: "opening", entry_mode: "maker", opened_ts: now - 100, closed_ts: null,
+      ref_price: 50000, decision_price: 50000, entry_price: 50000, exit_price: null,
+      requested_qty: 1, qty: 0, notional: 50000, risk_usd: 10, ev_r: 0.5,
+      sl_price: 49900, tp_price: 50100, exchange_sl_price: 49900, horizon_min: 30,
+      fees: 0, pnl_usdt: null, realized_pnl: null, r_multiple: null, r_mult: null,
+      close_reason: null, entry_slip_bp: 0, exit_slip_bp: null, exit_fills: null, entry_wait_ms: 0, entry_latency_ms: 5,
+      sl_order_id: null, tp_order_id: null, reconciled: false, protection_verified: false,
+      order_state: "new", client_order_id: "cid4", order_id: "oid4",
+    } as any;
+    eng.trades.push(tr);
+    await (eng as any).reconcileMakerEntry(tr);
+    assert.equal(placeOrderCalled, false);
+  } finally {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

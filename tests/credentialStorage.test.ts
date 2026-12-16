@@ -140,15 +140,13 @@ test("credentials: registered backend (Electron safeStorage stand-in) is used an
   }
 });
 
-test("credentials: backend returning null falls back to machine-derived (documented, not plaintext)", () => {
+test("credentials: registered backend returning null fails closed", () => {
   resetSecretKeyCache();
   registerMasterKeyBackend({ id: "broken", securityLevel: "unavailable", getKey: () => null });
   try {
     const dir = tmpDir();
     const vault = new SecretVault(dir);
-    vault.setMany({ K: "v" });
-    assert.equal(vault.backendInfo().id, "machine-derived");
-    assert.equal(vault.getAll().K, "v");
+    assert.throws(() => vault.setMany({ K: "v" }), /Registered credential backend is unavailable/);
   } finally {
     resetSecretKeyCache();
   }

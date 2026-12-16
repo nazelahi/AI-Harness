@@ -962,7 +962,7 @@ export class BinancePrivateClient {
         warning = "Income history cursor stalled without progress; treating history as incomplete";
         break;
       }
-      cursorStart = maxTime + 1;
+      cursorStart = maxTime;
     }
 
     return {
@@ -1178,8 +1178,7 @@ export class BinancePrivateClient {
       params.price = f ? formatStep(rawPx, f.tickSize, "nearest") : String(rawPx);
     }
     // Algo API only accepts MARK_PRICE / CONTRACT_PRICE working types.
-    const wt = String(order.workingType || "").toUpperCase();
-    params.workingType = wt === "MARK_PRICE" ? "MARK_PRICE" : "CONTRACT_PRICE";
+    params.workingType = mapWorkingType(order.workingType);
     if (order.closePosition) params.closePosition = "true";
     if (order.reduceOnly) params.reduceOnly = "true";
     if (!order.closePosition && order.qty != null && Number(order.qty) > 0) {
@@ -1195,6 +1194,18 @@ export class BinancePrivateClient {
       return normalized;
     } catch (err: any) {
       this.onDiagnostic?.("binance_algo_order_error", `${symbol} ${params.side} ${algoType} failed: ${err?.message || err}`, "error");
+      // Idempotent reconciliation: a timed-out or ambiguous failure may have
+      // created the order. Return the existing order instead of forcing a retry
+      // that could duplicate protective SL/TP orders.
+      try {
+        const open = await this.getOpenOrders(symbol);
+        const existing = open.find(
+          (o) => o.client_order_id === clientAlgoId || o.order_id === `algo:${clientAlgoId}`
+        );
+        if (existing) return existing;
+      } catch {
+        // Lookup failed: preserve the original error
+      }
       throw err;
     }
   }
@@ -1565,7 +1576,7 @@ export class BinancePrivateClient {
     const rem = remPos?.size ?? 0;
 
     // Cancel leftover protective/closing orders only for THIS position side, and preserve stops on partial close when requested
-    if (rem <= 0 || !opts.preserveStopsIfPartial) {
+    if (rem <= 0 || opts.preserveStopsIfPartial === false) {
       let remainingOpen: NormalizedOrder[] = [];
       try {
         remainingOpen = await this.getOpenOrders(upper);

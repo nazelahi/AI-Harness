@@ -15,10 +15,18 @@ import { MacOSToastContainer } from "./MacOSToasts";
 
 /** Polls only what has no push channel; everything that moves arrives over /ws. */
 function every(ms: number, fn: () => Promise<unknown>, isCancelled: () => boolean) {
-  const id = setInterval(() => {
+  const run = () => {
     if (!isCancelled() && !document.hidden) fn().catch(() => {});
-  }, ms);
-  return () => clearInterval(id);
+  };
+  const id = setInterval(run, ms);
+  const onVisibility = () => {
+    if (!document.hidden) run();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+  return () => {
+    clearInterval(id);
+    document.removeEventListener("visibilitychange", onVisibility);
+  };
 }
 
 export default function Terminal() {
