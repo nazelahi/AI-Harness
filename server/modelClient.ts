@@ -372,13 +372,47 @@ function compactQuestionsForApple(questions: Record<string, any>, targetIds: str
   for (const qid of targetIds) {
     const q = questions[qid];
     if (!q) continue;
+    const instructions = q.instructions
+      ? String(q.instructions).replace(/\s*\(key:\s*[A-Za-z0-9_]+?\)\s*/gi, " ").trim().slice(0, 220)
+      : "";
     out[qid] = {
       type: q.type,
-      ...(q.instructions ? { instructions: String(q.instructions).slice(0, 220) } : {}),
+      ...(instructions ? { instructions } : {}),
       ...(q.criteria && typeof q.criteria === "object" ? { keys: Object.keys(q.criteria) } : {}),
     };
   }
   return out;
+}
+
+function appleAnswerAliases(questions: Record<string, any>, targetIds: string[]): Record<string, string> {
+  const aliases: Record<string, string> = {};
+  for (const qid of targetIds) {
+    const m = String(questions[qid]?.instructions || "").match(/\(key:\s*([A-Za-z0-9_]+)\)/i);
+    if (m && m[1] !== qid) aliases[m[1]] = qid;
+  }
+  return aliases;
+}
+
+function normalizeAppleAnswerValue(q: any, value: any): any {
+  let v = value;
+  if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) v = Number(v);
+  if (typeof v === "number" && Number.isFinite(v)) {
+    if (q?.type === "noul") return { p: v };
+    if (q?.type === "score") return { score: v };
+    if (q?.type === "choice") return { probs: v };
+    return value;
+  }
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const numericKeys = Object.keys(v).filter((k) => v[k] !== null && v[k] !== "" && Number.isFinite(Number(v[k])));
+    if (q?.type === "noul" && numericKeys.length === 1) {
+      const hasProbKey = v.p !== undefined || v.prob !== undefined || v.probability !== undefined || v.true !== undefined || (v.probs && typeof v.probs === "object");
+      if (!hasProbKey) return { p: v[numericKeys[0]] };
+    }
+    if (q?.type === "score" && numericKeys.length === 1) {
+      if (v.score === undefined && v.value === undefined && v.expected === undefined) return { score: v[numericKeys[0]] };
+    }
+  }
+  return v;
 }
 
 export interface ModelClientDeps {
@@ -596,6 +630,24 @@ export class ModelClient {
       const buildPrompt = (missing: string[] = []) => {
         const targetIds = missing.length ? missing : required;
         const targetQuestions = compactQuestionsForApple(questions, targetIds);
+        const shapeExamples = targetIds
+          .map((id) => {
+            const q = questions[id];
+            if (!q) return null;
+            if (q.type === "noul") return `"${id}":{"p":0.55}`;
+            if (q.type === "score") return `"${id}":{"score":2}`;
+            if (q.type === "choice") {
+              const keys =
+                q.criteria && typeof q.criteria === "object" && !Array.isArray(q.criteria) ? Object.keys(q.criteria) : [];
+              const probs = keys.length
+                ? keys.map((k) => `"${k}":${(1 / keys.length).toFixed(3)}`).join(",")
+                : '"option":0.5';
+              return `"${id}":{"probs":{${probs}}}`;
+            }
+            return null;
+          })
+          .filter(Boolean)
+          .join(",");
         return (
           "You are a quantitative perpetual-futures probabilistic forecaster.\n" +
           "Return one valid JSON object only. No markdown, no code fences, no prose, no trailing commas.\n" +
@@ -603,12 +655,14 @@ export class ModelClient {
           "The top-level object must have exactly one key, \"answers\".\n" +
           "Each answer must use numeric values only, never strings, null, or booleans.\n" +
           "For choice questions, probs must include every option key from that question's keys array and sum to 1.\n" +
-          "For noul questions, p must be a number from 0 to 1.\n" +
-          "For score questions, score must be a number from 0 to 4.\n" +
+          "For noul questions, the answer must be an object with \"p\" as a number from 0 to 1 (not a bare number).\n" +
+          "For score questions, the answer must be an object with \"score\" as a number from 0 to 4.\n" +
+          "Use the exact question ids as the keys inside answers.\n" +
           "Anchor on historical_base_rates, multi-timeframe trend, order flow, order book, and derivatives.\n" +
           "Do not omit any required id and do not add extra ids.\n\n" +
           `Questions:\n${JSON.stringify(targetQuestions)}\n\n` +
           `Market state:\n${JSON.stringify(compactState)}\n\n` +
+          `Answer shape example (replace numbers with your numeric forecasts):\n{"answers":{${shapeExamples}}}\n\n` +
           `Return {\"answers\":{...}} with all ${targetIds.length} question ids.\n` +
           (missing.length ? `The previous response was missing or invalid for: ${missing.join(", ")}. Return corrected numeric answers for those ids.\n` : "") +
           "Return now:"
@@ -639,11 +693,25 @@ export class ModelClient {
             break;
           }
           lastInvalidText = null;
-          const candidateAnswers = parsed?.answers || parsed?.results || parsed;
+          let candidateAnswers = parsed?.answers || parsed?.results || parsed;
+          if (Array.isArray(candidateAnswers)) {
+            const asObject: Record<string, any> = {};
+            for (const item of candidateAnswers) {
+              if (item && typeof item === "object" && typeof item.id === "string") {
+                const { id, ...rest } = item;
+                asObject[id] = Object.keys(rest).length ? rest : item;
+              }
+            }
+            candidateAnswers = asObject;
+          }
+          const aliases = appleAnswerAliases(questions, required);
           if (candidateAnswers && typeof candidateAnswers === "object" && !Array.isArray(candidateAnswers)) {
             for (const [k, v] of Object.entries(candidateAnswers)) {
-              if (required.includes(k) && v && typeof v === "object") {
-                accumulatedAnswers[k] = v;
+              const qid = required.includes(k) ? k : aliases[k];
+              if (!qid || v === null || v === undefined) continue;
+              const normalized = normalizeAppleAnswerValue(questions[qid], v);
+              if (normalized && typeof normalized === "object" && !Array.isArray(normalized)) {
+                accumulatedAnswers[qid] = normalized;
               }
             }
           }

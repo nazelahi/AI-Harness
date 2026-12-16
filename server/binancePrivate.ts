@@ -318,6 +318,11 @@ export function normalizeAlgoOrderStatus(rawStatus: string): string {
 }
 
 /** Normalize a /fapi/v1/algoOrder or /fapi/v1/openAlgoOrders row. */
+function boolFlag(v: any): boolean {
+  if (typeof v === "string") return v.trim().toLowerCase() === "true";
+  return Boolean(v);
+}
+
 export function normalizeBinanceAlgoOrder(raw: any): NormalizedOrder {
   const algoId = raw?.algoId ?? raw?.algo_id;
   const orderType = String(raw?.orderType || raw?.order_type || raw?.type || "").toUpperCase();
@@ -338,8 +343,8 @@ export function normalizeBinanceAlgoOrder(raw: any): NormalizedOrder {
     price: Number(raw?.price ?? 0),
     avg_price: Number(raw?.actualPrice ?? raw?.avgPrice ?? 0),
     stop_price: Number.isFinite(trigger) && trigger > 0 ? trigger : null,
-    reduce_only: Boolean(raw?.reduceOnly),
-    close_position: Boolean(raw?.closePosition),
+    reduce_only: boolFlag(raw?.reduceOnly),
+    close_position: boolFlag(raw?.closePosition),
     time_in_force: String(raw?.timeInForce || ""),
     working_type: String(raw?.workingType || ""),
     status,
@@ -505,8 +510,8 @@ export function normalizeBinanceOrder(o: any): NormalizedOrder {
     price: Number(o.price ?? 0),
     avg_price: Number(o.avgPrice ?? 0),
     stop_price: o.stopPrice != null && Number(o.stopPrice) > 0 ? Number(o.stopPrice) : null,
-    reduce_only: Boolean(o.reduceOnly),
-    close_position: Boolean(o.closePosition),
+    reduce_only: boolFlag(o.reduceOnly),
+    close_position: boolFlag(o.closePosition),
     time_in_force: String(o.timeInForce || ""),
     working_type: String(o.workingType || ""),
     status: normalizeBinanceOrderStatus(rawStatus),
@@ -1275,37 +1280,101 @@ export class BinancePrivateClient {
 
     let slOrder: NormalizedOrder | null = null;
     let tpOrder: NormalizedOrder | null = null;
+    const conditionalTypes = ["STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT", "TRAILING_STOP_MARKET"];
+
+    // Binance -4130 blocks a second closePosition stop/take-profit order in the
+    // same direction. Only pre-existing conflicting orders are eligible here;
+    // orders placed earlier in this call are excluded.
+    const isConflictingClosePosition = (o: NormalizedOrder, tpKind: boolean) => {
+      const rawType = String(o.raw_type || "").toUpperCase();
+      if (!conditionalTypes.includes(rawType) || !o.close_position) return false;
+      const sameKind = tpKind
+        ? rawType === "TAKE_PROFIT_MARKET" || rawType === "TAKE_PROFIT"
+        : rawType === "STOP_MARKET" || rawType === "STOP" || rawType === "TRAILING_STOP_MARKET";
+      if (!sameKind) return false;
+      if (o.side !== exitSide) return false;
+      if (o.positionSide && o.positionSide !== "BOTH" && o.positionSide !== hedgePosSide) return false;
+      const placedIds = [slOrder?.order_id, tpOrder?.order_id].filter(Boolean) as string[];
+      const placedClientIds = [slOrder?.client_order_id, tpOrder?.client_order_id].filter(Boolean) as string[];
+      if (placedIds.includes(o.order_id)) return false;
+      if (o.client_order_id && placedClientIds.includes(o.client_order_id)) return false;
+      return true;
+    };
+
+    const restoreConflicts = async (cancelled: NormalizedOrder[]) => {
+      for (const old of cancelled) {
+        const rawType = String(old.raw_type || "").toUpperCase();
+        if (!old.stop_price || old.stop_price <= 0) continue;
+        if (!["STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT"].includes(rawType)) continue;
+        await this.placeOrder(
+          {
+            symbol,
+            side: exitSide,
+            orderType: rawType === "TAKE_PROFIT_MARKET" || rawType === "TAKE_PROFIT" ? "TakeProfitMarket" : "StopMarket",
+            stopPrice: old.stop_price,
+            closePosition: true,
+            workingType: old.working_type || workingType,
+            positionSide: hedgePosSide,
+            clientOrderId: generateClientOrderId(`${prefix}_rst`),
+          },
+          opts.filters
+        ).catch(() => null);
+      }
+    };
+
+    const placeWithConflictRecovery = async (order: OrderRequest): Promise<NormalizedOrder> => {
+      try {
+        return await this.placeOrder(order, opts.filters);
+      } catch (err: any) {
+        if (!(err instanceof BinanceError) || err.code !== -4130) throw err;
+        const open = await this.getOpenOrders(symbol).catch(() => [] as NormalizedOrder[]);
+        const tpKind = order.orderType === "TakeProfitMarket";
+        const conflicts = open.filter((o) => isConflictingClosePosition(o, tpKind));
+        if (!conflicts.length) throw err;
+        const cancelled: NormalizedOrder[] = [];
+        for (const o of conflicts) {
+          const done = await this.cancelOrder(symbol, o.order_id).catch(() => null);
+          if (done) cancelled.push(o);
+        }
+        if (!cancelled.length) throw err;
+        this.onDiagnostic?.(
+          "binance_protective_conflict",
+          `${symbol} ${order.orderType} hit -4130; cancelled ${cancelled.length} existing closePosition order(s) and retrying`,
+          "warn"
+        );
+        try {
+          return await this.placeOrder(order, opts.filters);
+        } catch (retryErr: any) {
+          await restoreConflicts(cancelled);
+          throw retryErr;
+        }
+      }
+    };
 
     if (opts.stopLoss != null && Number(opts.stopLoss) > 0) {
-      slOrder = await this.placeOrder(
-        {
-          symbol,
-          side: exitSide,
-          orderType: "StopMarket",
-          stopPrice: opts.stopLoss,
-          closePosition: true,
-          workingType,
-          positionSide: hedgePosSide,
-          clientOrderId: generateClientOrderId(`${prefix}_sl`),
-        },
-        opts.filters
-      );
+      slOrder = await placeWithConflictRecovery({
+        symbol,
+        side: exitSide,
+        orderType: "StopMarket",
+        stopPrice: opts.stopLoss,
+        closePosition: true,
+        workingType,
+        positionSide: hedgePosSide,
+        clientOrderId: generateClientOrderId(`${prefix}_sl`),
+      });
     }
 
     if (opts.takeProfit != null && Number(opts.takeProfit) > 0) {
-      tpOrder = await this.placeOrder(
-        {
-          symbol,
-          side: exitSide,
-          orderType: "TakeProfitMarket",
-          stopPrice: opts.takeProfit,
-          closePosition: true,
-          workingType,
-          positionSide: hedgePosSide,
-          clientOrderId: generateClientOrderId(`${prefix}_tp`),
-        },
-        opts.filters
-      );
+      tpOrder = await placeWithConflictRecovery({
+        symbol,
+        side: exitSide,
+        orderType: "TakeProfitMarket",
+        stopPrice: opts.takeProfit,
+        closePosition: true,
+        workingType,
+        positionSide: hedgePosSide,
+        clientOrderId: generateClientOrderId(`${prefix}_tp`),
+      });
     }
 
     // Verify newly placed protective orders actually exist in openOrders (scoped to positionSide in Hedge Mode)

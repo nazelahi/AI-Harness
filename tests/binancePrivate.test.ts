@@ -395,6 +395,146 @@ test("setTradingStop leaves existing SL intact on replacement failure and cancel
   assert.equal(openAlgoOrdersList[0].algoId, 7101);
 });
 
+test("placeProtectiveOrders resolves -4130 by cancelling a conflicting closePosition stop and retrying", async () => {
+  const openAlgoOrdersList: any[] = [
+    { algoId: 6500, clientAlgoId: "cb_old_sl", symbol: "BTCUSDT", side: "SELL", orderType: "STOP_MARKET", triggerPrice: "59000.0", closePosition: true, algoStatus: "NEW", positionSide: "BOTH", workingType: "CONTRACT_PRICE", createTime: Date.now(), updateTime: Date.now() },
+  ];
+  const deletedIds: string[] = [];
+  const diagnostics: string[] = [];
+  let algoSeq = 6600;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: false });
+    if (method === "GET" && url.includes("/fapi/v1/openAlgoOrders")) return jsonResponse(openAlgoOrdersList);
+    if (method === "GET" && url.includes("/fapi/v1/openOrders")) return jsonResponse([]);
+    if (method === "DELETE" && url.includes("/fapi/v1/algoOrder")) {
+      const m = url.match(/algoId=([^&]+)/);
+      if (m) {
+        deletedIds.push(m[1]);
+        const idx = openAlgoOrdersList.findIndex((o) => String(o.algoId) === m[1]);
+        if (idx >= 0) openAlgoOrdersList.splice(idx, 1);
+      }
+      return jsonResponse({ code: 200, msg: "success" });
+    }
+    if (method === "POST" && url.includes("/fapi/v1/algoOrder")) {
+      const body = String(init?.body || "");
+      const param = (k: string) => decodeURIComponent((body.match(new RegExp(`(?:^|&)${k}=([^&]*)`)) || [])[1] || "");
+      const type = param("type");
+      const conflicting = openAlgoOrdersList.some(
+        (o) => o.orderType === type && o.closePosition && o.side === param("side")
+      );
+      if (conflicting) {
+        return jsonResponse(
+          { code: -4130, msg: "An open stop or take profit order with GTE and closePosition in the direction is existing." },
+          400
+        );
+      }
+      const ord = {
+        algoId: ++algoSeq,
+        clientAlgoId: param("clientAlgoId"),
+        symbol: "BTCUSDT",
+        side: param("side"),
+        orderType: type,
+        triggerPrice: param("triggerPrice"),
+        closePosition: param("closePosition") === "true",
+        algoStatus: "NEW",
+        positionSide: "BOTH",
+        workingType: param("workingType"),
+        createTime: Date.now(),
+        updateTime: Date.now(),
+      };
+      openAlgoOrdersList.push(ord);
+      return jsonResponse(ord);
+    }
+    return jsonResponse({});
+  };
+
+  const client = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, {
+    fetchImpl: mockFetch,
+    onDiagnostic: (source: string) => diagnostics.push(source),
+  });
+  const res = await client.placeProtectiveOrders({
+    symbol: "BTCUSDT",
+    positionSide: "long",
+    stopLoss: 59500,
+    takeProfit: 61500,
+    filters: SAMPLE_FILTERS,
+  });
+  assert.equal(res.verified, true);
+  assert.deepEqual(deletedIds, ["6500"]);
+  assert.deepEqual(openAlgoOrdersList.map((o) => o.orderType).sort(), ["STOP_MARKET", "TAKE_PROFIT_MARKET"]);
+  assert.ok(diagnostics.includes("binance_protective_conflict"));
+});
+
+test("placeProtectiveOrders restores the cancelled conflicting stop when the conflict retry fails", async () => {
+  const openAlgoOrdersList: any[] = [
+    { algoId: 6500, clientAlgoId: "cb_old_sl", symbol: "BTCUSDT", side: "SELL", orderType: "STOP_MARKET", triggerPrice: "59000.0", closePosition: true, algoStatus: "NEW", positionSide: "BOTH", workingType: "CONTRACT_PRICE", createTime: Date.now(), updateTime: Date.now() },
+  ];
+  let stopAttempts = 0;
+  let algoSeq = 6700;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = (init?.method || "GET").toUpperCase();
+    if (url.includes("/fapi/v1/positionSide/dual")) return jsonResponse({ dualSidePosition: false });
+    if (method === "GET" && url.includes("/fapi/v1/openAlgoOrders")) return jsonResponse(openAlgoOrdersList);
+    if (method === "GET" && url.includes("/fapi/v1/openOrders")) return jsonResponse([]);
+    if (method === "DELETE" && url.includes("/fapi/v1/algoOrder")) {
+      const m = url.match(/algoId=([^&]+)/);
+      if (m) {
+        const idx = openAlgoOrdersList.findIndex((o) => String(o.algoId) === m[1]);
+        if (idx >= 0) openAlgoOrdersList.splice(idx, 1);
+      }
+      return jsonResponse({ code: 200, msg: "success" });
+    }
+    if (method === "POST" && url.includes("/fapi/v1/algoOrder")) {
+      const body = String(init?.body || "");
+      const param = (k: string) => decodeURIComponent((body.match(new RegExp(`(?:^|&)${k}=([^&]*)`)) || [])[1] || "");
+      const clientAlgoId = param("clientAlgoId");
+      if (param("type") === "STOP_MARKET") {
+        if (clientAlgoId.includes("_rst")) {
+          const restored = {
+            algoId: ++algoSeq,
+            clientAlgoId,
+            symbol: "BTCUSDT",
+            side: param("side"),
+            orderType: "STOP_MARKET",
+            triggerPrice: param("triggerPrice"),
+            closePosition: true,
+            algoStatus: "NEW",
+            positionSide: "BOTH",
+            createTime: Date.now(),
+            updateTime: Date.now(),
+          };
+          openAlgoOrdersList.push(restored);
+          return jsonResponse(restored);
+        }
+        stopAttempts++;
+        if (stopAttempts === 1) {
+          return jsonResponse(
+            { code: -4130, msg: "An open stop or take profit order with GTE and closePosition in the direction is existing." },
+            400
+          );
+        }
+        return jsonResponse({ code: -2021, msg: "Order would immediately trigger." }, 400);
+      }
+      return jsonResponse({ algoId: ++algoSeq, clientAlgoId, orderType: param("type"), triggerPrice: param("triggerPrice"), closePosition: true, algoStatus: "NEW", symbol: "BTCUSDT", side: param("side") });
+    }
+    return jsonResponse({});
+  };
+
+  const client = new BinancePrivateClient("k_test_1234", "s_test_1234", { private_rest: "https://testnet.binancefuture.com" }, { fetchImpl: mockFetch });
+  await assert.rejects(
+    () => client.placeProtectiveOrders({ symbol: "BTCUSDT", positionSide: "long", stopLoss: 59500, filters: SAMPLE_FILTERS }),
+    (err) => err instanceof BinanceError && err.code === -2021
+  );
+  assert.equal(openAlgoOrdersList.length, 1);
+  assert.equal(openAlgoOrdersList[0].triggerPrice, "59000.0");
+  assert.ok(openAlgoOrdersList[0].clientAlgoId.includes("_rst"));
+});
+
 test("closePositionMarket uses reduceOnly Market order, cancels leftovers, and detects partial closure", async () => {
   let remainingPos = 0.05;
   const cancelledOrderIds: string[] = [];

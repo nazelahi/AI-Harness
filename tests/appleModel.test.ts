@@ -74,6 +74,15 @@ function makeClient(
       if (scenario === "prose") {
         return { ok: true, text: `Here is your forecast:\n${JSON.stringify({ answers: COMPLETE_ANSWERS })}\nDone.`, error: null };
       }
+      if (scenario === "flat_numeric") {
+        return { ok: true, text: JSON.stringify({ answers: { direction: 0.6 } }), error: null };
+      }
+      if (scenario === "alias_key") {
+        return { ok: true, text: JSON.stringify({ answers: { price_higher_at_horizon: 0.6 } }), error: null };
+      }
+      if (scenario === "wrapped_numeric") {
+        return { ok: true, text: JSON.stringify({ answers: { direction: { value: 0.6 } } }), error: null };
+      }
       if (scenario === "incomplete") {
         if (n === 1) {
           return { ok: true, text: JSON.stringify({ answers: {} }), error: null };
@@ -188,6 +197,48 @@ test("apple partial answers across retry are merged instead of overwritten", asy
   assert.match(prompts[1], /big_move/);
   assert.equal(res.raw.answers.direction.p, 0.62);
   assert.equal(res.raw.answers.big_move.p, 0.35);
+});
+
+test("apple accepts a flat numeric noul answer", async () => {
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "flat_numeric" });
+  const res = await client.systemOne({}, QUESTIONS);
+  assert.equal(prompts.length, 1);
+  assert.equal(res.raw.answers.direction.p, 0.6);
+});
+
+test("apple accepts a single-value wrapper object for noul", async () => {
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "wrapped_numeric" });
+  const res = await client.systemOne({}, QUESTIONS);
+  assert.equal(prompts.length, 1);
+  assert.equal(res.raw.answers.direction.p, 0.6);
+});
+
+test("apple answer aliases from question instructions map to the question id", async () => {
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "alias_key" });
+  const questions = {
+    direction: {
+      type: "noul",
+      instructions: "Will price be higher in 60 minutes? (key: price_higher_at_horizon)",
+    },
+  };
+  const res = await client.systemOne({}, questions);
+  assert.equal(prompts.length, 1);
+  assert.ok(!prompts[0].includes("(key:"), "the hint key must not be sent to the model");
+  assert.equal(res.raw.answers.direction.p, 0.6);
+});
+
+test("apple prompt gives an explicit shape example for every question type", async () => {
+  const { client, prompts } = makeClient({ appleAvailable: true, scenario: "complete" });
+  await assert.rejects(() =>
+    client.systemOne({}, {
+      direction: { type: "noul" },
+      setup_quality: { type: "score" },
+      long_bracket: { type: "choice", criteria: { target_first: "a", stop_first: "b", neither: "c" } },
+    }),
+  );
+  assert.ok(prompts[0].includes('"direction":{"p":0.55}'));
+  assert.ok(prompts[0].includes('"setup_quality":{"score":2}'));
+  assert.ok(prompts[0].includes('"long_bracket":{"probs":{'));
 });
 
 test("apple incomplete answers with no gemini key throws", async () => {

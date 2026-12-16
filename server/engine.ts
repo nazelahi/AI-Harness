@@ -1317,7 +1317,8 @@ export class Engine {
     wallet: { total: number; available: number; equity: number; unrealized_pnl: number; currency?: string },
     positions: any[],
     openOrders: any[],
-    closedRows: any[]
+    closedRows: any[],
+    opts?: { exchangeSnapshotComplete?: boolean }
   ): Promise<{ reconciledAny: boolean; discrepancies: string[] }> {
     const posByKey = new Map<string, any>();
     const posBySymList = new Map<string, any[]>();
@@ -1668,14 +1669,33 @@ export class Engine {
 
     if (discrepancies.length > 0) {
       this.haltTrading(`Reconciliation mismatch: ${discrepancies[0]}`, "reconciliation");
-    } else if (this.reconciliationPending) {
-      this.reconciliationPending = false;
-      if (this.haltedReason?.startsWith("Startup reconciliation pending") || this.haltedReason?.startsWith("Unresolved emergency closure failure")) {
+    } else {
+      if (this.reconciliationPending) {
+        this.reconciliationPending = false;
+        if (this.haltedReason?.startsWith("Startup reconciliation pending") || this.haltedReason?.startsWith("Unresolved emergency closure failure")) {
+          this.haltedReason = null;
+          this.riskState.halt_origin = null;
+        }
+        this.recordDiagnostic("reconciliation", "info", "Startup position reconciliation completed cleanly");
+        this.emit("settings", {});
+      }
+      // A complete exchange snapshot with zero discrepancies proves the condition
+      // that caused an old reconciliation mismatch halt no longer exists. Clear
+      // only reconciliation-origin halt text; keep automation paused so the
+      // operator explicitly re-enables trading.
+      if (
+        opts?.exchangeSnapshotComplete === true &&
+        this.haltedReason &&
+        /^(Reconciliation mismatch:|Startup reconciliation pending)/i.test(this.haltedReason)
+      ) {
+        const old = this.haltedReason;
         this.haltedReason = null;
         this.riskState.halt_origin = null;
+        reconciledAny = true;
+        this.recordDiagnostic("reconciliation", "info", `Cleared stale reconciliation halt after clean exchange reconciliation: ${old}`);
+        this.scheduleSave();
+        this.emit("settings", {});
       }
-      this.recordDiagnostic("reconciliation", "info", "Startup position reconciliation completed cleanly");
-      this.emit("settings", {});
     }
 
     return { reconciledAny, discrepancies };
@@ -2041,7 +2061,9 @@ export class Engine {
         );
       }
 
-      const { reconciledAny } = await this.reconcileWithExchange(wallet, positions, openOrders, closedRows);
+      const { reconciledAny } = await this.reconcileWithExchange(wallet, positions, openOrders, closedRows, {
+        exchangeSnapshotComplete: openOrdersSync.state === "COMPLETE",
+      });
       if (reconciledAny) {
         this.validationEpoch++;
         this.emit("trade", { reconciled: true });

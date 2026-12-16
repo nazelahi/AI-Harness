@@ -206,6 +206,55 @@ test("Engine startup reconciliation gates automation, reconciles closed/partial/
   }
 });
 
+test("stale reconciliation halt clears only after a complete clean exchange reconciliation", async () => {
+  const dir = makeTempDir();
+  try {
+    const s = new Settings();
+    s.trading_enabled = false;
+    const eng = new Engine(s, { persistenceDir: dir });
+    (eng as any).haltedReason = "Reconciliation mismatch: HYPEUSDT missing protection repair failed: Binance Error -4120";
+    eng.riskState.halt_origin = "reconciliation";
+
+    // Incomplete open-order snapshot must NOT clear the halt.
+    await eng.reconcileWithExchange(
+      { total: 1000, available: 900, equity: 1000, unrealized_pnl: 0 },
+      [],
+      [],
+      [],
+      { exchangeSnapshotComplete: false }
+    );
+    assert.ok(eng.haltedReason?.includes("Reconciliation mismatch"));
+
+    // A complete snapshot with a remaining discrepancy must NOT clear it either.
+    await eng.reconcileWithExchange(
+      { total: 1000, available: 900, equity: 1000, unrealized_pnl: 0 },
+      [{ symbol: "HYPEUSDT", side: "long", size: 1, entry_price: 30, mark_price: 30, unrealised_pnl: 0, stop_loss: null, take_profit: null }],
+      [],
+      [],
+      { exchangeSnapshotComplete: true }
+    );
+    assert.ok(eng.haltedReason?.includes("Orphaned exchange position"));
+
+    // A complete clean snapshot clears the stale reconciliation halt but keeps trading paused.
+    (eng as any).haltedReason = "Reconciliation mismatch: HYPEUSDT missing protection repair failed: Binance Error -4120";
+    eng.riskState.halt_origin = "reconciliation";
+    s.trading_enabled = false;
+    const res = await eng.reconcileWithExchange(
+      { total: 1000, available: 900, equity: 1000, unrealized_pnl: 0 },
+      [],
+      [],
+      [],
+      { exchangeSnapshotComplete: true }
+    );
+    assert.equal(res.discrepancies.length, 0);
+    assert.equal(eng.haltedReason, null);
+    assert.equal(eng.riskState.halt_origin, null);
+    assert.equal(s.trading_enabled, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Engine prevents duplicate bar decisions, skips stale ticker execution, halts on failed killAll, and scores return_distribution validation", async () => {
   const dir = makeTempDir();
   const prevDataDir = process.env.CALIBRAIN_DATA_DIR;
