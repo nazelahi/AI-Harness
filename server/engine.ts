@@ -2687,60 +2687,63 @@ export class Engine {
       let strictAction: "long" | "short" | "flat" = "flat";
       let exploration = false;
 
+      const safetyReasons: string[] = [];
+      const alphaReasons: string[] = [];
+
       if (this.s.drift_action === "pause" && drift.alarm) {
-        reasons.push("paused on drift alarm");
-      }
-      if (this.s.trade_trigger === "events" && (!meta.events?.length || meta.events[0] === "none")) {
-        reasons.push("no market event");
-      }
-      if (this.s.allowed_regimes.length && !this.s.allowed_regimes.includes(String(meta.regime).toLowerCase())) {
-        reasons.push(`regime ${meta.regime} filtered`);
-      }
-      if (this.s.require_big_move && pBig != null && pBigBase != null && pBig < pBigBase) {
-        reasons.push(`P(big move) ${(pBig * 100).toFixed(0)}% < base ${(pBigBase * 100).toFixed(0)}%`);
+        safetyReasons.push("paused on drift alarm");
       }
       if (this.s.require_validated) {
         const valRes = this.isSymbolValidated(symbol);
-        if (!valRes.ok) reasons.push(`unvalidated (${valRes.why})`);
+        if (!valRes.ok) safetyReasons.push(`unvalidated (${valRes.why})`);
       }
       if (state.order_book?.available && state.order_book?.spread_bp != null && state.order_book.spread_bp > this.s.max_spread_bp) {
-        reasons.push(`spread ${state.order_book.spread_bp}bp > max ${this.s.max_spread_bp}bp`);
+        safetyReasons.push(`spread ${state.order_book.spread_bp}bp > max ${this.s.max_spread_bp}bp`);
       }
       if (this.s.min_depth_mult > 0 && state.order_book?.available) {
         const equity = this.accountState?.wallet?.equity || 1000;
         const slFrac = meta.sl_bp / 10000;
         const estNotional = Math.min(this.s.max_notional_usdt, ((equity * this.s.risk_per_trade_pct) / 100) / Math.max(0.0005, slFrac));
         if (meta.depth10_usd < estNotional * this.s.min_depth_mult) {
-          reasons.push(`depth $${meta.depth10_usd} < ${this.s.min_depth_mult}× size`);
+          safetyReasons.push(`depth $${meta.depth10_usd} < ${this.s.min_depth_mult}× size`);
         }
       }
+      if (candidateSide === "short" && !this.s.allow_short) {
+        safetyReasons.push("shorts disabled");
+      }
 
+      if (this.s.trade_trigger === "events" && (!meta.events?.length || meta.events[0] === "none")) {
+        alphaReasons.push("no market event");
+      }
+      if (this.s.allowed_regimes.length && !this.s.allowed_regimes.includes(String(meta.regime).toLowerCase())) {
+        alphaReasons.push(`regime ${meta.regime} filtered`);
+      }
+      if (this.s.require_big_move && pBig != null && pBigBase != null && pBig < pBigBase) {
+        alphaReasons.push(`P(big move) ${(pBig * 100).toFixed(0)}% < base ${(pBigBase * 100).toFixed(0)}%`);
+      }
       if (bestEv == null || bestEv < this.s.min_edge_r) {
-        reasons.push(`EV ${bestEv?.toFixed(2) ?? "—"}R < min ${this.s.min_edge_r}R`);
+        alphaReasons.push(`EV ${bestEv?.toFixed(2) ?? "—"}R < min ${this.s.min_edge_r}R`);
       }
       if (setupQ < this.s.min_setup_quality) {
-        reasons.push(`setup ${setupQ.toFixed(2)} < ${this.s.min_setup_quality}`);
-      }
-      if (candidateSide === "short" && !this.s.allow_short) {
-        reasons.push("shorts disabled");
+        alphaReasons.push(`setup ${setupQ.toFixed(2)} < ${this.s.min_setup_quality}`);
       }
       if (candidateSide === "long" && pUp < 0.5 + this.s.min_direction_margin) {
-        reasons.push(`P(up) ${(pUp * 100).toFixed(1)}% < ${(50 + this.s.min_direction_margin * 100).toFixed(1)}%`);
+        alphaReasons.push(`P(up) ${(pUp * 100).toFixed(1)}% < ${(50 + this.s.min_direction_margin * 100).toFixed(1)}%`);
       }
       if (candidateSide === "short" && 1 - pUp < 0.5 + this.s.min_direction_margin) {
-        reasons.push(`P(down) ${((1 - pUp) * 100).toFixed(1)}% < ${(50 + this.s.min_direction_margin * 100).toFixed(1)}%`);
+        alphaReasons.push(`P(down) ${((1 - pUp) * 100).toFixed(1)}% < ${(50 + this.s.min_direction_margin * 100).toFixed(1)}%`);
       }
+
+      reasons.push(...safetyReasons, ...alphaReasons);
 
       if (reasons.length === 0) {
         strictAction = candidateSide;
         action = candidateSide;
         reasons.push(`EV +${bestEv!.toFixed(2)}R, setup ${setupQ.toFixed(2)}/4`);
-      } else if (this.s.exploration_mode && evLong != null && evShort != null && Math.abs(evLong - evShort) >= this.s.explore_min_lean_r) {
-        if (candidateSide === "long" || this.s.allow_short) {
-          action = candidateSide;
-          exploration = true;
-          reasons.push(`exploration lean ${Math.abs(evLong - evShort).toFixed(2)}R`);
-        }
+      } else if (safetyReasons.length === 0 && this.s.exploration_mode && evLong != null && evShort != null && Math.abs(evLong - evShort) >= this.s.explore_min_lean_r) {
+        action = candidateSide;
+        exploration = true;
+        reasons.push(`exploration lean ${Math.abs(evLong - evShort).toFixed(2)}R (bypassed ${alphaReasons.length} alpha filters)`);
       }
 
       // Compute mathematical coherence score & cross-question contradiction flags
