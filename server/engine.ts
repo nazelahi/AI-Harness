@@ -2531,7 +2531,6 @@ export class Engine {
       if (this.lastDecidedBarT.get(symbol) === options.barTimeMs) {
         return null;
       }
-      this.lastDecidedBarT.set(symbol, options.barTimeMs);
     }
 
     const preview = buildLiveState(st, this.store, this.s, this.recentNewsForSymbol(symbol));
@@ -2547,14 +2546,19 @@ export class Engine {
       const noEvent = this.s.trade_trigger === "events" && (!meta.events?.length || meta.events[0] === "none");
       const regimeBlocked = this.s.allowed_regimes.length > 0 && !this.s.allowed_regimes.includes(String(meta.regime).toLowerCase());
       const wideSpread = Boolean(state.order_book?.available && state.order_book?.spread_bp != null && state.order_book.spread_bp > this.s.max_spread_bp);
+      const staleTicker = meta.freshness?.ticker_age_s != null && meta.freshness.ticker_age_s > 45;
       const budgetRatio = this.budget.perHour > 0 ? this.budget.used() / this.budget.perHour : 0;
 
-      if (this.s.prefilter_quiet_bars && (noEvent || regimeBlocked || wideSpread)) {
+      if (this.s.prefilter_quiet_bars && (noEvent || regimeBlocked || wideSpread || staleTicker)) {
         return null;
       }
       if (budgetRatio >= 0.85 && noEvent) {
         return null;
       }
+    }
+
+    if (!options.manual && !forceProbe && options.barTimeMs != null) {
+      this.lastDecidedBarT.set(symbol, options.barTimeMs);
     }
 
     this.inflight.add(symbol);
@@ -2573,6 +2577,10 @@ export class Engine {
       const { raw, latencyMs, attempts: primaryAttempts } = sysRes;
       const { parsed: origParsed, issues } = parseSystemOneResponse(raw, questions);
 
+      if (!origParsed.long_bracket?.probs || !origParsed.short_bracket?.probs || origParsed.direction?.p == null) {
+        throw new Error(`Incomplete model response: ${issues.join("; ") || "missing bracket or direction probabilities"}`);
+      }
+
       const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
       const preEvS = origParsed.short_bracket?.probs ? bracketEv(origParsed.short_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
       const nearActionable = Math.max(preEvL, preEvS) >= this.s.min_edge_r - 0.25;
@@ -2588,13 +2596,17 @@ export class Engine {
           const mState = mirrorState(state);
           const { raw: mRaw, attempts: mirAttempts } = await this.callKairosSystemOne(mState, questions);
           totalAttempts += mirAttempts;
-          const { parsed: mParsed } = parseSystemOneResponse(mRaw, questions);
-          mirParsedForProbe = mParsed;
-          usedParsed = symmetrizeParsed(origParsed, mParsed);
-          symmetrized = true;
-          const origUp = (origParsed.direction?.p ?? 0.5) >= 0.5;
-          const mirDown = (1 - (mParsed.direction?.p ?? 0.5)) >= 0.5;
-          mirrorAgree = origUp === mirDown;
+          const { parsed: mParsed, issues: mIssues } = parseSystemOneResponse(mRaw, questions);
+          if (mParsed.long_bracket?.probs && mParsed.short_bracket?.probs && mParsed.direction?.p != null) {
+            mirParsedForProbe = mParsed;
+            usedParsed = symmetrizeParsed(origParsed, mParsed);
+            symmetrized = true;
+            const origUp = origParsed.direction.p >= 0.5;
+            const mirDown = 1 - mParsed.direction.p >= 0.5;
+            mirrorAgree = origUp === mirDown;
+          } else if (mIssues.length) {
+            issues.push(...mIssues.map((m) => `mirror:${m}`));
+          }
         } catch {
           // fallback to unsymmetrized
         }
@@ -2731,10 +2743,33 @@ export class Engine {
         }
       }
 
-      // Compute mathematical coherence score
+      // Compute mathematical coherence score & cross-question contradiction flags
+      const coherenceFlags: string[] = [];
       let coherence = 1.0;
-      if (lbUsed && sbUsed && lbUsed.target_first > 0.5 && sbUsed.target_first > 0.5) coherence -= 0.25;
-      if (evLongRaw != null && evShortRaw != null && evLongRaw > 0 && evShortRaw > 0) coherence -= 0.15;
+      if (lbUsed && sbUsed && lbUsed.target_first > 0.5 && sbUsed.target_first > 0.5) {
+        coherence -= 0.25;
+        coherenceFlags.push("mutual_target_first");
+      }
+      if (evLongRaw != null && evShortRaw != null && evLongRaw > 0 && evShortRaw > 0) {
+        coherence -= 0.15;
+        coherenceFlags.push("dual_positive_raw_ev");
+      }
+      if (lbUsed && sbUsed && pBigRaw != null && pBigRaw + 0.12 < Math.max(lbUsed.stop_first, sbUsed.stop_first)) {
+        coherence -= 0.2;
+        coherenceFlags.push("big_move_below_stop_prob");
+      }
+      if (lbUsed && sbUsed) {
+        const netLongBias = lbUsed.target_first - lbUsed.stop_first;
+        const netShortBias = sbUsed.target_first - sbUsed.stop_first;
+        if ((pUpUsed >= 0.6 && netShortBias > netLongBias + 0.12) || (pUpUsed <= 0.4 && netLongBias > netShortBias + 0.12)) {
+          coherence -= 0.2;
+          coherenceFlags.push("direction_bracket_conflict");
+        }
+      }
+      if (mirrorAgree === false) {
+        coherence -= 0.15;
+        coherenceFlags.push("mirror_disagreement");
+      }
       coherence = Math.max(0, roundTo(coherence, 2));
 
       const rec: DecisionRecord = {
@@ -2783,6 +2818,7 @@ export class Engine {
           setup_quality: setupQ,
           data_sufficient: true,
           coherence,
+          coherence_flags: coherenceFlags,
           expected_move_in_d: expMoveInD != null ? roundTo(expMoveInD, 3) : null,
           parsed_used: usedParsed,
           exploration,

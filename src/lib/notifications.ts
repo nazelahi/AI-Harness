@@ -31,12 +31,28 @@ export type MacOSToast = {
   onClick?: () => void;
 };
 
+export type NotifyScope = "signals_only" | "all";
+export type SignalDirectionFilter = "both" | "long" | "short";
+
 const FLAT_PREF_KEY = "calibrain_notify_flat";
+const SCOPE_PREF_KEY = "calibrain_notify_scope";
+const DIR_PREF_KEY = "calibrain_notify_dir";
 
 let notifyFlatSignals = false;
+let notifyScope: NotifyScope = "signals_only";
+let signalDirectionFilter: SignalDirectionFilter = "both";
+
 if (typeof window !== "undefined") {
   try {
     notifyFlatSignals = localStorage.getItem(FLAT_PREF_KEY) === "true";
+    const savedScope = localStorage.getItem(SCOPE_PREF_KEY);
+    if (savedScope === "all" || savedScope === "signals_only") {
+      notifyScope = savedScope;
+    }
+    const savedDir = localStorage.getItem(DIR_PREF_KEY);
+    if (savedDir === "both" || savedDir === "long" || savedDir === "short") {
+      signalDirectionFilter = savedDir;
+    }
   } catch {
     // ignore storage errors
   }
@@ -50,6 +66,34 @@ export function setNotifyFlatSignals(val: boolean): void {
   notifyFlatSignals = Boolean(val);
   try {
     localStorage.setItem(FLAT_PREF_KEY, String(notifyFlatSignals));
+  } catch {
+    // ignore storage errors
+  }
+  listeners.forEach((fn) => fn());
+}
+
+export function getNotifyScope(): NotifyScope {
+  return notifyScope;
+}
+
+export function setNotifyScope(scope: NotifyScope): void {
+  notifyScope = scope;
+  try {
+    localStorage.setItem(SCOPE_PREF_KEY, scope);
+  } catch {
+    // ignore storage errors
+  }
+  listeners.forEach((fn) => fn());
+}
+
+export function getSignalDirectionFilter(): SignalDirectionFilter {
+  return signalDirectionFilter;
+}
+
+export function setSignalDirectionFilter(dir: SignalDirectionFilter): void {
+  signalDirectionFilter = dir;
+  try {
+    localStorage.setItem(DIR_PREF_KEY, dir);
   } catch {
     // ignore storage errors
   }
@@ -151,7 +195,15 @@ function signalTagFor(dec: any): string {
 export function notifySignal(dec: any, opts?: { force?: boolean }) {
   if (!dec || !dec.symbol) return;
   const action = (dec.action || "flat").toLowerCase();
-  if (action === "flat" && !notifyFlatSignals && !opts?.force) return;
+  if (!opts?.force) {
+    if (notifyScope === "signals_only") {
+      if (action !== "long" && action !== "short") return;
+    } else if (action === "flat" && !notifyFlatSignals) {
+      return;
+    }
+    if (action === "long" && signalDirectionFilter === "short") return;
+    if (action === "short" && signalDirectionFilter === "long") return;
+  }
 
   const dedupKey = `sig_${dec.id || ""}_${dec.symbol}_${action}_${Math.floor((dec.ts || Date.now() / 1000) / 10)}`;
   if (!recordRecent(dedupKey)) return;
@@ -227,8 +279,9 @@ export function notifySignal(dec: any, opts?: { force?: boolean }) {
 /**
  * Trigger Auto-Trade Notification + macOS Execution Chime
  */
-export function notifyTrade(tr: any) {
+export function notifyTrade(tr: any, opts?: { force?: boolean }) {
   if (!tr || !tr.symbol) return;
+  if (!opts?.force && notifyScope === "signals_only") return;
   const isClosed = tr.status === "closed" || tr.close_reason;
   const dedupKey = `trd_${tr.id || ""}_${tr.order_id || ""}_${tr.symbol}_${tr.status || "open"}`;
   if (!recordRecent(dedupKey)) return;
@@ -296,8 +349,9 @@ export function notifyTrade(tr: any) {
 /**
  * Handle server events (trade_open, trade_close, maker_fallback, halt, order_error, error)
  */
-export function notifyEvent(ev: any) {
+export function notifyEvent(ev: any, opts?: { force?: boolean }) {
   if (!ev) return;
+  if (!opts?.force && notifyScope === "signals_only") return;
   const kind = String(ev.kind || "");
   const level = String(ev.level || "");
 
@@ -407,26 +461,32 @@ export function testSignalNotification(action: "long" | "short" = "long") {
 }
 
 export function testTradeNotification() {
-  notifyTrade({
-    id: "test_trd_" + Date.now(),
-    order_id: "ord_1001",
-    symbol: "BTCUSDT",
-    side: "buy",
-    qty: "0.250",
-    price: 94350.25,
-    is_maker: false,
-    status: "open",
-    sl: 93215.0,
-    tp: 96700.0,
-  });
+  notifyTrade(
+    {
+      id: "test_trd_" + Date.now(),
+      order_id: "ord_1001",
+      symbol: "BTCUSDT",
+      side: "buy",
+      qty: "0.250",
+      price: 94350.25,
+      is_maker: false,
+      status: "open",
+      sl: 93215.0,
+      tp: 96700.0,
+    },
+    { force: true }
+  );
 }
 
 export function testErrorNotification() {
-  notifyEvent({
-    kind: "order_error",
-    level: "error",
-    symbol: "BTCUSDT",
-    ts: Date.now() / 1000,
-    msg: "Order rejected: margin check failed — automation paused",
-  });
+  notifyEvent(
+    {
+      kind: "order_error",
+      level: "error",
+      symbol: "BTCUSDT",
+      ts: Date.now() / 1000,
+      msg: "Order rejected: margin check failed — automation paused",
+    },
+    { force: true }
+  );
 }

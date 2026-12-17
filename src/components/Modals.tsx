@@ -8,6 +8,7 @@ import { PhIcon, Sym } from "./ui";
 import { StrategyModal } from "./StrategyModal";
 import { ConfigModal } from "./ConfigModal";
 import { KeysModal } from "./KeysModal";
+import { InfoModal } from "./InfoModal";
 import { X } from "lucide-react";
 
 function Dialog({ className, children }: { className?: string; children: React.ReactNode }) {
@@ -36,6 +37,7 @@ export function Modals() {
   if (modal.kind === "state") return <StateModal data={modal.data} />;
   if (modal.kind === "keys") return <KeysModal Dialog={Dialog} PhIcon={PhIcon} refreshAllViews={refreshAllViews} waitForRestart={waitForRestart} />;
   if (modal.kind === "help") return <HelpModal />;
+  if (modal.kind === "info") return <InfoModal Dialog={Dialog} PhIcon={PhIcon} />;
   if (modal.kind === "tf") return <TfModal tf={modal.data} />;
   if (modal.kind === "universe") return <UniverseModal />;
   if (modal.kind === "strategy") return <StrategyModal Dialog={Dialog} PhIcon={PhIcon} />;

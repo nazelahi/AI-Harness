@@ -568,6 +568,11 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       btc_return_1h_pct: btcNow && btc1h ? Math.round(((btcNow / btc1h - 1) * 100) * 100) / 100 : undefined,
       btc_return_4h_pct: btcNow && btc4h ? Math.round(((btcNow / btc4h - 1) * 100) * 100) / 100 : undefined,
     },
+    market_regime: {
+      regime,
+      session,
+      events,
+    },
     macro_context: {
       fear_greed: store.context.fear_greed,
       macro: store.context.macro,

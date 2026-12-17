@@ -33,12 +33,13 @@ export type State = {
   book: Book | null;
   socket: { connected: boolean; lastMsg: number; latencyMs: number | null; msgs: number };
   modal:
-    | { kind: "decision" | "state" | "keys" | "help" | "tf" | "universe" | "strategy" | "config"; data?: any }
+    | { kind: "decision" | "state" | "keys" | "help" | "info" | "tf" | "universe" | "strategy" | "config"; data?: any }
     | { kind: "confirm"; data: { title: string; message: string; confirmLabel?: string; danger?: boolean; requirePhrase?: string; onConfirm: () => void | Promise<void> } }
     | { kind: "prompt"; data: { title: string; message: string; initialValue?: string; placeholder?: string; min?: number; max?: number; onSubmit: (value: string) => void | Promise<void> } }
     | { kind: "notice"; data: { title: string; message: string; tone?: "ok" | "bad" | "warn" } }
     | null;
   cmdHint: string | null;
+  asking: string | null;
   panelCustomized: boolean;
   rev: { trades: number; events: number; eval: number; diagnostics: number };
 };
@@ -48,7 +49,7 @@ let state: State = {
   apiError: null,
   ov: null, mon: null, mkt: null, decisions: [], latest: {}, news: { forecasts: [], headlines: [] }, perf: {},
   symbol: null, tf: "5", view: "mon", ticks: {}, book: null,
-  socket: { connected: false, lastMsg: 0, latencyMs: null, msgs: 0 }, modal: null, cmdHint: null,
+  socket: { connected: false, lastMsg: 0, latencyMs: null, msgs: 0 }, modal: null, cmdHint: null, asking: null,
   panelCustomized: false,
   rev: { trades: 0, events: 0, eval: 0, diagnostics: 0 },
 };

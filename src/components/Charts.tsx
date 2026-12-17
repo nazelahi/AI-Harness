@@ -1,17 +1,18 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   CandlestickSeries, createChart, createSeriesMarkers, HistogramSeries, LineSeries,
   type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type SeriesType, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import { ChartSpline } from "lucide-react";
+import { selectSymbol } from "@/lib/data";
 import { setBarSink, useStore, type Bar } from "@/lib/store";
-import { cssVar, decimalsOf, fx, SERIES_C, sg, short, ud, usd } from "@/lib/format";
+import { cssVar, decimalsOf, fx, hhmm, isNum, SERIES_C, sg, short, ud, usd } from "@/lib/format";
 import {
   bollinger, ema, INDICATORS, macd, rsi, setIndicator, sma, useIndicators, vwap, type Candle, type IndicatorId, type Pt,
 } from "@/lib/indicators";
-import { Switch } from "./ui";
+import { Ph, Seg, Switch } from "./ui";
 import { caliCells, caliAshi, useReadings, type Reading } from "@/lib/readings";
 import { CaliCellsView, type NCData } from "./CaliCells";
 import { CaliTerrain, ReadingPanel, ReadingLegend } from "./CaliTerrain";
@@ -388,6 +389,341 @@ export function IndicatorsMenu() {
         </div>, document.body,
       )}
     </div>
+  );
+}
+
+type PerfWin = "1h" | "4h" | "12h" | "24h";
+type PerfMode = "abs" | "rel";
+const PERF_WINS: { v: PerfWin; label: string; hours: number; tip: string }[] = [
+  { v: "1h", label: "1H", hours: 1, tip: "Cumulative return over the last 1 hour" },
+  { v: "4h", label: "4H", hours: 4, tip: "Cumulative return over the last 4 hours" },
+  { v: "12h", label: "12H", hours: 12, tip: "Cumulative return over the last 12 hours" },
+  { v: "24h", label: "24H", hours: 24, tip: "Cumulative return over the full 24h window" },
+];
+
+export function PerfPanel() {
+  const host = useRef<HTMLDivElement>(null);
+  const chart = useRef<IChartApi | null>(null);
+  const series = useRef<Record<string, ISeriesApi<"Line">>>({});
+  const zeroOwner = useRef<{ sym: string; line: ReturnType<ISeriesApi<"Line">["createPriceLine"]> } | null>(null);
+  const perf = useStore((s) => s.perf);
+  const sel = useStore((s) => s.symbol);
+  const order = usePerfOrder();
+
+  const [win, setWin] = useState<PerfWin>("24h");
+  const [mode, setMode] = useState<PerfMode>("abs");
+  const [hidden, setHidden] = useState<Record<string, boolean>>({});
+  const [hover, setHover] = useState<{ ts: number; vals: Record<string, number> } | null>(null);
+
+  const benchSym = sel && order.includes(sel) ? sel : order[0] || "BTCUSDT";
+
+  const { rebased, byTime, latestVals, spanLabel, leader, laggard, spread } = useMemo(() => {
+    const winHours = PERF_WINS.find((w) => w.v === win)?.hours ?? 24;
+    let maxTs = 0;
+    for (const sym of order) {
+      const arr = perf[sym];
+      if (arr?.length) maxTs = Math.max(maxTs, arr[arr.length - 1][0]);
+    }
+    const cutoff = win === "24h" || !maxTs ? 0 : maxTs - winHours * 3600;
+
+    // 1) Filter to window & rebase each symbol so window start = 0%
+    const winMap: Record<string, [number, number][]> = {};
+    for (const sym of order) {
+      const raw = perf[sym];
+      if (!raw?.length) continue;
+      const pts = Array.from(
+        raw.reduce((acc, [t, v]) => {
+          if (Number.isFinite(t) && Number.isFinite(v) && t >= cutoff) acc.set(t, v);
+          return acc;
+        }, new Map<number, number>()).entries(),
+      ).sort((a, b) => a[0] - b[0]);
+      if (!pts.length) continue;
+      const baseFactor = 1 + pts[0][1] / 100;
+      if (!Number.isFinite(baseFactor) || baseFactor <= 0) continue;
+      winMap[sym] = pts.map(([t, v]) => {
+        const rebasedVal = win === "24h" && cutoff === 0 ? v : ((1 + v / 100) / baseFactor - 1) * 100;
+        return [t, Math.round(rebasedVal * 10000) / 10000];
+      });
+    }
+
+    // 2) Apply absolute vs relative spread vs benchmark
+    const benchLookup = new Map<number, number>(winMap[benchSym] || []);
+    const out: Record<string, [number, number][]> = {};
+    const timeMaps: Record<string, Map<number, number>> = {};
+    const latest: Record<string, number> = {};
+    let minTs = Infinity;
+    let endTs = 0;
+
+    for (const sym of order) {
+      const pts = winMap[sym];
+      if (!pts?.length) continue;
+      const mapped: [number, number][] = [];
+      const tm = new Map<number, number>();
+      for (const [t, v] of pts) {
+        if (mode === "rel" && benchLookup.size > 0) {
+          const bv = benchLookup.get(t);
+          if (bv === undefined) continue;
+          const diff = Math.round((v - bv) * 10000) / 10000;
+          mapped.push([t, diff]);
+          tm.set(t, diff);
+        } else {
+          mapped.push([t, v]);
+          tm.set(t, v);
+        }
+      }
+      if (!mapped.length) continue;
+      out[sym] = mapped;
+      timeMaps[sym] = tm;
+      latest[sym] = mapped[mapped.length - 1][1];
+      minTs = Math.min(minTs, mapped[0][0]);
+      endTs = Math.max(endTs, mapped[mapped.length - 1][0]);
+    }
+
+    const spanHrs = endTs > minTs ? (endTs - minTs) / 3600 : 0;
+    const spanTxt = spanHrs >= 1 ? `${fx(spanHrs, spanHrs >= 10 ? 0 : 1)}h` : spanHrs > 0 ? `${Math.round(spanHrs * 60)}m` : win.toUpperCase();
+
+    const ranked = order
+      .filter((sym) => isNum(latest[sym]))
+      .map((sym) => ({ sym, val: latest[sym] }))
+      .sort((a, b) => b.val - a.val);
+    const top = ranked[0] || null;
+    const bot = ranked.length > 1 ? ranked[ranked.length - 1] : null;
+    const spr = top && bot ? top.val - bot.val : null;
+
+    return {
+      rebased: out,
+      byTime: timeMaps,
+      latestVals: latest,
+      spanLabel: spanTxt,
+      leader: top,
+      laggard: bot,
+      spread: spr,
+    };
+  }, [perf, order, win, mode, benchSym]);
+
+  const byTimeRef = useRef(byTime);
+  const orderRef = useRef(order);
+  const lastHoverTs = useRef<number | null>(null);
+  byTimeRef.current = byTime;
+  orderRef.current = order;
+
+  useEffect(() => {
+    const el = host.current!;
+    const ch = createChart(el, { ...(baseOpts() as any), handleScroll: false, handleScale: false });
+    chart.current = ch;
+
+    ch.subscribeCrosshairMove((param) => {
+      if (!param?.time || !param.point || param.point.x < 0 || param.point.y < 0) {
+        if (lastHoverTs.current !== null) {
+          lastHoverTs.current = null;
+          setHover(null);
+        }
+        return;
+      }
+      const ts = Number(param.time);
+      if (!Number.isFinite(ts) || lastHoverTs.current === ts) return;
+      lastHoverTs.current = ts;
+      const vals: Record<string, number> = {};
+      for (const sym of orderRef.current) {
+        const v = byTimeRef.current[sym]?.get(ts);
+        if (v !== undefined) vals[sym] = v;
+      }
+      setHover({ ts, vals });
+    });
+
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        chart.current?.timeScale().fitContent();
+      });
+    });
+    ro.observe(el);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+      zeroOwner.current = null;
+      ch.remove();
+      chart.current = null;
+      series.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
+    const ch = chart.current;
+    if (!ch) return;
+    for (const [sym, ser] of Object.entries(series.current)) {
+      if (!order.includes(sym)) {
+        if (zeroOwner.current?.sym === sym) zeroOwner.current = null;
+        ch.removeSeries(ser);
+        delete series.current[sym];
+      }
+    }
+    order.forEach((sym, i) => {
+      const pts = rebased[sym];
+      if (!pts) return;
+      const isSel = sym === sel;
+      const isBench = mode === "rel" && sym === benchSym;
+      if (!series.current[sym]) {
+        series.current[sym] = ch.addSeries(LineSeries, {
+          color: cssVar(SERIES_C[i % 5]),
+          lineWidth: isSel ? 3 : 2,
+          title: short(sym),
+          priceLineVisible: false,
+          crosshairMarkerRadius: 3,
+          priceFormat: { type: "custom", minMove: 0.01, formatter: (v: number) => sg(v, 2, "%") },
+        });
+      }
+      series.current[sym].applyOptions({
+        color: cssVar(SERIES_C[i % 5]),
+        lineWidth: isBench ? 1 : isSel ? 3 : 2,
+        lineStyle: isBench ? 2 : 0,
+        lastValueVisible: isSel && !hidden[sym],
+        visible: !hidden[sym],
+      });
+      series.current[sym].setData(pts.map(([t, v]) => ({ time: t as UTCTimestamp, value: v })));
+    });
+
+    const firstVis = order.find((sym) => !hidden[sym] && series.current[sym] && rebased[sym]?.length);
+    if (zeroOwner.current && zeroOwner.current.sym !== firstVis) {
+      try {
+        series.current[zeroOwner.current.sym]?.removePriceLine(zeroOwner.current.line);
+      } catch {
+        // ignore if already removed
+      }
+      zeroOwner.current = null;
+    }
+    if (firstVis && !zeroOwner.current) {
+      zeroOwner.current = {
+        sym: firstVis,
+        line: series.current[firstVis].createPriceLine({
+          price: 0,
+          color: "rgba(155, 182, 188, 0.35)",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: false,
+          title: "",
+        }),
+      };
+    }
+
+    ch.timeScale().fitContent();
+  }, [rebased, order, sel, mode, benchSym, hidden]);
+
+  const hasSeries = order.some((sym) => (rebased[sym]?.length || 0) > 1);
+  const toggleSym = (sym: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setHidden((prev) => ({ ...prev, [sym]: !prev[sym] }));
+  };
+
+  return (
+    <>
+      <Ph
+        code="COMP"
+        right={
+          <span className="perf-hdr-meta" data-tip="Window covered by collected 5m closed bars (or hovered crosshair bar)">
+            {hover ? `@ ${hhmm(hover.ts)}` : `${spanLabel} · 5m`}
+          </span>
+        }
+      >
+        <span className="drag-handle" title="Drag header to swap panel">⠿</span> Relative performance
+      </Ph>
+
+      <div className="perf-sub">
+        <Seg
+          label="Lookback window"
+          value={win}
+          onChange={(v) => setWin(v)}
+          options={PERF_WINS.map((o) => ({ v: o.v, label: o.label, tip: o.tip }))}
+        />
+        <Seg
+          label="Reference baseline"
+          value={mode}
+          onChange={(v) => setMode(v)}
+          options={[
+            { v: "abs", label: "Abs %", tip: "Each market's cumulative % return from window start" },
+            { v: "rel", label: `vs ${short(benchSym)}`, tip: `Outperformance / spread relative to ${short(benchSym)}` },
+          ]}
+        />
+      </div>
+
+      <div className="perf-chips" role="group" aria-label="Tracked series">
+        {order.map((sym, i) => {
+          const val = hover ? hover.vals[sym] : latestVals[sym];
+          const isHidden = !!hidden[sym];
+          const isSel = sym === sel;
+          const color = `var(${SERIES_C[i % 5]})`;
+          return (
+            <div
+              key={sym}
+              className={`perf-chip${isSel ? " act" : ""}${isHidden ? " off" : ""}`}
+              data-tip={`${sym}: click symbol to open chart · click dot to ${isHidden ? "show" : "hide"} line`}
+            >
+              <button
+                type="button"
+                className="perf-dot"
+                onClick={(e) => toggleSym(sym, e)}
+                aria-label={`${isHidden ? "Show" : "Hide"} ${short(sym)} line`}
+                aria-pressed={!isHidden}
+              >
+                <span style={{ background: isHidden ? "transparent" : color, borderColor: color }} />
+              </button>
+              <button
+                type="button"
+                className="perf-sym"
+                onClick={() => selectSymbol(sym)}
+              >
+                <b>{short(sym)}</b>
+                <span className={mode === "rel" && sym === benchSym ? "muted" : ud(val)}>
+                  {sg(val, 2, "%")}
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="pb chart-wrap">
+        <div ref={host} className="chart-host" />
+        {!hasSeries && <div className="chart-empty">Collecting 5m closed candles for relative performance…</div>}
+      </div>
+
+      <div className="perf-footer">
+        {leader ? (
+          <button
+            type="button"
+            className="perf-stat-btn"
+            onClick={() => selectSymbol(leader.sym)}
+            data-tip={`Strongest performer over ${win.toUpperCase()} — click to inspect ${short(leader.sym)}`}
+          >
+            <span className="muted">Leader</span>
+            <b>{short(leader.sym)}</b>
+            <span className={ud(leader.val)}>{sg(leader.val, 2, "%")}</span>
+          </button>
+        ) : (
+          <span className="muted">Waiting for bars…</span>
+        )}
+        {laggard && (
+          <button
+            type="button"
+            className="perf-stat-btn"
+            onClick={() => selectSymbol(laggard.sym)}
+            data-tip={`Weakest performer over ${win.toUpperCase()} — click to inspect ${short(laggard.sym)}`}
+          >
+            <span className="muted">Laggard</span>
+            <b>{short(laggard.sym)}</b>
+            <span className={ud(laggard.val)}>{sg(laggard.val, 2, "%")}</span>
+          </button>
+        )}
+        {spread !== null && (
+          <span className="perf-spread" data-tip="Dispersion between strongest and weakest tracked market">
+            <span className="muted">Spread</span>
+            <b>{fx(spread, 2)}%</b>
+          </span>
+        )}
+      </div>
+    </>
   );
 }
 

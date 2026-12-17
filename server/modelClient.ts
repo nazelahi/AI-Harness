@@ -135,6 +135,13 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>,
   return { parsed, issues };
 }
 
+const neg = (v: number): number => (v === 0 ? 0 : -v);
+const flipSentiment = (v: unknown): unknown => {
+  if (v === "bullish") return "bearish";
+  if (v === "bearish") return "bullish";
+  return v;
+};
+
 export function mirrorState(state: Record<string, any>): Record<string, any> {
   const clone = JSON.parse(JSON.stringify(state));
   if (typeof clone.range_position_24h_0_to_1 === "number") {
@@ -142,34 +149,53 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
   }
   if (clone.trend_by_timeframe) {
     for (const blk of Object.values<any>(clone.trend_by_timeframe)) {
-      if (typeof blk.return_last_12_bars_pct === "number") blk.return_last_12_bars_pct = -blk.return_last_12_bars_pct;
+      if (typeof blk.return_last_12_bars_pct === "number") blk.return_last_12_bars_pct = neg(blk.return_last_12_bars_pct);
+      if (typeof blk.price_vs_ema20_pct === "number") blk.price_vs_ema20_pct = neg(blk.price_vs_ema20_pct);
+      if (typeof blk.price_vs_ema50_pct === "number") blk.price_vs_ema50_pct = neg(blk.price_vs_ema50_pct);
+      if (typeof blk.price_vs_ema200_pct === "number") blk.price_vs_ema200_pct = neg(blk.price_vs_ema200_pct);
       if (typeof blk.bollinger_position_0_to_1 === "number") blk.bollinger_position_0_to_1 = Math.round((1 - blk.bollinger_position_0_to_1) * 1000) / 1000;
-      if (typeof blk.ema20_dist_pct === "number") blk.ema20_dist_pct = -blk.ema20_dist_pct;
-      if (typeof blk.ema50_dist_pct === "number") blk.ema50_dist_pct = -blk.ema50_dist_pct;
+      if (typeof blk.ema20_dist_pct === "number") blk.ema20_dist_pct = neg(blk.ema20_dist_pct);
+      if (typeof blk.ema50_dist_pct === "number") blk.ema50_dist_pct = neg(blk.ema50_dist_pct);
       if (typeof blk.rsi14 === "number") blk.rsi14 = Math.round((100 - blk.rsi14) * 10) / 10;
-      if (typeof blk.di_plus_minus_di === "number") blk.di_plus_minus_di = -blk.di_plus_minus_di;
-      if (typeof blk.chg_5_bars_pct === "number") blk.chg_5_bars_pct = -blk.chg_5_bars_pct;
-      if (typeof blk.chg_20_bars_pct === "number") blk.chg_20_bars_pct = -blk.chg_20_bars_pct;
+      if (typeof blk.di_plus_minus_di === "number") blk.di_plus_minus_di = neg(blk.di_plus_minus_di);
+      if (typeof blk.chg_5_bars_pct === "number") blk.chg_5_bars_pct = neg(blk.chg_5_bars_pct);
+      if (typeof blk.chg_20_bars_pct === "number") blk.chg_20_bars_pct = neg(blk.chg_20_bars_pct);
     }
   }
   if (clone.order_flow) {
     for (const fw of Object.values<any>(clone.order_flow)) {
-      if (typeof fw.imbalance === "number") fw.imbalance = -fw.imbalance;
-      if (typeof fw.cvd_usd === "number") fw.cvd_usd = -fw.cvd_usd;
+      if (!fw || typeof fw !== "object") continue;
+      if (typeof fw.imbalance === "number") fw.imbalance = neg(fw.imbalance);
+      if (typeof fw.cvd_usd === "number") fw.cvd_usd = neg(fw.cvd_usd);
+      if (typeof fw.net_taker_flow_usd === "number") fw.net_taker_flow_usd = neg(fw.net_taker_flow_usd);
+      if (typeof fw.taker_buy_share === "number") fw.taker_buy_share = Math.round((1 - fw.taker_buy_share) * 10000) / 10000;
       const buy = fw.buy_usd;
       fw.buy_usd = fw.sell_usd;
       fw.sell_usd = buy;
     }
   }
-  if (clone.order_book && typeof clone.order_book.imbalance_top5 === "number") {
-    clone.order_book.imbalance_top5 = -clone.order_book.imbalance_top5;
+  if (clone.order_book && typeof clone.order_book === "object") {
+    if (typeof clone.order_book.imbalance_top5 === "number") {
+      clone.order_book.imbalance_top5 = neg(clone.order_book.imbalance_top5);
+    }
+    if (clone.order_book.bid_depth_within_10bp_usd !== undefined || clone.order_book.ask_depth_within_10bp_usd !== undefined) {
+      const bidDepth = clone.order_book.bid_depth_within_10bp_usd;
+      clone.order_book.bid_depth_within_10bp_usd = clone.order_book.ask_depth_within_10bp_usd;
+      clone.order_book.ask_depth_within_10bp_usd = bidDepth;
+    }
   }
   if (clone.derivatives) {
     if (typeof clone.derivatives.funding_rate_bp === "number") {
-      clone.derivatives.funding_rate_bp = -clone.derivatives.funding_rate_bp;
+      clone.derivatives.funding_rate_bp = neg(clone.derivatives.funding_rate_bp);
+    }
+    if (typeof clone.derivatives.mark_minus_index_bp === "number") {
+      clone.derivatives.mark_minus_index_bp = neg(clone.derivatives.mark_minus_index_bp);
     }
     if (typeof clone.derivatives.accounts_long_share === "number") {
       clone.derivatives.accounts_long_share = Math.round((1 - clone.derivatives.accounts_long_share) * 1000) / 1000;
+    }
+    if (typeof clone.derivatives.accounts_long_share_change_1h === "number") {
+      clone.derivatives.accounts_long_share_change_1h = neg(clone.derivatives.accounts_long_share_change_1h);
     }
     const l15 = clone.derivatives.long_liquidations_15m_usd;
     clone.derivatives.long_liquidations_15m_usd = clone.derivatives.short_liquidations_15m_usd;
@@ -184,8 +210,15 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
     }
   }
   if (clone.cross_market && typeof clone.cross_market === "object") {
-    if (typeof clone.cross_market.btc_return_1h_pct === "number") clone.cross_market.btc_return_1h_pct = -clone.cross_market.btc_return_1h_pct;
-    if (typeof clone.cross_market.btc_return_4h_pct === "number") clone.cross_market.btc_return_4h_pct = -clone.cross_market.btc_return_4h_pct;
+    if (typeof clone.cross_market.btc_return_1h_pct === "number") clone.cross_market.btc_return_1h_pct = neg(clone.cross_market.btc_return_1h_pct);
+    if (typeof clone.cross_market.btc_return_4h_pct === "number") clone.cross_market.btc_return_4h_pct = neg(clone.cross_market.btc_return_4h_pct);
+  }
+  if (clone.market_regime && typeof clone.market_regime === "object" && typeof clone.market_regime.regime === "string") {
+    if (clone.market_regime.regime.startsWith("trend_up")) {
+      clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_up/, "trend_down");
+    } else if (clone.market_regime.regime.startsWith("trend_down")) {
+      clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_down/, "trend_up");
+    }
   }
   if (clone.historical_base_rates) {
     const b = clone.historical_base_rates;
@@ -205,6 +238,28 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
         huge_up: rd.huge_down,
       };
     }
+  }
+  if (Array.isArray(clone.news_context)) {
+    clone.news_context = clone.news_context.map((nf: any) => ({
+      ...nf,
+      sentiment: flipSentiment(nf?.sentiment),
+      ...(Array.isArray(nf?.affected)
+        ? {
+            affected: nf.affected.map((a: any) => ({
+              ...a,
+              direction: flipSentiment(a?.direction),
+            })),
+          }
+        : {}),
+      ...(Array.isArray(nf?.affected_symbols)
+        ? {
+            affected_symbols: nf.affected_symbols.map((a: any) => ({
+              ...a,
+              direction: flipSentiment(a?.direction),
+            })),
+          }
+        : {}),
+    }));
   }
   return clone;
 }

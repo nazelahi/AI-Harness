@@ -1,12 +1,12 @@
 "use client";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  ArrowLeftRight, ChartNoAxesCombined, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
+  ArrowLeftRight, ChartNoAxesCombined, Info, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
 } from "lucide-react";
 import { logoutSession, post } from "@/lib/api";
 import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
 import { getState, openConfirm, openPrompt, setState, showNotice, useStore, venueOf } from "@/lib/store";
-import { age, short } from "@/lib/format";
+import { age, isNum, sg, short, ud } from "@/lib/format";
 import { sound } from "@/lib/sound";
 import { SoundControls } from "./MacOSToasts";
 import { CoinLogo, ModelLogo, Seg, Switch, VenueLogo } from "./ui";
@@ -61,6 +61,7 @@ const COMMANDS: { cmd: string; desc: string }[] = [
   { cmd: "STRAT", desc: "Strategy settings" },
   { cmd: "CONFIG", desc: "System config" },
   { cmd: "UNIV", desc: "Universe / symbols" },
+  { cmd: "INFO", desc: "App guide & how functions work" },
   { cmd: "HELP", desc: "Command help" },
 ];
 
@@ -129,6 +130,7 @@ export function AppHeader() {
     if (raw === "STRAT" || raw === "STRATEGY") return setState({ modal: { kind: "strategy" } });
     if (["CONFIG", "CFG", "SET", "SETTINGS", "PREFS", "VENUE"].includes(raw)) return setState({ modal: { kind: "config" } });
     if (raw === "UNIV" || raw === "SYMBOLS" || raw === "SYM") return setState({ modal: { kind: "universe" } });
+    if (raw === "INFO" || raw === "GUIDE") return setState({ modal: { kind: "info" } });
     if (raw === "HELP" || raw === "?") return setState({ modal: { kind: "help" } });
     if (sym) return selectSymbol(sym);
     flash(`Unknown command "${raw}". Type HELP for the list.`);
@@ -218,48 +220,53 @@ export function AppHeader() {
         {!locked && (
           <>
             {st && (
-              <>
+              <div className="hdr-toggles" role="group" aria-label="Automation controls">
                 <label className={`toggle-field${explore ? " on-accent" : ""}`} data-tip="Exploration: trade the model's preferred side even when strict quality gates block it, at reduced risk. Safety gates still apply.">
-                  Explore
+                  <span>Explore</span>
                   <Switch checked={explore} onChange={onExplore} label="Explore mode" tone="accent" size="sm" />
                 </label>
                 <label className={`toggle-field${trading ? " on-ok" : ""}`} data-tip={`Allow the bot to place orders on your ${venueOf(st).label} account`}>
-                  Auto-trade
+                  <span>Auto-trade</span>
                   <Switch checked={trading} onChange={onTrading} label="Auto-trade" tone="ok" size="sm" />
                 </label>
-              </>
+              </div>
             )}
-            {panelCustomized && (
-              <button
-                className="iconbtn"
-                type="button"
-                onClick={() => {
-                  try {
-                    localStorage.removeItem("calibrain_panel_areas");
-                    setState({ panelCustomized: false });
-                    window.dispatchEvent(new Event("calibrain:reset-layout"));
-                    showNotice("Layout Reset", "Panels restored to original grid positions.", "ok");
-                  } catch {
-                    // ignore
-                  }
-                }}
-                aria-label="Reset panel layout to default"
-                data-tip="Reset panel layout to default"
-              >
-                <RotateCcw size={15} strokeWidth={1.7} />
+            <div className="hdr-icondock" role="toolbar" aria-label="Configuration tools">
+              {panelCustomized && (
+                <button
+                  className="iconbtn"
+                  type="button"
+                  onClick={() => {
+                    try {
+                      localStorage.removeItem("calibrain_panel_areas");
+                      setState({ panelCustomized: false });
+                      window.dispatchEvent(new Event("calibrain:reset-layout"));
+                      showNotice("Layout Reset", "Panels restored to original grid positions.", "ok");
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  aria-label="Reset panel layout to default"
+                  data-tip="Reset panel layout to default"
+                >
+                  <RotateCcw size={15} strokeWidth={1.7} />
+                </button>
+              )}
+              <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "strategy" } })} aria-label="Strategy" data-tip="Strategy · Brackets, entries, mirror averaging, trade trigger, filters, sizing, drift action">
+                <Workflow size={15} strokeWidth={1.75} aria-hidden="true" />
               </button>
-            )}
-            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "strategy" } })} aria-label="Strategy" data-tip="Strategy · Brackets, entries, mirror averaging, trade trigger, filters, sizing, drift action">
-              <Workflow size={16} strokeWidth={1.6} aria-hidden="true" />
-            </button>
-            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "config" } })} aria-label="Settings" data-tip="Settings · Venue (demo / testnet), fees and slippage, risk, signal gates, execution, model budget">
-              <SlidersHorizontal size={16} strokeWidth={1.6} aria-hidden="true" />
-            </button>
-            <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "keys" } })} aria-label="API keys" data-tip="API keys">
-              <KeyRound size={16} strokeWidth={1.6} aria-hidden="true" />
-            </button>
-            <button className="btn danger" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">
-              <OctagonX size={15} strokeWidth={1.7} aria-hidden="true" />Stop all
+              <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "config" } })} aria-label="Settings" data-tip="Settings · Venue (demo / testnet), fees and slippage, risk, signal gates, execution, model budget">
+                <SlidersHorizontal size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "keys" } })} aria-label="API keys" data-tip="API keys">
+                <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "info" } })} aria-label="App info and guide" data-tip="How this app works & function guide">
+                <Info size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+            <button className="btn danger hdr-kill" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">
+              <OctagonX size={15} strokeWidth={1.8} aria-hidden="true" />Stop all
             </button>
           </>
         )}
@@ -368,16 +375,17 @@ function onKill() {
 }
 
 export async function ask(probe: boolean) {
-  const sym = getState().symbol;
-  if (!sym) return;
+  const st = getState();
+  const sym = st.symbol;
+  if (!sym || st.asking) return;
   sound.resume();
-  setState({ cmdHint: `Asking the model about ${short(sym)}${probe ? " with probes" : ""}…` });
+  setState({ asking: sym, cmdHint: `Asking the model about ${short(sym)}${probe ? " with probes" : ""}…` });
   try {
     await post("/api/decide", { symbol: sym, probe });
   } catch (e: any) {
     showNotice("Forecast request failed", String(e?.message || e), "bad");
   } finally {
-    setState({ cmdHint: null });
+    setState({ asking: null, cmdHint: null });
   }
 }
 
@@ -408,7 +416,7 @@ export async function setPosCap(v?: number) {
   });
 }
 
-/** Second row: what the bot trades on and with (timeframe, model, strategy, venue). */
+/** Second row: navigation dock, trading cadence, model, venue, and alert controls. */
 export function ControlBar() {
   const st = useStore((s) => s.ov?.settings);
   const view = useStore((s) => s.view);
@@ -417,34 +425,61 @@ export function ControlBar() {
   const hold = st.horizon_minutes >= 60 ? `${st.horizon_minutes / 60}h` : `${st.horizon_minutes}m`;
   return (
     <div className="ctlbar">
-      <div className="ctl-group ctl-main">
-        <span className="ctl" data-tip="How often the model is asked and trades are decided. The chart buttons only change the view.">
-          <span className="ctl-l">Trade every</span>
-          <Seg label="Trading timeframe" value={st.decision_tf as string} onChange={(tf) => tf !== st.decision_tf && setState({ modal: { kind: "tf", data: tf } })}
-            options={Object.entries<any>(st.tf_profiles).map(([tf, p]) => ({ v: tf, label: p.label.toUpperCase(),
-              tip: `${p.label}: decide every ${p.label} close, hold up to ${p.horizon_minutes}m, stop from ${p.atr_tf}m ATR, ~${p.required_rph} model requests/h` }))} />
-          <span className="ctl-h">hold ≤ {hold} · {st.atr_tf}m ATR</span>
-        </span>
-        <span className="ctl-sep" aria-hidden="true" />
-        <ModelSwitch />
-      </div>
-
-      <div className="ctl-group ctl-actions">
+      <div className="ctl-zone ctl-zone-nav">
         <nav className="nav-tabs" aria-label="Screens">
           {VIEWS.map(([tabView, k, l, Icon]) => (
-            <button key={tabView} type="button" className={`tab${view === tabView ? " on" : ""}`} aria-current={view === tabView ? "page" : undefined}
-              aria-label={l} onClick={() => setState({ view: tabView })} data-tip={`${l} (${k})`}>
-              <Icon size={15} strokeWidth={1.6} aria-hidden="true" />{view === tabView && <span>{l}</span>}
+            <button
+              key={tabView}
+              type="button"
+              className={`tab${view === tabView ? " on" : ""}`}
+              aria-current={view === tabView ? "page" : undefined}
+              aria-label={l}
+              onClick={() => setState({ view: tabView })}
+              data-tip={`${l} (${k})`}
+            >
+              <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span className="tab-lbl">{l}</span>
             </button>
           ))}
         </nav>
-        <span className="ctl-sep" aria-hidden="true" />
-        <button type="button" className={`venue-chip ${v.isLive ? "live-env" : "test-env"}`} onClick={() => setState({ modal: { kind: "config" } })}
-          data-tip={`Orders go to ${v.label}. Signals come from Binance Futures market data. Model ${st.model_id}. Click to change the venue.`}>
-          <VenueLogo size={18} />{v.isLive ? "Binance Futures · LIVE" : "Binance Testnet"}
-          {v.realism && <span className="pill accent" data-tip="Fills and fees are re-booked at Binance orderbook price and fee schedule">cost realism</span>}
+      </div>
+
+      <div className="ctl-zone ctl-zone-mid">
+        <div
+          className="ctl-capsule"
+          data-tip="How often the model is asked and trades are decided. The chart buttons only change the view."
+        >
+          <span className="ctl-l">Cycle</span>
+          <Seg
+            label="Trading timeframe"
+            value={st.decision_tf as string}
+            onChange={(tf) => tf !== st.decision_tf && setState({ modal: { kind: "tf", data: tf } })}
+            options={Object.entries<any>(st.tf_profiles).map(([tf, p]) => ({
+              v: tf,
+              label: p.label.toUpperCase(),
+              tip: `${p.label}: decide every ${p.label} close, hold up to ${p.horizon_minutes}m, stop from ${p.atr_tf}m ATR, ~${p.required_rph} model requests/h`,
+            }))}
+          />
+          <span className="ctl-h">≤ {hold} · {st.atr_tf}m ATR</span>
+        </div>
+      </div>
+
+      <div className="ctl-zone ctl-zone-env">
+        <ModelSwitch />
+        <button
+          type="button"
+          className={`ctl-chip venue-chip ${v.isLive ? "live-env" : "test-env"}`}
+          onClick={() => setState({ modal: { kind: "config" } })}
+          data-tip={`Orders go to ${v.label}. Signals come from Binance Futures market data. Model ${st.model_id}. Click to change the venue.`}
+        >
+          <VenueLogo size={17} />
+          <span className="ctl-chip-txt">{v.isLive ? "Binance · LIVE" : "Binance Testnet"}</span>
+          {v.realism && (
+            <span className="pill accent" data-tip="Fills and fees are re-booked at Binance orderbook price and fee schedule">
+              cost realism
+            </span>
+          )}
         </button>
-        <span className="ctl-sep" aria-hidden="true" />
         <SoundControls />
       </div>
     </div>
@@ -458,14 +493,16 @@ function ModelSwitch() {
   const m = st.models[st.model_provider] || Object.values<any>(st.models)[0];
   if (!m) return null;
   return (
-    <span className="ctl" data-tip={`${m.label} (${m.model_id}) via ${m.vendor} · Click to configure or switch model`}>
-      <span className="ctl-l">Model</span>
-      <span className="seg">
-        <button type="button" className="on" onClick={() => setState({ modal: { kind: "keys" } })}>
-          <ModelLogo provider={st.model_provider} size={15} />{m.label}
-        </button>
-      </span>
-    </span>
+    <button
+      type="button"
+      className="ctl-chip model-chip"
+      onClick={() => setState({ modal: { kind: "keys" } })}
+      data-tip={`${m.label} (${m.model_id}) via ${m.vendor} · Click to configure or switch model`}
+    >
+      <ModelLogo provider={st.model_provider} size={16} />
+      <span className="ctl-chip-txt">{m.label}</span>
+      <span className={`dot ${m.configured ? "ok" : "warn"}`} aria-hidden="true" />
+    </button>
   );
 }
 
@@ -565,6 +602,7 @@ export function StatusLine() {
   const d = ov.data, k = ov.kairos, a = ov.account, st = ov.settings;
   const v = venueOf(st);
   const row = Array.isArray(mon?.rows) ? mon.rows.find((r: any) => r.symbol === symbol) : undefined;
+  const fr = isNum(row?.funding) ? Number(row.funding) * 100 : null;
   const fund = row?.next_funding_ms ? Math.max(0, row.next_funding_ms - now) / 1000 : null;
   const two = (n: number) => String(n | 0).padStart(2, "0");
   const fundTxt = fund === null ? "—" : `${two(fund / 3600)}:${two((fund % 3600) / 60)}:${two(fund % 60)}`;
@@ -573,33 +611,67 @@ export function StatusLine() {
   const world = CITIES.map(([c, tz]) => `${c} ${local ? fmt[tz].format(now) : "--:--"}${tz === local ? " (local)" : ""}`).join("\n");
   const privState = ov.executor_error ? "offline" : a?.private_stream ? "streaming" : "polling";
   const privDot = ov.executor_error ? "bad" : a?.private_stream ? "ok" : "warn";
-  const modeCls = a?.halted_reason ? "dn" : a?.trading_enabled ? (v.isLive ? "warn" : "up") : "";
-  const modeLabel = a?.halted_reason ? "HALTED" : a?.trading_enabled ? (v.isLive ? "LIVE AUTO-TRADE" : "testnet auto-trade") : "watching";
   return (
     <footer className="statusline">
-      <span><Dot c={d.ws_connected ? "ok" : "bad"} />Binance Feed <b>{d.ws_connected ? "live" : "down"}</b> {Number(d.ws_messages).toLocaleString()} msgs</span>
-      <span data-tip="Browser ⇄ harness WebSocket. Latency = server push time to screen.">
+      <button
+        type="button"
+        className="status-btn"
+        onClick={() => setState({ view: "log" })}
+        data-tip={`Binance public stream: ${Number(d.ws_messages).toLocaleString()} messages received. Click to open Log.`}
+      >
+        <Dot c={d.ws_connected ? "ok" : "bad"} />Feed <b>{d.ws_connected ? "live" : "down"}</b>
+      </button>
+      <button
+        type="button"
+        className="status-btn"
+        onClick={() => setState({ view: "log" })}
+        data-tip="Browser ⇄ server live WebSocket. Click to open Log."
+      >
         <Dot c={sock.connected && stale !== null && stale < 3 ? "ok" : sock.connected ? "warn" : "bad"} />Stream <b>{sock.connected ? "live" : "down"}</b>
-        {sock.latencyMs !== null && <> <b>{sock.latencyMs.toFixed(0)}</b> ms</>}
-      </span>
-      <span><Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : k.provider === "apple" ? "unavailable" : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour} req/h</span>
-      <span>
-        <Dot c={privDot} />{v.short} WS <b>{privState}</b>
-        {a?.last_sync ? ` sync ${age(now / 1000 - a.last_sync)}` : ""}
+        {sock.latencyMs !== null && <> <b>{sock.latencyMs.toFixed(0)}</b>ms</>}
+      </button>
+      <button
+        type="button"
+        className="status-btn"
+        onClick={() => setState({ modal: { kind: "keys" } })}
+        data-tip="AI model status & hourly request budget. Click to configure Keys or switch model."
+      >
+        <Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : k.provider === "apple" ? "unavailable" : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour}/h
+      </button>
+      <button
+        type="button"
+        className="status-btn"
+        onClick={() => setState({ view: "log" })}
+        data-tip={`${v.label} account stream & sync diagnostics. Click to open Log.`}
+      >
+        <Dot c={privDot} />{v.short} <b>{privState}</b>
+        {a?.last_sync ? ` · ${age(now / 1000 - a.last_sync)}` : ""}
+        {a?.halted_reason && <b className="dn">· HALTED</b>}
         {a?.sync?.accounting_state && a.sync.accounting_state !== "COMPLETE" && (
-          <b className="dn" data-tip={a.sync.accounting_error || "Daily accounting incomplete — entries blocked"}> acct:{a.sync.accounting_state.toLowerCase()}</b>
+          <b className="dn">· acct:{a.sync.accounting_state.toLowerCase()}</b>
         )}
         {a?.sync?.open_orders?.state && a.sync.open_orders.state !== "COMPLETE" && (
-          <b className="dn" data-tip={a.sync.open_orders.error || "Open-order state unknown — entries blocked"}> orders:{a.sync.open_orders.state.toLowerCase()}</b>
+          <b className="dn">· orders:{a.sync.open_orders.state.toLowerCase()}</b>
         )}
-      </span>
-      {ov.run && <span data-tip={ov.run.name}>Run <b>{ov.run.id}</b></span>}
-      <span>Mode <b className={modeCls}>{modeLabel}</b>{st.exploration_mode && <b style={{ color: "var(--accent)" }}>+ explore</b>}</span>
-      <span>Labelled <b>{ov.labelled_total}</b></span>
-      <span>{short(symbol || "")} funding in <b>{fundTxt}</b></span>
+      </button>
+      {ov.run && (
+        <button
+          type="button"
+          className="status-btn"
+          onClick={() => setState({ view: "trades" })}
+          data-tip={`${ov.run.name} — click to open Trades`}
+        >
+          Run <b>#{ov.run.id}</b>
+        </button>
+      )}
+      {symbol && (
+        <span data-tip={`8h funding rate & countdown for ${symbol}`}>
+          {short(symbol)} funding
+          {fr !== null && <b className={ud(fr)}>{sg(fr, 3, "%")}</b>}
+          <b>{fundTxt}</b>
+        </span>
+      )}
       <span className="clocks-mini" data-tip={world} suppressHydrationWarning>
-        <span>NY <b>{local ? fmt["America/New_York"].format(now) : "--:--"}</b></span>
-        <span>LDN <b>{local ? fmt["Europe/London"].format(now) : "--:--"}</b></span>
         <span>UTC <b>{new Date(now).toISOString().slice(11, 19)}</b></span>
       </span>
     </footer>

@@ -18,11 +18,17 @@ import {
   clearAllToasts,
   dismissToast,
   getNotifyFlatSignals,
+  getNotifyScope,
+  getSignalDirectionFilter,
   getToasts,
   MacOSToast,
+  NotifyScope,
   pauseAllToasts,
   resumeAllToasts,
   setNotifyFlatSignals,
+  setNotifyScope,
+  setSignalDirectionFilter,
+  SignalDirectionFilter,
   subscribeToasts,
   testErrorNotification,
   testSignalNotification,
@@ -218,6 +224,8 @@ export function SoundControls() {
   const [enabled, setEnabled] = useState(sound.isEnabled());
   const [volume, setVolume] = useState(sound.getVolume());
   const [notifyFlat, setNotifyFlat] = useState(getNotifyFlatSignals());
+  const [scope, setScope] = useState<NotifyScope>(getNotifyScope());
+  const [direction, setDirection] = useState<SignalDirectionFilter>(getSignalDirectionFilter());
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -228,6 +236,8 @@ export function SoundControls() {
     });
     const unsubToasts = subscribeToasts(() => {
       setNotifyFlat(getNotifyFlatSignals());
+      setScope(getNotifyScope());
+      setDirection(getSignalDirectionFilter());
     });
     return () => {
       unsubSound();
@@ -309,15 +319,66 @@ export function SoundControls() {
           </div>
 
           <div className="sound-popover-row">
-            <span>Neutral (flat) signals</span>
-            <button
-              type="button"
-              className={`mini ${notifyFlat ? "on primary" : ""}`}
-              onClick={() => setNotifyFlatSignals(!notifyFlat)}
-            >
-              {notifyFlat ? "Shown" : "Hidden"}
-            </button>
+            <span>Alert filter</span>
+            <div className="seg sound-seg" role="group" aria-label="Alert filter">
+              <button
+                type="button"
+                className={scope === "signals_only" ? "on" : ""}
+                onClick={() => setNotifyScope("signals_only")}
+                title="Show only Long and Short signals (hide flat, order updates, and events)"
+              >
+                Signals only
+              </button>
+              <button
+                type="button"
+                className={scope === "all" ? "on" : ""}
+                onClick={() => setNotifyScope("all")}
+                title="Show signals plus trade fills and risk alerts"
+              >
+                All alerts
+              </button>
+            </div>
           </div>
+
+          <div className="sound-popover-row">
+            <span>Signal side</span>
+            <div className="seg sound-seg" role="group" aria-label="Signal direction filter">
+              <button
+                type="button"
+                className={direction === "both" ? "on" : ""}
+                onClick={() => setSignalDirectionFilter("both")}
+              >
+                Long &amp; Short
+              </button>
+              <button
+                type="button"
+                className={direction === "long" ? "on" : ""}
+                onClick={() => setSignalDirectionFilter("long")}
+              >
+                Long
+              </button>
+              <button
+                type="button"
+                className={direction === "short" ? "on" : ""}
+                onClick={() => setSignalDirectionFilter("short")}
+              >
+                Short
+              </button>
+            </div>
+          </div>
+
+          {scope === "all" && (
+            <div className="sound-popover-row">
+              <span>Neutral (flat) signals</span>
+              <button
+                type="button"
+                className={`mini ${notifyFlat ? "on primary" : ""}`}
+                onClick={() => setNotifyFlatSignals(!notifyFlat)}
+              >
+                {notifyFlat ? "Shown" : "Hidden"}
+              </button>
+            </div>
+          )}
 
           <div className="sound-popover-divider" />
 
