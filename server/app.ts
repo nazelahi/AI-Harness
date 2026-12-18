@@ -73,7 +73,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   // ------------------------------------------------------------------ public health & auth routes
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, app: "calibrain-harness", pid: process.pid });
+    res.json({ ok: true, app: "ai-harness", pid: process.pid });
   });
 
   app.get("/api/auth/status", (req, res) => {

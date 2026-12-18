@@ -1,4 +1,4 @@
-# AI Harness (Calibrain Harness)
+# AI Harness
 
 A real-time forward-testing & execution terminal for trading Binance USDⓈ-M perpetual futures with calibrated classification models. On each closed bar (or event trigger), the harness extracts compact market state, queries Google Gemini (and optionally on-device Apple Intelligence on macOS 26+), calibrates probabilities against empirical base rates, converts them into net-of-cost Expected Value (`EV`) in `R`, enforces Signal Integrity & portfolio risk gates, and scores every forecast against actual market outcomes.
 
@@ -11,19 +11,19 @@ A real-time forward-testing & execution terminal for trading Binance USDⓈ-M pe
 ## Screenshots
 
 ### Monitor Terminal — Solarized Dark Theme (`F1`)
-> Real-Time 10-stage **Neural Core** pipeline, Signal Verdict card, candlestick & bracket chart, Order Book depth, Account & Margin, and compact floating **Decisions & Positions** dock.
+> Real-Time 10-stage **Neural Core** pipeline, **Gemini Signal** breakdown, candlestick chart, **Testnet account**, **Markets**, **Relative performance**, **Market map**, **Order book**, and compact **Decisions & Positions** dock.
 
-![AI Harness Monitor — Dark Theme](docs/screenshots/monitor-dark.jpg)
+![AI Harness Monitor — Dark Theme](docs/screenshots/monitor-dark.png)
 
 ### Monitor Terminal — Solarized Light Theme (`F1`)
-> High-contrast **Solarized Light** sea-glass theme synchronized across charts, SVGs, Neural Core, and modals.
+> High-contrast **Solarized Light** sea-glass theme synchronized across charts, SVGs, Neural Core, and panels.
 
-![AI Harness Monitor — Light Theme](docs/screenshots/monitor-light.jpg)
+![AI Harness Monitor — Light Theme](docs/screenshots/monitor-light.png)
 
 ### News & Gemini Event Catalysts (`F4`)
-> Organized **Event Catalysts** panel with directional (`Bullish` / `Bearish`) & impact filters, asset chips, and searchable **Market Headlines** feed.
+> Catalyst sentiment & impact distribution bars, organized **Gemini event catalysts** panel with filters, and searchable **Headlines** feed.
 
-![AI Harness News & Event Catalysts](docs/screenshots/news-catalysts.jpg)
+![AI Harness News & Event Catalysts](docs/screenshots/news-catalysts.png)
 
 ---
 

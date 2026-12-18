@@ -7109,7 +7109,7 @@ export class Engine {
     ].filter(Boolean);
 
     return [
-      `# Calibrain Evaluation Report`,
+      `# AI Harness Evaluation Report`,
       ``,
       `- **Venue**: ${this.s.venue_spec.label}`,
       `- **Model**: ${filters.model || this.s.model_spec.label} (${this.s.getModelId()})`,
