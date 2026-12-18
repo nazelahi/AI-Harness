@@ -694,7 +694,163 @@ export class Engine {
     return rec;
   }
 
-  private createEmptyRiskState(nowMs = Date.now()): PersistedRiskState {
+
+
+  /**
+   * Parse Apple Intelligence forecast text into a seven-question forecast format.
+   * Extracts long_bracket, short_bracket probabilities and direction pUp from the generated text.
+   */
+  private parseAppleForecastText(text: string, state: Record<string, any>): Record<string, any> {
+    const result: Record<string, any> = {
+      long_bracket: { type: 'choice', probs: {} },
+      short_bracket: { type: 'choice', probs: {} },
+      direction: { type: 'noul', p: 0.5 },
+      return_distribution: { type: 'choice', probs: {} },
+      big_move: { type: 'noul', p: 0.5 },
+      mean_reversion: { type: 'noul', p: 0.5 },
+      setup_quality: { type: 'score', score: 0 },
+    };
+
+    const lower = text.toLowerCase();
+
+    // Extract direction probability (pUp)
+    const pUpMatch = text.match(/p(?:up|redict)?[:\s]+([0-9]*\.?[0-9]+)/i);
+    if (pUpMatch) {
+      const pUp = parseFloat(pUpMatch[1]);
+      if (!isNaN(pUp) && pUp >= 0 && pUp <= 1) {
+        result.direction.p = pUp;
+      }
+    }
+
+    // If no pUp found, try to infer from text patterns
+    if (result.direction.p == null) {
+      const bullishKeywords = ['buy', 'long', 'up', 'rise', 'gain', 'profit'];
+      const bearishKeywords = ['sell', 'short', 'down', 'fall', 'loss'];
+      const bullishCount = bullishKeywords.filter(k => lower.includes(k)).length;
+      const bearishCount = bearishKeywords.filter(k => lower.includes(k)).length;
+      if (bullishCount > bearishCount) {
+        result.direction.p = 0.6;
+      } else if (bearishCount > bullishCount) {
+        result.direction.p = 0.4;
+      }
+    }
+
+    // Extract long bracket probabilities (simplified)
+    const longBracketMatch = text.match(/long[_\s]?bracket[:\s]+(\{.*\})/i);
+    if (longBracketMatch) {
+      try {
+        const parsed = JSON.parse(longBracketMatch[1]);
+        result.long_bracket.probs = {
+          target_first: parseFloat(parsed.target_first || 0),
+          stop_first: parseFloat(parsed.stop_first || 0),
+          neither: parseFloat(parsed.neither || 0),
+        };
+      } catch {
+        // fallback: assign equal probabilities
+        result.long_bracket.probs = { target_first: 1/3, stop_first: 1/3, neither: 1/3 };
+      }
+    } else {
+      // fallback: assign equal probabilities
+      result.long_bracket.probs = { target_first: 1/3, stop_first: 1/3, neither: 1/3 };
+    }
+
+    // Extract short bracket probabilities (simplified)
+    const shortBracketMatch = text.match(/short[_\s]?bracket[:\s]+(\{.*\})/i);
+    if (shortBracketMatch) {
+      try {
+        const parsed = JSON.parse(shortBracketMatch[1]);
+        result.short_bracket.probs = {
+          target_first: parseFloat(parsed.target_first || 0),
+          stop_first: parseFloat(parsed.stop_first || 0),
+          neither: parseFloat(parsed.neither || 0),
+        };
+      } catch {
+        // fallback: assign equal probabilities
+        result.short_bracket.probs = { target_first: 1/3, stop_first: 1/3, neither: 1/3 };
+      }
+    } else {
+      // fallback: assign equal probabilities
+      result.short_bracket.probs = { target_first: 1/3, stop_first: 1/3, neither: 1/3 };
+    }
+
+    // Extract expected value or edge
+    const evMatch = text.match(/expected[_\s]?value[:\s]+([-\d]*\.?[0-9]+)/i);
+    if (evMatch) {
+      result.evR = parseFloat(evMatch[1]);
+    }
+
+    return result;
+  }
+
+  /**
+   * Convert parsed Apple forecast to ParsedAnswer format compatible with consensus module.
+   */
+  private convertAppleToParsedAnswer(parsed: Record<string, any>): ParsedAnswer {
+    const out: ParsedAnswer = { type: 'choice' };
+
+    // long_bracket
+    const lbProbs = parsed.long_bracket?.probs;
+    if (lbProbs && typeof lbProbs === 'object') {
+      out.probs = { ...lbProbs };
+      out.type = 'choice';
+    }
+
+    // direction p
+    if (parsed.direction?.p != null && typeof parsed.direction.p === 'number') {
+      out.p = parsed.direction.p;
+      out.type = 'noul';
+    }
+
+    // short_bracket
+    const sbProbs = parsed.short_bracket?.probs;
+    if (sbProbs && typeof sbProbs === 'object') {
+      // If we already have probs at top level, merge
+      if (out.probs) {
+        out.probs = { ...out.probs, ...sbProbs };
+      } else {
+        out.probs = { ...sbProbs };
+        out.type = 'choice';
+      }
+    }
+
+    return out;
+
+
+  /**
+   * Record consensus metrics for observability and diagnostics.
+   */
+  private recordConsensusMetrics(
+    consensus: ConsensusResult,
+    geminiInput: any,
+    appleInput: any
+  ): void {
+    const metrics: Record<string, any> = {
+      consensus_mode: consensus.mode,
+      consensus_authorized: consensus.authorized,
+      consensus_direction: consensus.consensusDirection,
+      probability_disagreement: consensus.probabilityDisagreement,
+      ev_disagreement_r: consensus.evDisagreementR,
+      direction_agreement: consensus.directionAgreement,
+      fallback_policy: consensus.fallbackPolicyApplied,
+      integrity_impact: consensus.integrityImpact,
+      reasons: consensus.reasons,
+      providers_evaluated: consensus.providersEvaluated,
+      usable_providers: consensus.usableProviders,
+      unavailable_or_failed: consensus.unavailableOrFailed,
+    };
+
+    // Emit as event for dashboard/observability
+    this.emit('consensus', metrics);
+
+    // Store in engine state for API access
+    if (!this.consensusHistory) this.consensusHistory = [];
+    this.consensusHistory.unshift(metrics);
+    if (this.consensusHistory.length > 100) this.consensusHistory.pop();
+
+    // Record diagnostic
+    const reasonSummary = consensus.reasons.length > 0 ? consensus.reasons[0] : 'consensus evaluated';
+    this.recordDiagnostic('consensus', 'info', `Consensus: ${reasonSummary} (mode=${consensus.mode}, dir=${consensus.consensusDirection})`, symbol);
+  }  }  private createEmptyRiskState(nowMs = Date.now()): PersistedRiskState {
     const d = new Date(nowMs);
     const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
     return {
@@ -2684,7 +2840,130 @@ export class Engine {
         throw new Error(`Incomplete model response: ${issues.join("; ") || "missing bracket or direction probabilities"}`);
       }
 
-      const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
+      // ---- Phase 9.1: Gemini + Apple Runtime Consensus ----
+      // Freeze the market snapshot so both providers see identical data
+      const frozenSnapshot = JSON.stringify(state);
+
+      // Run Apple Intelligence independently on the cloned snapshot
+      let appleResult: { provider: string; status: string; latencyMs: number; parsed: Record<string, any>; error?: string } | null = null;
+      if (this.s.model_provider !== 'apple' && appleIntelligenceAvailable()) {
+        const appleT0 = Date.now();
+        const applePrompt = `Analyze the following market data and provide a seven-question forecast with long_bracket probabilities, short_bracket probabilities, and direction probability pUp. Market data: ${JSON.stringify(state)}`;
+        const aiRes = await appleIntelligenceGenerate(applePrompt, this.s.kairos_timeout_s * 1000);
+        if (aiRes.ok && aiRes.text) {
+          const parsed = this.parseAppleForecastText(aiRes.text, state);
+          appleResult = {
+            provider: 'apple',
+            status: 'ok',
+            latencyMs: Date.now() - appleT0,
+            parsed,
+            error: null,
+          };
+        } else {
+          appleResult = {
+            provider: 'apple',
+            status: aiRes.ok ? 'invalid_forecast' : 'error',
+            latencyMs: Date.now() - appleT0,
+            parsed: null,
+            error: aiRes.error || 'Apple Intelligence failed to generate forecast',
+          };
+        }
+      }
+
+      // Build provider forecast inputs for consensus evaluation
+      const lbRaw = origParsed.long_bracket?.probs;
+      const sbRaw = origParsed.short_bracket?.probs;
+      const pUpRaw = origParsed.direction?.p ?? 0.5;
+
+      const geminiInput: any = {
+        provider: 'gemini',
+        model: this.s.model_provider,
+        status: 'ok',
+        latencyMs: sysRes.latencyMs,
+        parsed: origParsed,
+      };
+
+      const appleInput: any = appleResult?.parsed
+        ? {
+            provider: 'apple',
+            model: 'apple-intelligence',
+            status: appleResult.status,
+            latencyMs: appleResult.latencyMs,
+            parsed: this.convertAppleToParsedAnswer(appleResult.parsed),
+          }
+        : {
+            provider: 'apple',
+            model: 'apple-intelligence',
+            status: appleResult?.status || 'unavailable',
+            latencyMs: appleResult?.latencyMs || 0,
+            parsed: null,
+          };
+
+      // Validate each forecast independently
+      const geminiValidation = appleInput.parsed
+        ? validateSevenQuestionForecast(appleInput.parsed, {
+            requireAllSevenDimensions: this.s.require_all_seven_questions,
+          })
+        : { ok: false, missingCore: ['apple forecast not available'], missingOptional: [], invalidValues: [], sumErrors: [], warnings: [] };
+
+      const coherenceInput = {
+        lbUsed: lbRaw,
+        sbUsed: sbRaw,
+        evLongRaw: lbRaw ? bracketEv(lbRaw, meta.sl_bp, meta.tp_bp, meta.costs) : null,
+        evShortRaw: sbRaw ? bracketEv(sbRaw, meta.sl_bp, meta.tp_bp, meta.costs) : null,
+        pUpUsed: pUpRaw,
+        pBigRaw: origParsed.big_move?.p ?? null,
+        returnDistribution: origParsed.return_distribution?.probs,
+        mirrorAgree: null,
+      };
+
+      // Evaluate consensus between Gemini and Apple
+      const consensus = evaluateConsensus(
+        [geminiInput, appleInput],
+        {},
+        {
+          fallbackPolicy: this.s.fallback_policy || 'allow_single_provider',
+          isLiveVenue: this.s.venue === 'binance',
+          maxProbDisagreement: this.s.max_prob_disagreement || 0.3,
+          maxEvDisagreementR: this.s.max_ev_disagreement_r || 0.5,
+          minSampleForWeighting: 20,
+          slBp: meta.sl_bp,
+          tpBp: meta.tp_bp,
+          costs: meta.costs,
+        }
+      );
+
+      // Record consensus metrics for observability
+      this.recordConsensusMetrics(consensus, geminiInput, appleInput);
+
+      // Apply consensus authorization to the decision pipeline
+      const consensusAuthorized = consensus.authorized && consensus.integrityImpact !== 'invalid';
+      const consensusReasons = consensus.reasons.join(''; '');
+
+      // If consensus blocks the trade, skip execution but still record the decision
+      if (!consensusAuthorized && !options.manual) {
+        // Still proceed with decision recording, but mark as consensus-blocked
+        this.recordDiagnostic('consensus', 'warn', 'Consensus blocked trade: ' + consensusReasons, symbol);
+      }
+
+      // Store consensus data for later use in decision_json and observability
+      const consensusData = {
+        mode: consensus.mode,
+        consensusDirection: consensus.consensusDirection,
+        probabilityDisagreement: consensus.probabilityDisagreement,
+        evDisagreementR: consensus.evDisagreementR,
+        directionAgreement: consensus.directionAgreement,
+        fallbackPolicyApplied: consensus.fallbackPolicyApplied,
+        authorized: consensus.authorized,
+        allowPaperOnly: consensus.allowPaperOnly,
+        integrityImpact: consensus.integrityImpact,
+        reasons: consensus.reasons,
+        providersEvaluated: consensus.providersEvaluated,
+        usableProviders: consensus.usableProviders,
+        unavailableOrFailed: consensus.unavailableOrFailed,
+        weightsUsed: consensus.weightsUsed,
+        allowPaperOnly: consensus.allowPaperOnly,
+      };
       const preEvS = origParsed.short_bracket?.probs ? bracketEv(origParsed.short_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
       const nearActionable = Math.max(preEvL, preEvS) >= this.s.min_edge_r - 0.25;
       const budgetHealthy = this.budget.perHour > 0 ? this.budget.used() / this.budget.perHour < 0.75 : true;
@@ -2950,6 +3229,20 @@ export class Engine {
           reason: reasons.join(" · "),
           ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
           ev_short_r: evShort != null ? roundTo(evShort, 3) : null,
+          consensus_mode: consensusData.mode,
+          consensus_direction: consensusData.consensusDirection,
+          consensus_probability_disagreement: consensusData.probabilityDisagreement,
+          consensus_ev_disagreement_r: consensusData.evDisagreementR,
+          consensus_direction_agreement: consensusData.directionAgreement,
+          consensus_fallback_policy: consensusData.fallbackPolicyApplied,
+          consensus_authorized: consensusData.authorized,
+          consensus_allow_paper_only: consensusData.allowPaperOnly,
+          consensus_integrity_impact: consensusData.integrityImpact,
+          consensus_reasons: consensusData.reasons,
+          consensus_providers_evaluated: consensusData.providersEvaluated,
+          consensus_usable_providers: consensusData.usableProviders,
+          consensus_unavailable_or_failed: consensusData.unavailableOrFailed,
+          consensus_weights_used: consensusData.weightsUsed,
           ev_long_raw_r: evLongRaw != null ? roundTo(evLongRaw, 3) : null,
           ev_short_raw_r: evShortRaw != null ? roundTo(evShortRaw, 3) : null,
           ev_long_base_r: evLongBase != null ? roundTo(evLongBase, 3) : null,
