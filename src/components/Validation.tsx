@@ -37,13 +37,19 @@ export function ValidationView() {
   const runs = useRuns(rev);
   const [f, setF] = useState({ model: "", run: "", tf: "" });
   const [v, setV] = useState<any>(null);
+  const [si, setSi] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const q = new URLSearchParams();
     Object.entries(f).forEach(([k, val]) => val && q.set(k, val));
     try {
-      setV(await api("/api/validation?" + q));
+      const [valData, siData] = await Promise.all([
+        api("/api/validation?" + q),
+        api("/api/system-intelligence").catch(() => null),
+      ]);
+      setV(valData);
+      if (siData) setSi(siData);
       setErr(null);
     } catch (e: any) {
       setErr(e.message);
@@ -135,6 +141,37 @@ export function ValidationView() {
         <Panel code="CAL" title="Calibration weights in use (independent windows)">
           <ValidCalVisual cal={cal} />
         </Panel>
+
+        {si && (
+          <Panel code="SYS" title="Signal, Execution, Statistical &amp; Strategy Health Intelligence" span2>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12, padding: 8, fontSize: 12 }}>
+              <div>
+                <div className="muted" style={{ marginBottom: 4 }}><b>Signal Integrity</b></div>
+                <div>VALID: {si.signal?.recent_counts?.VALID ?? 0} · CAUTION: {si.signal?.recent_counts?.CAUTION ?? 0}</div>
+                <div>RESTRICTED: {si.signal?.recent_counts?.RESTRICTED ?? 0} · INVALID: {si.signal?.recent_counts?.INVALID ?? 0}</div>
+                <div className="muted">Live exploration: {si.signal?.exploration_live_authorized ? "authorized" : "paper only"}</div>
+              </div>
+              <div>
+                <div className="muted" style={{ marginBottom: 4 }}><b>Execution Intelligence</b></div>
+                <div>Entry: {si.execution?.entry_mode} · TP: {si.execution?.target_exit_mode} ({si.execution?.market_type})</div>
+                <div>Cost (bp): TP {si.execution?.costs?.target_bp ?? "—"} · SL {si.execution?.costs?.stop_bp ?? "—"} · Fund {si.execution?.costs?.funding_bp ?? 0}</div>
+                <div className="muted">Fallbacks: {si.execution?.fallback_trades ?? 0} · Risk breaches: {si.execution?.risk_breach_trades ?? 0}</div>
+              </div>
+              <div>
+                <div className="muted" style={{ marginBottom: 4 }}><b>Statistical OOS Isolation</b></div>
+                <div>Split: T={si.validation?.splitCounts?.training ?? 0} / V={si.validation?.splitCounts?.validation ?? 0} / OOS={si.validation?.splitCounts?.oos ?? 0}</div>
+                <div>Overlap: {si.validation?.overlapDetected ? "DETECTED" : "none"} · Edge: {si.validation?.edgeStatus?.status ?? "—"}</div>
+                <div className="muted">Portfolio OOS: {si.validation?.portfolio?.status ?? "INSUFFICIENT_EVIDENCE"}</div>
+              </div>
+              <div>
+                <div className="muted" style={{ marginBottom: 4 }}><b>System &amp; Strategy Health</b></div>
+                <div>Trading halt: {si.health?.halted_reason ? si.health.halted_reason : "none"}</div>
+                <div>Reconciling: {si.health?.reconciliation_pending ? "yes" : "no"}</div>
+                <div className="muted">Strategies: {si.health?.strategies?.length ?? 0} · Risk incidents: {si.health?.recent_incidents?.length ?? 0}</div>
+              </div>
+            </div>
+          </Panel>
+        )}
       </div>
     </main>
   );

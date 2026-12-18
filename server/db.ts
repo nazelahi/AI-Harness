@@ -59,6 +59,74 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)`,
     ],
   },
+  {
+    version: 2,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS risk_incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        symbol TEXT NOT NULL,
+        trade_id INTEGER,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        authorized_risk_usd REAL,
+        actual_risk_usd REAL,
+        authorized_notional REAL,
+        actual_notional REAL,
+        action_taken TEXT,
+        message TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_risk_incidents_ts ON risk_incidents(ts)`,
+      `CREATE TABLE IF NOT EXISTS execution_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        symbol TEXT NOT NULL,
+        trade_id INTEGER,
+        client_order_id TEXT,
+        requested_mode TEXT NOT NULL,
+        actual_mode TEXT NOT NULL,
+        fallback_occurred INTEGER NOT NULL DEFAULT 0,
+        fallback_reason TEXT,
+        bbo_age_s REAL,
+        bbo_spread_bp REAL,
+        authorized_risk_usd REAL,
+        actual_risk_usd REAL,
+        status TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_execution_audit_ts ON execution_audit(ts)`,
+    ],
+  },
+  {
+    version: 3,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS strategy_registry (
+        strategy_id TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        name TEXT NOT NULL,
+        lifecycle_state TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        symbols_json TEXT NOT NULL,
+        markets_json TEXT NOT NULL,
+        timeframes_json TEXT NOT NULL,
+        risk_profile_json TEXT NOT NULL,
+        validation_history_json TEXT NOT NULL,
+        performance_summary_json TEXT NOT NULL,
+        suspended_reason TEXT,
+        updated_at REAL NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS strategy_health_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        strategy_id TEXT NOT NULL,
+        prev_state TEXT NOT NULL,
+        next_state TEXT NOT NULL,
+        suspend_entries INTEGER NOT NULL,
+        reasons_json TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_strategy_health_ts ON strategy_health_events(ts)`,
+    ],
+  },
 ];
 
 function migrateDb(conn: SqliteDb): void {
@@ -283,6 +351,126 @@ export function writeVaultToDb(vaultJson: string): void {
     conn.prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)").run("secrets_vault", vaultJson, Date.now());
   } catch (err: any) {
     throw new Error(`SQLite vault write failed: ${String(err?.message || err)}`);
+  }
+}
+
+export interface RiskIncidentRow {
+  id?: number;
+  ts: number;
+  symbol: string;
+  trade_id: number | null;
+  kind: string;
+  severity: "warn" | "error" | "critical";
+  authorized_risk_usd: number | null;
+  actual_risk_usd: number | null;
+  authorized_notional: number | null;
+  actual_notional: number | null;
+  action_taken: string | null;
+  message: string;
+  resolved: boolean;
+}
+
+export function recordRiskIncidentDb(inc: RiskIncidentRow): void {
+  const conn = initDb();
+  if (!conn) return;
+  try {
+    conn
+      .prepare(
+        `INSERT INTO risk_incidents (
+          ts, symbol, trade_id, kind, severity,
+          authorized_risk_usd, actual_risk_usd, authorized_notional, actual_notional,
+          action_taken, message, resolved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        inc.ts,
+        inc.symbol,
+        inc.trade_id,
+        inc.kind,
+        inc.severity,
+        inc.authorized_risk_usd,
+        inc.actual_risk_usd,
+        inc.authorized_notional,
+        inc.actual_notional,
+        inc.action_taken,
+        inc.message,
+        inc.resolved ? 1 : 0
+      );
+  } catch {
+    // non-fatal best-effort audit write
+  }
+}
+
+export function readRiskIncidentsDb(limit = 100): RiskIncidentRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  try {
+    const rows = conn
+      .prepare("SELECT * FROM risk_incidents ORDER BY ts DESC LIMIT ?")
+      .all(Math.max(1, Math.min(limit, 500))) as any[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ts: Number(r.ts),
+      symbol: String(r.symbol),
+      trade_id: r.trade_id == null ? null : Number(r.trade_id),
+      kind: String(r.kind),
+      severity: (r.severity === "critical" || r.severity === "error" ? r.severity : "warn"),
+      authorized_risk_usd: r.authorized_risk_usd == null ? null : Number(r.authorized_risk_usd),
+      actual_risk_usd: r.actual_risk_usd == null ? null : Number(r.actual_risk_usd),
+      authorized_notional: r.authorized_notional == null ? null : Number(r.authorized_notional),
+      actual_notional: r.actual_notional == null ? null : Number(r.actual_notional),
+      action_taken: r.action_taken == null ? null : String(r.action_taken),
+      message: String(r.message),
+      resolved: Boolean(r.resolved),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function recordExecutionAuditDb(entry: {
+  ts: number;
+  symbol: string;
+  trade_id: number | null;
+  client_order_id: string | null;
+  requested_mode: string;
+  actual_mode: string;
+  fallback_occurred: boolean;
+  fallback_reason: string | null;
+  bbo_age_s: number | null;
+  bbo_spread_bp: number | null;
+  authorized_risk_usd: number | null;
+  actual_risk_usd: number | null;
+  status: string;
+}): void {
+  const conn = initDb();
+  if (!conn) return;
+  try {
+    conn
+      .prepare(
+        `INSERT INTO execution_audit (
+          ts, symbol, trade_id, client_order_id, requested_mode, actual_mode,
+          fallback_occurred, fallback_reason, bbo_age_s, bbo_spread_bp,
+          authorized_risk_usd, actual_risk_usd, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.ts,
+        entry.symbol,
+        entry.trade_id,
+        entry.client_order_id,
+        entry.requested_mode,
+        entry.actual_mode,
+        entry.fallback_occurred ? 1 : 0,
+        entry.fallback_reason,
+        entry.bbo_age_s,
+        entry.bbo_spread_bp,
+        entry.authorized_risk_usd,
+        entry.actual_risk_usd,
+        entry.status
+      );
+  } catch {
+    // non-fatal best-effort audit write
   }
 }
 

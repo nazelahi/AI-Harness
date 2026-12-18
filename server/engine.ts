@@ -15,7 +15,13 @@ import { BinancePublicFeed } from "./binancePublic.ts";
 import { MODELS, STRATEGY_CHOICES, STRATEGY_ENV_MAP, Settings, binanceKeyEnvNames, saveEnv, type VenueName } from "./config.ts";
 import { appleIntelligenceAvailable, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { ContextFeed } from "./contextFeed.ts";
-import { checkDatabaseIntegrity, getDbHealth } from "./db.ts";
+import {
+  checkDatabaseIntegrity,
+  getDbHealth,
+  recordExecutionAuditDb,
+  recordRiskIncidentDb,
+  type RiskIncidentRow,
+} from "./db.ts";
 import {
   StatePersistence,
   type PersistedEngineState,
@@ -23,6 +29,12 @@ import {
   type PersistedRiskState,
 } from "./persistence.ts";
 import { redactSecrets } from "./secrets.ts";
+import {
+  authorizeExploration,
+  classifyIntegrityState,
+  evaluateForecastCoherence,
+  validateSevenQuestionForecast,
+} from "./signalIntegrity.ts";
 import {
   ModelClient,
   RateBudget,
@@ -149,6 +161,96 @@ export interface TradeRecord {
   protection_verified?: boolean;
   close_error?: string | null;
   emergency_closed?: boolean;
+  /** Phase 1: execution mode audit fields (requested vs actual). */
+  requested_execution_mode?: "maker" | "taker";
+  actual_execution_mode?: "maker" | "taker" | "maker_fallback_taker";
+  fallback_occurred?: boolean;
+  fallback_reason?: string | null;
+  bbo_age_s?: number | null;
+  bbo_spread_bp?: number | null;
+  /** Phase 1: post-fill risk authorization tracking. */
+  authorized_risk_usd?: number;
+  authorized_notional?: number;
+  risk_breach?: boolean;
+}
+
+export interface MakerBboValidation {
+  ok: boolean;
+  reason: "ok" | "missing_bbo" | "invalid_bbo" | "stale_bbo" | "spread_exceeded";
+  detail: string;
+  bid1: number;
+  ask1: number;
+  spreadBp: number | null;
+  bookAgeS: number | null;
+}
+
+/**
+ * Pure strict BBO validator for Maker execution mode.
+ * Missing, crossed/non-finite, stale, or wide-spread books are always rejected.
+ */
+export function validateMakerBbo(
+  bbo: { bid1: number; ask1: number },
+  bookAgeS: number | null | undefined,
+  maxBookAgeS: number,
+  maxSpreadBp: number
+): MakerBboValidation {
+  const bid1 = Number(bbo?.bid1);
+  const ask1 = Number(bbo?.ask1);
+  if (!Number.isFinite(bid1) || !Number.isFinite(ask1) || bid1 <= 0 || ask1 <= 0) {
+    return {
+      ok: false,
+      reason: "missing_bbo",
+      detail: `missing bid/ask (bid=${bbo?.bid1}, ask=${bbo?.ask1})`,
+      bid1: Number.isFinite(bid1) ? bid1 : 0,
+      ask1: Number.isFinite(ask1) ? ask1 : 0,
+      spreadBp: null,
+      bookAgeS: bookAgeS ?? null,
+    };
+  }
+  if (ask1 < bid1) {
+    return {
+      ok: false,
+      reason: "invalid_bbo",
+      detail: `crossed/invalid BBO (bid=${bid1} > ask=${ask1})`,
+      bid1,
+      ask1,
+      spreadBp: null,
+      bookAgeS: bookAgeS ?? null,
+    };
+  }
+  const mid = (bid1 + ask1) / 2;
+  const spreadBp = mid > 0 ? roundTo(((ask1 - bid1) / mid) * 10000, 3) : null;
+  if (bookAgeS == null || !Number.isFinite(bookAgeS) || bookAgeS < 0 || bookAgeS > maxBookAgeS) {
+    return {
+      ok: false,
+      reason: "stale_bbo",
+      detail: `stale or missing BBO timestamp (age=${bookAgeS ?? "missing"}s > max ${maxBookAgeS}s)`,
+      bid1,
+      ask1,
+      spreadBp,
+      bookAgeS: bookAgeS ?? null,
+    };
+  }
+  if (spreadBp == null || !Number.isFinite(spreadBp) || (maxSpreadBp > 0 && spreadBp > maxSpreadBp)) {
+    return {
+      ok: false,
+      reason: "spread_exceeded",
+      detail: `spread ${spreadBp ?? "invalid"}bp > max ${maxSpreadBp}bp`,
+      bid1,
+      ask1,
+      spreadBp,
+      bookAgeS,
+    };
+  }
+  return {
+    ok: true,
+    reason: "ok",
+    detail: "valid fresh BBO",
+    bid1,
+    ask1,
+    spreadBp,
+    bookAgeS,
+  };
 }
 
 export interface EmergencyFailureRecord {
@@ -435,6 +537,7 @@ export class Engine {
   restoreFailed = false;
   externalPositions: any[] = [];
   emergencyFailures: EmergencyFailureRecord[] = [];
+  riskIncidents: RiskIncidentRow[] = [];
   riskState: PersistedRiskState;
   privateStream: BinancePrivateStream | null = null;
   privateStreamConnected = false;
@@ -2624,7 +2727,35 @@ export class Engine {
       const evLongBase = base?.long_bracket ? bracketEv(base.long_bracket, meta.sl_bp, meta.tp_bp, costs) : null;
       const evShortBase = base?.short_bracket ? bracketEv(base.short_bracket, meta.sl_bp, meta.tp_bp, costs) : null;
 
-      // Apply calibration weights (zeroing weight on drift alarm if drift_action === "base")
+      const pUpRaw = origParsed.direction?.p ?? 0.5;
+      const pUpUsed = usedParsed.direction?.p ?? 0.5;
+      const pBigRaw = usedParsed.big_move?.p ?? null;
+
+      // Phase 2 STEP 4-6: Probability Validation -> Forecast Coherence -> Integrity State
+      // MUST execute BEFORE calibration, EV authorization, and final action selection!
+      const integrityCfg = {
+        requireAllSevenDimensions: this.s.require_all_seven_questions,
+        cautionEvMultiplier: this.s.integrity_caution_ev_mult,
+        cautionCoherenceThreshold: this.s.integrity_caution_threshold,
+        restrictedCoherenceThreshold: this.s.integrity_restricted_threshold,
+        invalidCoherenceThreshold: this.s.integrity_invalid_threshold,
+      };
+      const forecastValidation = validateSevenQuestionForecast(usedParsed, integrityCfg);
+      const coherenceResult = evaluateForecastCoherence({
+        lbUsed,
+        sbUsed,
+        evLongRaw,
+        evShortRaw,
+        pUpUsed,
+        pBigRaw,
+        returnDistribution: usedParsed.return_distribution?.probs,
+        mirrorAgree,
+      });
+      const integrity = classifyIntegrityState(forecastValidation, coherenceResult, integrityCfg);
+      const coherence = integrity.coherence;
+      const coherenceFlags = integrity.flags;
+
+      // Phase 2 STEP 7: Apply calibration weights (zeroing weight on drift alarm if drift_action === "base")
       const drift = this.getDriftStatus();
       const bracketDrift = drift.bracket?.alarm;
       const dirDrift = drift.direction?.alarm;
@@ -2648,16 +2779,14 @@ export class Engine {
         };
       };
 
+      // Phase 2 STEP 8: Net Expected Value (after calibration, using repaired cost model)
       const lbCal = blendBracket(lbUsed, base?.long_bracket);
       const sbCal = blendBracket(sbUsed, base?.short_bracket);
       const evLong = lbCal ? bracketEv(lbCal, meta.sl_bp, meta.tp_bp, costs) : evLongRaw;
       const evShort = sbCal ? bracketEv(sbCal, meta.sl_bp, meta.tp_bp, costs) : evShortRaw;
 
       const setupQ = usedParsed.setup_quality?.score ?? 0;
-      const pUpRaw = origParsed.direction?.p ?? 0.5;
-      const pUpUsed = usedParsed.direction?.p ?? 0.5;
       const pUp = base?.direction_up != null ? wDir * pUpUsed + (1 - wDir) * base.direction_up : pUpUsed;
-      const pBigRaw = usedParsed.big_move?.p ?? null;
       const pBigBase = base?.big_move ?? null;
       const pBig = pBigRaw != null && pBigBase != null ? wBig * pBigRaw + (1 - wBig) * pBigBase : pBigRaw;
 
@@ -2667,7 +2796,7 @@ export class Engine {
         expMoveInD = RETURN_BIN_IDS.reduce((acc, id, idx) => acc + (usedParsed.return_distribution!.probs![id] ?? 0) * mids[idx], 0);
       }
 
-      // Direction selection
+      // Phase 2 STEP 9: Risk & Integrity Authorization -> Position Direction Selection
       const modelPreferred: "long" | "short" = (evLong ?? -99) >= (evShort ?? -99) ? "long" : "short";
       const flowPreferred: "long" | "short" | null = meta.flow_score > 0.02 ? "long" : meta.flow_score < -0.02 ? "short" : null;
       let candidateSide: "long" | "short" = modelPreferred;
@@ -2686,9 +2815,20 @@ export class Engine {
       let action: "long" | "short" | "flat" = "flat";
       let strictAction: "long" | "short" | "flat" = "flat";
       let exploration = false;
+      let explorationModeClass: "none" | "paper_experimental" | "live_experimental" = "none";
 
       const safetyReasons: string[] = [];
       const alphaReasons: string[] = [];
+
+      // Integrity state machine gates live entries BEFORE alpha/exploration authorization!
+      if (integrity.state === "INVALID") {
+        safetyReasons.push(`forecast INVALID (${integrity.reasons.join("; ") || "integrity failure"})`);
+      } else if (integrity.state === "RESTRICTED") {
+        safetyReasons.push(`forecast RESTRICTED (${integrity.reasons.join("; ") || "coherence restriction"})`);
+      } else if (integrity.state === "CAUTION" && integrity.warnings.length > 0) {
+        // Record warnings; stricter EV threshold applied below
+        issues.push(...integrity.warnings.map((w) => `caution:${w}`));
+      }
 
       if (this.s.drift_action === "pause" && drift.alarm) {
         safetyReasons.push("paused on drift alarm");
@@ -2712,6 +2852,11 @@ export class Engine {
         safetyReasons.push("shorts disabled");
       }
 
+      const requiredEdgeR =
+        integrity.state === "CAUTION"
+          ? Math.max(this.s.min_edge_r, this.s.min_edge_r * integrity.evMarginMultiplier)
+          : this.s.min_edge_r;
+
       if (this.s.trade_trigger === "events" && (!meta.events?.length || meta.events[0] === "none")) {
         alphaReasons.push("no market event");
       }
@@ -2721,8 +2866,8 @@ export class Engine {
       if (this.s.require_big_move && pBig != null && pBigBase != null && pBig < pBigBase) {
         alphaReasons.push(`P(big move) ${(pBig * 100).toFixed(0)}% < base ${(pBigBase * 100).toFixed(0)}%`);
       }
-      if (bestEv == null || bestEv < this.s.min_edge_r) {
-        alphaReasons.push(`EV ${bestEv?.toFixed(2) ?? "—"}R < min ${this.s.min_edge_r}R`);
+      if (bestEv == null || bestEv < requiredEdgeR) {
+        alphaReasons.push(`EV ${bestEv?.toFixed(2) ?? "—"}R < min ${requiredEdgeR.toFixed(2)}R`);
       }
       if (setupQ < this.s.min_setup_quality) {
         alphaReasons.push(`setup ${setupQ.toFixed(2)} < ${this.s.min_setup_quality}`);
@@ -2736,44 +2881,35 @@ export class Engine {
 
       reasons.push(...safetyReasons, ...alphaReasons);
 
-      if (reasons.length === 0) {
+      // Phase 2 STEP 10: Position / Action Authorization
+      if (reasons.length === 0 && integrity.allowLiveNormal) {
         strictAction = candidateSide;
         action = candidateSide;
-        reasons.push(`EV +${bestEv!.toFixed(2)}R, setup ${setupQ.toFixed(2)}/4`);
-      } else if (safetyReasons.length === 0 && this.s.exploration_mode && evLong != null && evShort != null && Math.abs(evLong - evShort) >= this.s.explore_min_lean_r) {
-        action = candidateSide;
-        exploration = true;
-        reasons.push(`exploration lean ${Math.abs(evLong - evShort).toFixed(2)}R (bypassed ${alphaReasons.length} alpha filters)`);
-      }
-
-      // Compute mathematical coherence score & cross-question contradiction flags
-      const coherenceFlags: string[] = [];
-      let coherence = 1.0;
-      if (lbUsed && sbUsed && lbUsed.target_first > 0.5 && sbUsed.target_first > 0.5) {
-        coherence -= 0.25;
-        coherenceFlags.push("mutual_target_first");
-      }
-      if (evLongRaw != null && evShortRaw != null && evLongRaw > 0 && evShortRaw > 0) {
-        coherence -= 0.15;
-        coherenceFlags.push("dual_positive_raw_ev");
-      }
-      if (lbUsed && sbUsed && pBigRaw != null && pBigRaw + 0.12 < Math.max(lbUsed.stop_first, sbUsed.stop_first)) {
-        coherence -= 0.2;
-        coherenceFlags.push("big_move_below_stop_prob");
-      }
-      if (lbUsed && sbUsed) {
-        const netLongBias = lbUsed.target_first - lbUsed.stop_first;
-        const netShortBias = sbUsed.target_first - sbUsed.stop_first;
-        if ((pUpUsed >= 0.6 && netShortBias > netLongBias + 0.12) || (pUpUsed <= 0.4 && netLongBias > netShortBias + 0.12)) {
-          coherence -= 0.2;
-          coherenceFlags.push("direction_bracket_conflict");
+        reasons.push(`EV +${bestEv!.toFixed(2)}R, setup ${setupQ.toFixed(2)}/4, integrity ${integrity.state}`);
+      } else if (this.s.exploration_mode) {
+        const expAuth = authorizeExploration({
+          explorationMode: this.s.exploration_mode,
+          explorationLiveAuthorized: this.s.exploration_live_authorized,
+          isLiveVenue: this.s.venue === "binance",
+          integrityState: integrity.state,
+          bestEv,
+          evLong,
+          evShort,
+          minLeanR: this.s.explore_min_lean_r,
+          safetyReasons,
+          alphaReasonsCount: alphaReasons.length,
+          exploreRiskPct: this.s.explore_risk_pct,
+          normalRiskPct: this.s.risk_per_trade_pct,
+        });
+        if (expAuth.authorized) {
+          action = candidateSide;
+          exploration = true;
+          explorationModeClass = expAuth.mode;
+          reasons.push(expAuth.reason);
+        } else {
+          reasons.push(expAuth.reason);
         }
       }
-      if (mirrorAgree === false) {
-        coherence -= 0.15;
-        coherenceFlags.push("mirror_disagreement");
-      }
-      coherence = Math.max(0, roundTo(coherence, 2));
 
       const rec: DecisionRecord = {
         id: this.nextId.dec++,
@@ -2820,11 +2956,17 @@ export class Engine {
           ev_short_base_r: evShortBase != null ? roundTo(evShortBase, 3) : null,
           setup_quality: setupQ,
           data_sufficient: true,
+          integrity_state: integrity.state,
+          integrity_reasons: integrity.reasons,
+          integrity_warnings: integrity.warnings,
+          missing_dimensions: integrity.missingDimensions,
+          required_edge_r: Number.isFinite(requiredEdgeR) ? roundTo(requiredEdgeR, 3) : null,
           coherence,
           coherence_flags: coherenceFlags,
           expected_move_in_d: expMoveInD != null ? roundTo(expMoveInD, 3) : null,
           parsed_used: usedParsed,
           exploration,
+          exploration_mode_class: explorationModeClass,
           strict_action: strictAction,
           p_up: roundTo(pUp, 4),
           p_up_raw: roundTo(pUpRaw, 4),
@@ -2980,19 +3122,143 @@ export class Engine {
   }
 
   private async getVenueBbo(symbol: string, refreshIfTestnet = false): Promise<{ bid1: number; ask1: number }> {
+    const res = await this.getVenueBboWithAge(symbol, refreshIfTestnet);
+    return { bid1: res.bid1, ask1: res.ask1 };
+  }
+
+  private async getVenueBboWithAge(
+    symbol: string,
+    refreshIfTestnet = false
+  ): Promise<{ bid1: number; ask1: number; bookAgeS: number | null; source: "testnet_ticker" | "orderbook" | "ticker" | "none" }> {
     const st = this.store.state[symbol];
+    const nowSec = Date.now() / 1000;
     if (this.s.venue === "binance-testnet") {
       if (refreshIfTestnet) {
         await this.feed.pollVenueTicker(symbol).catch(() => {});
       }
       const tnBid = Number(st?.testnet_ticker?.bid1Price || 0);
       const tnAsk = Number(st?.testnet_ticker?.ask1Price || 0);
-      if (tnBid > 0 && tnAsk > 0) return { bid1: tnBid, ask1: tnAsk };
+      if (tnBid > 0 && tnAsk > 0) {
+        const age = st?.testnet_ticker_ts && st.testnet_ticker_ts > 0 ? Math.max(0, nowSec - st.testnet_ticker_ts) : null;
+        return { bid1: tnBid, ask1: tnAsk, bookAgeS: age, source: "testnet_ticker" };
+      }
     }
-    return {
-      bid1: st?.bids?.[0]?.[0] || Number(st?.ticker?.bid1Price || st?.testnet_ticker?.bid1Price || 0),
-      ask1: st?.asks?.[0]?.[0] || Number(st?.ticker?.ask1Price || st?.testnet_ticker?.ask1Price || 0),
-    };
+    const obBid = Number(st?.bids?.[0]?.[0] || 0);
+    const obAsk = Number(st?.asks?.[0]?.[0] || 0);
+    if (obBid > 0 && obAsk > 0) {
+      const age = st?.book_ts && st.book_ts > 0 ? Math.max(0, nowSec - st.book_ts) : null;
+      return { bid1: obBid, ask1: obAsk, bookAgeS: age, source: "orderbook" };
+    }
+    const tBid = Number(st?.ticker?.bid1Price || st?.testnet_ticker?.bid1Price || 0);
+    const tAsk = Number(st?.ticker?.ask1Price || st?.testnet_ticker?.ask1Price || 0);
+    if (tBid > 0 && tAsk > 0) {
+      const refTs = st?.ticker?.bid1Price ? st?.ticker_ts : st?.testnet_ticker_ts;
+      const age = refTs && refTs > 0 ? Math.max(0, nowSec - refTs) : null;
+      return { bid1: tBid, ask1: tAsk, bookAgeS: age, source: "ticker" };
+    }
+    return { bid1: 0, ask1: 0, bookAgeS: null, source: "none" };
+  }
+
+  private recordRiskIncident(inc: Omit<RiskIncidentRow, "ts"> & { ts?: number }): RiskIncidentRow {
+    const row: RiskIncidentRow = { ...inc, ts: inc.ts ?? Date.now() / 1000 };
+    this.riskIncidents.unshift(row);
+    if (this.riskIncidents.length > 200) this.riskIncidents.pop();
+    recordRiskIncidentDb(row);
+    this.emit("event", this.recordEvent("error", "risk_incident", row.message, row.symbol));
+    return row;
+  }
+
+  /**
+   * Phase 1.3: Post-fill risk authorization.
+   * Recalculates actual position risk from the fill price/qty/SL, compares strictly
+   * against the authorized risk budget (never raises the budget), records incidents,
+   * halts new entries, and attempts safe partial risk reduction while preserving SL/TP.
+   */
+  async authorizePostFillRisk(
+    tr: TradeRecord,
+    filters: InstrumentFilters
+  ): Promise<{ ok: boolean; actualRiskUsd: number; authorizedRiskUsd: number; actionTaken: string }> {
+    const authorizedRiskUsd = tr.authorized_risk_usd ?? 0;
+    const authorizedNotional = tr.authorized_notional ?? 0;
+    const actualPrice = Number(tr.entry_price || 0);
+    const actualQty = Number(tr.qty || 0);
+    const slPrice = Number(tr.sl_price || 0);
+    const actualNotional = actualQty * actualPrice;
+    const actualRiskUsd = actualPrice > 0 && slPrice > 0 && actualQty > 0 ? roundTo(actualQty * Math.abs(actualPrice - slPrice), 4) : tr.risk_usd;
+
+    if (actualQty <= 0) {
+      return { ok: true, actualRiskUsd: 0, authorizedRiskUsd, actionTaken: "none" };
+    }
+
+    const tolFrac = Math.max(0, Number(this.s.risk_budget_tolerance_pct ?? 5)) / 100;
+    const riskExceeded = authorizedRiskUsd > 0 && actualRiskUsd > authorizedRiskUsd * (1 + tolFrac);
+    const notionalExceeded = authorizedNotional > 0 && actualNotional > authorizedNotional * (1 + tolFrac);
+
+    if (!riskExceeded && !notionalExceeded) {
+      return { ok: true, actualRiskUsd, authorizedRiskUsd, actionTaken: "within_budget" };
+    }
+
+    tr.risk_breach = true;
+    const reasonParts: string[] = [];
+    if (riskExceeded) {
+      reasonParts.push(`actual risk $${actualRiskUsd.toFixed(2)} > authorized $${authorizedRiskUsd.toFixed(2)} (+${(tolFrac * 100).toFixed(1)}% tol)`);
+    }
+    if (notionalExceeded) {
+      reasonParts.push(`actual notional $${actualNotional.toFixed(2)} > authorized $${authorizedNotional.toFixed(2)}`);
+    }
+
+    let actionTaken = "halted_new_entries";
+    // Attempt safe partial risk reduction when excess qty is executable on the exchange
+    if (this.privateClient && actualPrice > 0 && slPrice > 0 && riskExceeded) {
+      const stopDist = Math.abs(actualPrice - slPrice);
+      const targetQty = stopDist > 0 ? authorizedRiskUsd / stopDist : actualQty;
+      const excessRaw = actualQty - targetQty;
+      const reduceQtyStr = formatStep(Math.max(0, excessRaw), filters.marketQtyStep || filters.qtyStep, "floor");
+      const reduceQty = Number(reduceQtyStr);
+      if (reduceQty >= (filters.marketMinQty || filters.minQty) && reduceQty * actualPrice >= filters.minNotional && reduceQty < actualQty) {
+        try {
+          const closeSide = tr.side === "long" ? "Sell" : "Buy";
+          await this.privateClient.placeOrder(
+            {
+              symbol: tr.symbol,
+              side: closeSide,
+              qty: reduceQtyStr,
+              orderType: "Market",
+              reduceOnly: true,
+              positionSide: tr.position_side,
+              refPrice: actualPrice,
+              clientOrderId: generateClientOrderId(`cb_rr${tr.id}`),
+            },
+            filters
+          );
+          tr.qty = roundTo(Math.max(0, actualQty - reduceQty), 8);
+          tr.notional = roundTo(tr.qty * actualPrice, 4);
+          tr.risk_usd = roundTo(tr.qty * stopDist, 4);
+          actionTaken = `reduced_${reduceQtyStr}_and_halted`;
+        } catch (redErr: any) {
+          actionTaken = `reduction_failed_halted: ${redactSecrets(String(redErr?.message || redErr)).slice(0, 120)}`;
+        }
+      }
+    }
+
+    const msg = `Post-fill risk breach on ${tr.symbol} (#${tr.id}): ${reasonParts.join("; ")}. Action: ${actionTaken}`;
+    this.recordDiagnostic("halt", "critical", msg, tr.symbol);
+    this.recordRiskIncident({
+      symbol: tr.symbol,
+      trade_id: tr.id,
+      kind: "post_fill_risk_breach",
+      severity: "critical",
+      authorized_risk_usd: authorizedRiskUsd || null,
+      actual_risk_usd: actualRiskUsd,
+      authorized_notional: authorizedNotional || null,
+      actual_notional: actualNotional,
+      action_taken: actionTaken,
+      message: msg,
+      resolved: false,
+    });
+    this.haltTrading(`Post-fill risk breach on ${tr.symbol}: ${reasonParts.join("; ")}`, "halt", tr.symbol);
+    this.scheduleSave(true);
+    return { ok: false, actualRiskUsd, authorizedRiskUsd, actionTaken };
   }
 
   private async maybeMoveBreakEven(tr: TradeRecord, refPrice: number): Promise<boolean> {
@@ -3349,9 +3615,14 @@ export class Engine {
           rejectSignal("stale_signal", `stale market ticker (${fresh?.ticker_age_s ?? "missing"}s)`);
           return;
         }
-        if (this.s.entry_mode === "maker" && fresh.book_age_s != null && fresh.book_age_s > Math.max(45, this.s.signal_max_age_s)) {
-          rejectSignal("stale_signal", `stale orderbook (${fresh.book_age_s}s)`);
-          return;
+        if (this.s.entry_mode === "maker") {
+          const makerAgeLimit = Math.max(1, this.s.maker_max_book_age_s || 15);
+          if (fresh.book_age_s == null || fresh.book_age_s > makerAgeLimit) {
+            if (!this.s.maker_allow_market_fallback) {
+              rejectSignal("stale_signal", `maker mode requires fresh orderbook (${fresh.book_age_s ?? "missing"}s > ${makerAgeLimit}s)`);
+              return;
+            }
+          }
         }
       }
 
@@ -3621,9 +3892,61 @@ export class Engine {
       }
 
       // Re-sample latest BBO right before order pricing (after account & accounting REST round-trips)
-      const bboLatest = await this.getVenueBbo(dec.symbol, false);
-      const bboEff = bboLatest.bid1 > 0 && bboLatest.ask1 > 0 ? bboLatest : bboPre;
-      const useMaker = this.s.entry_mode === "maker" && bboEff.bid1 > 0 && bboEff.ask1 > 0;
+      const bboLatestWithAge = await this.getVenueBboWithAge(dec.symbol, false);
+      const requestedExecutionMode: "maker" | "taker" = this.s.entry_mode === "maker" ? "maker" : "taker";
+      let actualExecutionMode: "maker" | "taker" | "maker_fallback_taker" = requestedExecutionMode;
+      let fallbackOccurred = false;
+      let fallbackReason: string | null = null;
+      let bboEff = bboLatestWithAge;
+      let useMaker = false;
+      let bboSpreadBpVal: number | null = null;
+      let bboAgeSVal: number | null = bboLatestWithAge.bookAgeS;
+
+      if (requestedExecutionMode === "maker") {
+        // Strict maker execution: NEVER silently downgrade to Market without explicit policy!
+        const maxAge = Math.max(1, this.s.maker_max_book_age_s || 15);
+        const makerCheck = validateMakerBbo(
+          bboLatestWithAge,
+          bboLatestWithAge.bookAgeS,
+          maxAge,
+          this.s.max_spread_bp
+        );
+        bboSpreadBpVal = makerCheck.spreadBp;
+        bboAgeSVal = makerCheck.bookAgeS;
+        if (makerCheck.ok) {
+          useMaker = true;
+          actualExecutionMode = "maker";
+        } else if (this.s.maker_allow_market_fallback) {
+          useMaker = false;
+          actualExecutionMode = "maker_fallback_taker";
+          fallbackOccurred = true;
+          fallbackReason = `${makerCheck.reason}: ${makerCheck.detail}`;
+          this.recordDiagnostic("order", "warn", `Explicit maker→market fallback authorized for ${dec.symbol}: ${fallbackReason}`, dec.symbol);
+        } else {
+          rejectSignal("gate_skip", `strict maker rejected (${makerCheck.reason}): ${makerCheck.detail}`);
+          recordExecutionAuditDb({
+            ts: Date.now() / 1000,
+            symbol: dec.symbol,
+            trade_id: null,
+            client_order_id: null,
+            requested_mode: requestedExecutionMode,
+            actual_mode: "rejected",
+            fallback_occurred: false,
+            fallback_reason: `${makerCheck.reason}: ${makerCheck.detail}`,
+            bbo_age_s: makerCheck.bookAgeS,
+            bbo_spread_bp: makerCheck.spreadBp,
+            authorized_risk_usd: riskUsd,
+            actual_risk_usd: null,
+            status: "rejected_maker_bbo",
+          });
+          return;
+        }
+      } else {
+        bboEff = bboLatestWithAge.bid1 > 0 && bboLatestWithAge.ask1 > 0 ? bboLatestWithAge : { ...bboPre, bookAgeS: bboLatestWithAge.bookAgeS, source: bboLatestWithAge.source };
+        const mid = bboEff.bid1 > 0 && bboEff.ask1 > 0 ? (bboEff.bid1 + bboEff.ask1) / 2 : 0;
+        bboSpreadBpVal = mid > 0 ? roundTo(((bboEff.ask1 - bboEff.bid1) / mid) * 10000, 3) : null;
+      }
+
       const stepStr = useMaker ? filters.qtyStep : filters.marketQtyStep;
       const minQ = useMaker ? filters.minQty : filters.marketMinQty;
       const maxQ = useMaker ? filters.maxQty : filters.marketMaxQty;
@@ -3679,8 +4002,34 @@ export class Engine {
       await this.privateClient.setLeverage(dec.symbol, effectiveLeverage);
 
       // Re-sample latest WS BBO after setLeverage when posting a GTX maker limit so top-of-book is as fresh as possible
-      const bboPostLev = useMaker ? await this.getVenueBbo(dec.symbol, false) : bboEff;
-      const bboFinal = useMaker && bboPostLev.bid1 > 0 && bboPostLev.ask1 > 0 ? bboPostLev : bboEff;
+      let bboFinal = bboEff;
+      if (useMaker) {
+        const bboPostLev = await this.getVenueBboWithAge(dec.symbol, false);
+        const postCheck = validateMakerBbo(
+          bboPostLev,
+          bboPostLev.bookAgeS,
+          Math.max(1, this.s.maker_max_book_age_s || 15),
+          this.s.max_spread_bp
+        );
+        if (postCheck.ok) {
+          bboFinal = bboPostLev;
+          bboSpreadBpVal = postCheck.spreadBp;
+          bboAgeSVal = postCheck.bookAgeS;
+        } else {
+          // Only reuse bboEff if it itself was fresh and valid
+          const prevCheck = validateMakerBbo(bboEff, bboEff.bookAgeS, Math.max(1, this.s.maker_max_book_age_s || 15), this.s.max_spread_bp);
+          if (!prevCheck.ok) {
+            if (!this.s.maker_allow_market_fallback) {
+              rejectSignal("gate_skip", `strict maker post-leverage BBO invalid (${postCheck.reason}): ${postCheck.detail}`);
+              return;
+            }
+            useMaker = false;
+            actualExecutionMode = "maker_fallback_taker";
+            fallbackOccurred = true;
+            fallbackReason = `post_leverage_${postCheck.reason}: ${postCheck.detail}`;
+          }
+        }
+      }
       const limitPrice = useMaker
         ? roundStepNum(dec.action === "long" ? bboFinal.bid1 : bboFinal.ask1, filters.tickSize, "nearest")
         : undefined;
@@ -3719,7 +4068,16 @@ export class Engine {
         order_state: "submitting",
         mode: dec.decision_json.exploration ? "exploration" : "strict",
         status: "opening",
-        entry_mode: this.s.entry_mode,
+        entry_mode: fallbackOccurred ? "taker_fallback" : (useMaker ? "maker" : "taker"),
+        requested_execution_mode: requestedExecutionMode,
+        actual_execution_mode: actualExecutionMode,
+        fallback_occurred: fallbackOccurred,
+        fallback_reason: fallbackReason,
+        bbo_age_s: bboAgeSVal,
+        bbo_spread_bp: bboSpreadBpVal,
+        authorized_risk_usd: roundTo(Math.min(riskUsd, qty * Math.abs(finalEntryAnchor - slPrice)), 4),
+        authorized_notional: roundTo(maxNotional, 4),
+        risk_breach: false,
         opened_ts: openTs,
         closed_ts: null,
         ref_price: dec.price,
@@ -3934,6 +4292,26 @@ export class Engine {
       tr.tp_order_id = tpOrderId;
       tr.reconciled = !isResting;
       tr.protection_verified = protectionVerified;
+
+      // Phase 1.3: Verify actual post-fill risk vs authorized risk budget (after protection is placed!)
+      if (!isResting || resolvedQty > 0) {
+        await this.authorizePostFillRisk(tr, filters);
+      }
+      recordExecutionAuditDb({
+        ts: Date.now() / 1000,
+        symbol: tr.symbol,
+        trade_id: tr.id,
+        client_order_id: tr.client_order_id ?? null,
+        requested_mode: tr.requested_execution_mode ?? requestedExecutionMode,
+        actual_mode: tr.actual_execution_mode ?? actualExecutionMode,
+        fallback_occurred: Boolean(tr.fallback_occurred),
+        fallback_reason: tr.fallback_reason ?? null,
+        bbo_age_s: tr.bbo_age_s ?? null,
+        bbo_spread_bp: tr.bbo_spread_bp ?? null,
+        authorized_risk_usd: tr.authorized_risk_usd ?? null,
+        actual_risk_usd: tr.risk_usd,
+        status: isResting ? "resting" : tr.risk_breach ? "filled_risk_breach" : "filled",
+      });
 
       this.scheduleSave(true);
       this.emit("trade", tr);
@@ -4183,6 +4561,10 @@ export class Engine {
         tr.status = "open";
         tr.order_state = fbQty >= tr.requested_qty - 1e-9 ? "filled" : "partially_filled";
         tr.entry_mode = "taker_fallback";
+        tr.requested_execution_mode = tr.requested_execution_mode || "maker";
+        tr.actual_execution_mode = "maker_fallback_taker";
+        tr.fallback_occurred = true;
+        tr.fallback_reason = missReason;
         tr.order_id = fbRes.order_id || tr.order_id;
         tr.qty = fbQty;
         const fillPx = Number(afterPos?.entry_price || fbRes.avg_price || capPx);

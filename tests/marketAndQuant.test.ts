@@ -132,23 +132,32 @@ test("Quantitative indicator, probability normalization, timeframe base-rates, a
   assert.equal(br.windows, 88);
   assert.equal(br.lookback_hours, 100);
 
-  // bracketEv deducts expected fee/slippage cost accurately
+  // bracketEv deducts expected fee/slippage cost accurately (actual TakeProfitMarket uses taker + slippage)
   const s = new Settings();
   s.entry_mode = "taker";
+  s.market_type = "futures";
+  s.target_exit_mode = "market";
   s.taker_fee_bp = 5;
   s.maker_fee_bp = 2;
   s.slippage_bp = 2;
+  s.target_slip_bp = 2;
   s.stop_slip_bp = 5;
   s.time_exit_slip_bp = 2;
+  s.spread_crossing_bp = 0;
+  s.futures_funding_rate_bp = 0;
   const costs = computeCosts(s);
   assert.equal(costs.entry_bp, 7);
-  assert.equal(costs.target_bp, 9);
+  assert.equal(costs.target_bp, 14); // TakeProfitMarket: 7 entry + 5 taker + 2 target slip
   assert.equal(costs.stop_bp, 17);
   assert.equal(costs.neither_bp, 14);
 
-  // With pT=0.6, pS=0.3, pN=0.1, sl=50, tp=100 (rr=2): gross = 0.6*2 - 0.3 = 0.9R; cost = (0.6*9 + 0.3*17 + 0.1*14)/50 = 11.9/50 = 0.238R
+  // When target exit is explicitly configured as limit_maker, maker fee applies with 0 slippage
+  const limitCosts = computeCosts(s, { targetExitMode: "limit_maker" });
+  assert.equal(limitCosts.target_bp, 9);
+
+  // With pT=0.6, pS=0.3, pN=0.1, sl=50, tp=100 (rr=2): gross = 0.6*2 - 0.3 = 0.9R; cost = (0.6*14 + 0.3*17 + 0.1*14)/50 = 14.9/50 = 0.298R
   const ev = bracketEv({ target_first: 0.6, stop_first: 0.3, neither: 0.1 }, 50, 100, costs);
-  assert.ok(Math.abs(ev - (0.9 - 11.9 / 50)) < 1e-4);
+  assert.ok(Math.abs(ev - (0.9 - 14.9 / 50)) < 1e-4);
 });
 
 test("SymbolState.flowWindow(60) stays exact past 6,000 trade buffer limit and preserves flowCoverageStartTs", () => {

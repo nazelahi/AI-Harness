@@ -17,6 +17,10 @@ import { Settings, TF_PROFILES, VENUES, keyHint, saveEnv } from "./config.ts";
 import { Engine } from "./engine.ts";
 import { redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
+import { computeCosts } from "./quant.ts";
+import { readRiskIncidentsDb } from "./db.ts";
+import { StrategyRegistry } from "./strategyRegistry.ts";
+import { buildSegmentedValidationReport } from "./validation.ts";
 import { appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
 
 const PUSH_MS = 100;
@@ -744,9 +748,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/strategy", (_req, res) => {
     const s = engine.s;
-    const entryFee = s.entry_mode === "maker" ? s.maker_fee_bp : s.taker_fee_bp;
-    const entrySlip = s.entry_mode === "maker" ? 0 : s.slippage_bp;
-    const entryCost = entryFee + entrySlip;
+    const costModel = computeCosts(s);
     const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
     const measuredStopN = engine.trades.filter((t) => t.status === "closed" && (t.close_reason === "stop" || t.close_reason === "stop_loss")).length;
     res.json({
@@ -764,14 +766,23 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       },
       costs: {
         entry_mode: s.entry_mode,
-        target_bp: Math.round((entryCost + s.maker_fee_bp) * 100) / 100,
-        stop_bp: Math.round((entryCost + s.taker_fee_bp + s.stop_slip_bp) * 100) / 100,
-        time_bp: Math.round((entryCost + s.taker_fee_bp + s.time_exit_slip_bp) * 100) / 100,
+        target_exit_mode: s.target_exit_mode,
+        market_type: s.market_type,
+        entry_bp: costModel.entry_bp,
+        target_bp: costModel.target_bp,
+        stop_bp: costModel.stop_bp,
+        time_bp: costModel.neither_bp,
+        round_trip_bp: costModel.round_trip_bp,
+        funding_bp: costModel.funding_bp,
         maker_fee_bp: s.maker_fee_bp,
         taker_fee_bp: s.taker_fee_bp,
         slippage_bp: s.slippage_bp,
+        target_slip_bp: s.target_slip_bp,
         stop_slip_bp: s.stop_slip_bp,
         time_exit_slip_bp: s.time_exit_slip_bp,
+        spread_crossing_bp: s.spread_crossing_bp,
+        futures_funding_rate_bp: s.futures_funding_rate_bp,
+        breakdown: costModel.breakdown,
         source: {
           stop_slip: measuredStopN >= 3 ? "measured" : "default",
           measured_stops: measuredStopN,
@@ -1065,6 +1076,78 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     req.on("close", () => {
       clearInterval(ping);
       engine.subscribers.delete(sub);
+    });
+  });
+
+  app.get("/api/risk-incidents", (_req, res) => {
+    res.json({
+      incidents: readRiskIncidentsDb(100),
+      active_in_memory: engine.riskIncidents.slice(0, 50),
+    });
+  });
+
+  app.get("/api/strategies", (_req, res) => {
+    const reg = new StrategyRegistry();
+    res.json({
+      strategies: reg.list(),
+    });
+  });
+
+  app.get("/api/system-intelligence", (_req, res) => {
+    const s = engine.s;
+    const costModel = computeCosts(s);
+    const reg = new StrategyRegistry();
+    const obs = engine.decisions
+      .filter((d) => d.label_json && d.decision_json?.p_up != null)
+      .map((d) => ({
+        id: d.id,
+        ts: d.ts,
+        endTs: d.ts + (d.horizon_min || 30) * 60,
+        symbol: d.symbol,
+        timeframe: d.decision_tf,
+        regime: d.decision_json?.regime,
+        provider: d.model_provider,
+        side: d.action,
+        predictedPUp: Number(d.decision_json.p_up),
+        actualUp: (d.label_json?.dir_up ? 1 : 0) as 0 | 1,
+        basePUp: 0.5,
+        netR: null as number | null,
+        executed: false,
+      }));
+    const valReport = buildSegmentedValidationReport(obs, { nTrials: 1, minSamples: 20 });
+    const latestDecs = engine.decisions.slice(0, 50);
+    const integrityCounts: Record<string, number> = { VALID: 0, CAUTION: 0, RESTRICTED: 0, INVALID: 0 };
+    for (const d of latestDecs) {
+      const st = d.decision_json?.integrity_state;
+      if (st && st in integrityCounts) integrityCounts[st]++;
+    }
+    const fallbackTrades = engine.trades.filter((t) => t.fallback_occurred).length;
+    const breachTrades = engine.trades.filter((t) => t.risk_breach).length;
+    res.json({
+      signal: {
+        recent_counts: integrityCounts,
+        total_recent: latestDecs.length,
+        require_all_seven_questions: s.require_all_seven_questions,
+        exploration_live_authorized: s.exploration_live_authorized,
+      },
+      execution: {
+        entry_mode: s.entry_mode,
+        target_exit_mode: s.target_exit_mode,
+        market_type: s.market_type,
+        maker_allow_market_fallback: s.maker_allow_market_fallback,
+        maker_max_book_age_s: s.maker_max_book_age_s,
+        risk_budget_tolerance_pct: s.risk_budget_tolerance_pct,
+        fallback_trades: fallbackTrades,
+        risk_breach_trades: breachTrades,
+        costs: costModel,
+      },
+      validation: valReport,
+      health: {
+        halted_reason: engine.haltedReason,
+        reconciliation_pending: engine.reconciliationPending,
+        strategies: reg.list(),
+        recent_incidents: readRiskIncidentsDb(20),
+      },
     });
   });
 

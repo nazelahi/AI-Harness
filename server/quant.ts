@@ -290,22 +290,155 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
   };
 }
 
-export function computeCosts(s: Settings) {
+export interface CostModelOptions {
+  /** Override market type ("futures" | "spot"). Defaults to s.market_type. */
+  marketType?: "futures" | "spot";
+  /** Override entry mode ("maker" | "taker"). Defaults to s.entry_mode. */
+  entryMode?: "maker" | "taker";
+  /** Override target exit mode ("market" | "limit_maker"). Defaults to s.target_exit_mode ("market" matches TakeProfitMarket). */
+  targetExitMode?: "market" | "limit_maker";
+  /** Live bid/ask spread in bps (full spread). When provided, half-spread crossing is applied to market legs only. */
+  liveSpreadBp?: number | null;
+  /** Expected holding horizon in minutes (used for Futures funding accrual estimate). */
+  horizonMin?: number;
+  /** Signed expected funding rate (bp per 8h). Positive = longs pay shorts. */
+  fundingRateBpPer8h?: number;
+  /** Trade side ("long" | "short") for signed funding attribution; omitted uses conservative abs rate. */
+  side?: "long" | "short";
+}
+
+export interface CostBreakdown {
+  market_type: "futures" | "spot";
+  entry_mode: "maker" | "taker";
+  target_exit_mode: "market" | "limit_maker";
+  stop_exit_mode: "market";
+  time_exit_mode: "market";
+  entry_fee_bp: number;
+  entry_slip_bp: number;
+  entry_spread_bp: number;
+  target_fee_bp: number;
+  target_slip_bp: number;
+  target_spread_bp: number;
+  stop_fee_bp: number;
+  stop_slip_bp: number;
+  stop_spread_bp: number;
+  time_fee_bp: number;
+  time_slip_bp: number;
+  time_spread_bp: number;
+  funding_cost_bp: number;
+  horizon_min: number;
+  cost_realism: boolean;
+}
+
+export function computeSpreadCrossingBp(bid1: number, ask1: number, mode: "maker" | "taker" | "market"): number {
+  if (mode === "maker") return 0;
+  if (!Number.isFinite(bid1) || !Number.isFinite(ask1) || bid1 <= 0 || ask1 <= 0 || ask1 < bid1) return 0;
+  const mid = (bid1 + ask1) / 2;
+  if (mid <= 0) return 0;
+  const halfSpreadBp = (((ask1 - bid1) / mid) * 10000) / 2;
+  return Math.round(halfSpreadBp * 1000) / 1000;
+}
+
+export function computeCosts(s: Settings, opts: CostModelOptions = {}) {
   // Fees are always charged: a zero-cost EV is always too optimistic.
-  // CTB_COST_REALISM=0 only drops the slippage allowances, which are estimates.
-  const slip = s.cost_realism;
-  const entryFee = s.entry_mode === "maker" ? s.maker_fee_bp : s.taker_fee_bp;
-  const entrySlip = s.entry_mode === "maker" ? 0 : slip ? s.slippage_bp : 0;
-  const entryCost = entryFee + entrySlip;
-  const targetExit = s.maker_fee_bp;
-  const stopExit = s.taker_fee_bp + (slip ? s.stop_slip_bp : 0);
-  const timeExit = s.taker_fee_bp + (slip ? s.time_exit_slip_bp : 0);
+  // CTB_COST_REALISM=0 drops slippage/spread allowances (estimates), never exchange fees.
+  const slip = Boolean(s.cost_realism);
+  const marketType: "futures" | "spot" = opts.marketType ?? (s.market_type === "spot" ? "spot" : "futures");
+  const entryMode: "maker" | "taker" = opts.entryMode ?? (s.entry_mode === "maker" ? "maker" : "taker");
+  // Actual Binance protective TP in placeProtectiveOrders is TakeProfitMarket -> market execution semantics!
+  const targetExitMode: "market" | "limit_maker" =
+    opts.targetExitMode ?? (s.target_exit_mode === "limit_maker" ? "limit_maker" : "market");
+
+  const makerFeeBp = marketType === "spot" ? (s.spot_maker_fee_bp ?? 10) : s.maker_fee_bp;
+  const takerFeeBp = marketType === "spot" ? (s.spot_taker_fee_bp ?? 10) : s.taker_fee_bp;
+
+  const halfSpreadBp =
+    slip
+      ? opts.liveSpreadBp != null && Number.isFinite(opts.liveSpreadBp) && opts.liveSpreadBp > 0
+        ? opts.liveSpreadBp / 2
+        : Math.max(0, Number(s.spread_crossing_bp || 0))
+      : 0;
+
+  // Entry leg
+  const entryFeeBp = entryMode === "maker" ? makerFeeBp : takerFeeBp;
+  const entrySlipBp = entryMode === "maker" ? 0 : slip ? Math.max(0, s.slippage_bp) : 0;
+  const entrySpreadBp = entryMode === "maker" ? 0 : halfSpreadBp;
+  const entryCost = entryFeeBp + entrySlipBp + entrySpreadBp;
+
+  // Target exit leg — TakeProfitMarket uses taker fee + slippage + half-spread!
+  const targetIsMaker = targetExitMode === "limit_maker";
+  const targetFeeBp = targetIsMaker ? makerFeeBp : takerFeeBp;
+  const targetSlipBp = targetIsMaker
+    ? 0
+    : slip
+      ? Math.max(0, s.target_slip_bp != null ? s.target_slip_bp : s.slippage_bp)
+      : 0;
+  const targetSpreadBp = targetIsMaker ? 0 : halfSpreadBp;
+  const targetExit = targetFeeBp + targetSlipBp + targetSpreadBp;
+
+  // Stop exit leg — StopMarket (always market semantics)
+  const stopFeeBp = takerFeeBp;
+  const stopSlipBp = slip ? Math.max(0, s.stop_slip_bp) : 0;
+  const stopSpreadBp = halfSpreadBp;
+  const stopExit = stopFeeBp + stopSlipBp + stopSpreadBp;
+
+  // Time exit leg — market reduce-only exit
+  const timeFeeBp = takerFeeBp;
+  const timeSlipBp = slip ? Math.max(0, s.time_exit_slip_bp) : 0;
+  const timeSpreadBp = halfSpreadBp;
+  const timeExit = timeFeeBp + timeSlipBp + timeSpreadBp;
+
+  // Futures funding cost accrued over expected holding horizon (8h = 480m intervals)
+  const horizonMin =
+    opts.horizonMin != null && Number.isFinite(opts.horizonMin) && opts.horizonMin > 0
+      ? opts.horizonMin
+      : Math.max(1, (s.horizon_bars || 1) * (s.decision_tf_minutes || 5));
+  const rawFundRate =
+    opts.fundingRateBpPer8h != null && Number.isFinite(opts.fundingRateBpPer8h)
+      ? opts.fundingRateBpPer8h
+      : Number(s.futures_funding_rate_bp || 0);
+  const signedFundRate =
+    marketType === "futures"
+      ? opts.side === "long"
+        ? Math.max(0, rawFundRate)
+        : opts.side === "short"
+          ? Math.max(0, -rawFundRate)
+          : Math.abs(rawFundRate)
+      : 0;
+  const fundingCostBp = marketType === "futures" ? signedFundRate * (horizonMin / 480) : 0;
+
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const breakdown: CostBreakdown = {
+    market_type: marketType,
+    entry_mode: entryMode,
+    target_exit_mode: targetExitMode,
+    stop_exit_mode: "market",
+    time_exit_mode: "market",
+    entry_fee_bp: r2(entryFeeBp),
+    entry_slip_bp: r2(entrySlipBp),
+    entry_spread_bp: r2(entrySpreadBp),
+    target_fee_bp: r2(targetFeeBp),
+    target_slip_bp: r2(targetSlipBp),
+    target_spread_bp: r2(targetSpreadBp),
+    stop_fee_bp: r2(stopFeeBp),
+    stop_slip_bp: r2(stopSlipBp),
+    stop_spread_bp: r2(stopSpreadBp),
+    time_fee_bp: r2(timeFeeBp),
+    time_slip_bp: r2(timeSlipBp),
+    time_spread_bp: r2(timeSpreadBp),
+    funding_cost_bp: r2(fundingCostBp),
+    horizon_min: r2(horizonMin),
+    cost_realism: slip,
+  };
+
   return {
-    entry_bp: Math.round(entryCost * 100) / 100,
-    target_bp: Math.round((entryCost + targetExit) * 100) / 100,
-    stop_bp: Math.round((entryCost + stopExit) * 100) / 100,
-    neither_bp: Math.round((entryCost + timeExit) * 100) / 100,
-    round_trip_bp: Math.round((entryCost + stopExit) * 100) / 100,
+    entry_bp: r2(entryCost),
+    target_bp: r2(entryCost + targetExit + fundingCostBp),
+    stop_bp: r2(entryCost + stopExit + fundingCostBp),
+    neither_bp: r2(entryCost + timeExit + fundingCostBp),
+    round_trip_bp: r2(entryCost + stopExit + fundingCostBp),
+    funding_bp: r2(fundingCostBp),
+    breakdown,
   };
 }
 

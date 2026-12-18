@@ -356,6 +356,35 @@ export class Settings {
   allowed_regimes: string[];
   prefilter_quiet_bars: boolean;
   maker_fallback_taker: boolean;
+  /** Phase 1: explicit execution-mode policy for maker BBO failure (never silently fall back). */
+  maker_allow_market_fallback: boolean;
+  /** Phase 1: maximum orderbook/BBO age (seconds) permitted for strict maker orders. */
+  maker_max_book_age_s: number;
+  /** Phase 1: actual take-profit exit order mode ("market" matches TakeProfitMarket; "limit_maker" only when limit TP is placed). */
+  target_exit_mode: "market" | "limit_maker";
+  /** Phase 1: slippage estimate (bp) for TakeProfitMarket exit execution. */
+  target_slip_bp: number;
+  /** Phase 1: configurable half-spread crossing allowance (bp) when live BBO is not supplied. */
+  spread_crossing_bp: number;
+  /** Phase 1: expected Futures funding rate (bp per 8h interval). */
+  futures_funding_rate_bp: number;
+  /** Phase 1: market type for cost modeling ("futures" | "spot"). */
+  market_type: "futures" | "spot";
+  /** Phase 1: Spot maker fee (bp). */
+  spot_maker_fee_bp: number;
+  /** Phase 1: Spot taker fee (bp). */
+  spot_taker_fee_bp: number;
+  /** Phase 1: allowed post-fill risk overshoot (%) above authorized budget before triggering incident/reduction. */
+  risk_budget_tolerance_pct: number;
+  /** Phase 2: explicit opt-in required before exploration mode can place live orders. Defaults to false (paper only). */
+  exploration_live_authorized: boolean;
+  /** Phase 2: require all 7 forecast dimensions (else missing optional dims degrade to CAUTION/RESTRICTED). */
+  require_all_seven_questions: boolean;
+  /** Phase 2: EV margin multiplier applied when integrity state is CAUTION. */
+  integrity_caution_ev_mult: number;
+  integrity_caution_threshold: number;
+  integrity_restricted_threshold: number;
+  integrity_invalid_threshold: number;
   risk_per_trade_pct: number;
   max_leverage: number;
   max_positions: number;
@@ -450,6 +479,24 @@ export class Settings {
       .filter(Boolean);
     this.prefilter_quiet_bars = envBool("CTB_PREFILTER_QUIET_BARS", true);
     this.maker_fallback_taker = envBool("CTB_MAKER_FALLBACK_TAKER", false);
+    this.maker_allow_market_fallback = envBool("CTB_MAKER_ALLOW_MARKET_FALLBACK", false);
+    this.maker_max_book_age_s = envNum("CTB_MAKER_MAX_BOOK_AGE_S", 15);
+    const rawTargetExit = (process.env.CTB_TARGET_EXIT_MODE || "market").trim().toLowerCase();
+    this.target_exit_mode = rawTargetExit === "limit_maker" ? "limit_maker" : "market";
+    this.target_slip_bp = envNum("CTB_TARGET_SLIP_BP", this.slippage_bp);
+    this.spread_crossing_bp = envNum("CTB_SPREAD_CROSSING_BP", 0);
+    this.futures_funding_rate_bp = envNum("CTB_FUTURES_FUNDING_RATE_BP", 0);
+    const rawMarketType = (process.env.CTB_MARKET_TYPE || "futures").trim().toLowerCase();
+    this.market_type = rawMarketType === "spot" ? "spot" : "futures";
+    this.spot_maker_fee_bp = envNum("CTB_SPOT_MAKER_FEE_BP", 10.0);
+    this.spot_taker_fee_bp = envNum("CTB_SPOT_TAKER_FEE_BP", 10.0);
+    this.risk_budget_tolerance_pct = envNum("CTB_RISK_BUDGET_TOLERANCE_PCT", 5.0);
+    this.exploration_live_authorized = envBool("CTB_EXPLORATION_LIVE_AUTHORIZED", false);
+    this.require_all_seven_questions = envBool("CTB_REQUIRE_ALL_SEVEN_QUESTIONS", false);
+    this.integrity_caution_ev_mult = envNum("CTB_INTEGRITY_CAUTION_EV_MULT", 1.25);
+    this.integrity_caution_threshold = envNum("CTB_INTEGRITY_CAUTION_THRESHOLD", 0.85);
+    this.integrity_restricted_threshold = envNum("CTB_INTEGRITY_RESTRICTED_THRESHOLD", 0.65);
+    this.integrity_invalid_threshold = envNum("CTB_INTEGRITY_INVALID_THRESHOLD", 0.45);
     this.risk_per_trade_pct = envNum("CTB_RISK_PER_TRADE_PCT", 0.5);
     this.max_leverage = envInt("CTB_MAX_LEVERAGE", 3);
     this.max_positions = envInt("CTB_MAX_POSITIONS", 10);
@@ -665,6 +712,22 @@ export class Settings {
       allowed_regimes: this.allowed_regimes,
       prefilter_quiet_bars: this.prefilter_quiet_bars,
       maker_fallback_taker: this.maker_fallback_taker,
+      maker_allow_market_fallback: this.maker_allow_market_fallback,
+      maker_max_book_age_s: this.maker_max_book_age_s,
+      target_exit_mode: this.target_exit_mode,
+      target_slip_bp: this.target_slip_bp,
+      spread_crossing_bp: this.spread_crossing_bp,
+      futures_funding_rate_bp: this.futures_funding_rate_bp,
+      market_type: this.market_type,
+      spot_maker_fee_bp: this.spot_maker_fee_bp,
+      spot_taker_fee_bp: this.spot_taker_fee_bp,
+      risk_budget_tolerance_pct: this.risk_budget_tolerance_pct,
+      exploration_live_authorized: this.exploration_live_authorized,
+      require_all_seven_questions: this.require_all_seven_questions,
+      integrity_caution_ev_mult: this.integrity_caution_ev_mult,
+      integrity_caution_threshold: this.integrity_caution_threshold,
+      integrity_restricted_threshold: this.integrity_restricted_threshold,
+      integrity_invalid_threshold: this.integrity_invalid_threshold,
     };
   }
 

@@ -64,7 +64,8 @@ test("Phase 5 [schema]: initDb creates WAL schema, migrations ledger, indexes; r
     assert.ok(indexes.has("idx_trades_symbol_status"));
     assert.ok(indexes.has("idx_events_ts"));
     const uv = (conn.prepare("PRAGMA user_version").get() as any).user_version;
-    assert.equal(uv, 1);
+    assert.equal(uv, 3);
+    for (const t of ["risk_incidents", "execution_audit", "strategy_registry", "strategy_health_events"]) assert.ok(tables.has(t), `missing migrated table ${t}`);
     const journal = (conn.prepare("PRAGMA journal_mode").get() as any).journal_mode;
     assert.equal(String(journal).toLowerCase(), "wal");
 
@@ -120,7 +121,7 @@ test("Phase 5 [migration]: running migrations on a copy of an existing database 
     ]);
     const evRows = conn.prepare("SELECT id FROM events").all() as any[];
     assert.equal(evRows.length, 1);
-    assert.equal((conn.prepare("PRAGMA user_version").get() as any).user_version, 1);
+    assert.equal((conn.prepare("PRAGMA user_version").get() as any).user_version, 3);
     assert.equal(checkDatabaseIntegrity(), "ok");
   } finally {
     closeDb();
