@@ -368,7 +368,7 @@ export function CalibrationCurvePanel({
                   r={4.2 + 5.8 * Math.sqrt(b.n / mxN)}
                   fill="var(--up)"
                   fillOpacity={0.9}
-                  stroke="#002b36"
+                  stroke="var(--svg-cutout)"
                   strokeWidth={2}
                   data-tip={`Long target first · predicted ${(100 * b.mean_pred).toFixed(1)}% → observed ${(100 * b.observed).toFixed(1)}% (${gap >= 0 ? "+" : ""}${gap.toFixed(1)}pp)\nn = ${b.n}`}
                 />
@@ -404,7 +404,7 @@ export function CalibrationCurvePanel({
                   r={4.2 + 5.8 * Math.sqrt(b.n / mxN)}
                   fill="#38bdf8"
                   fillOpacity={0.88}
-                  stroke="#002b36"
+                  stroke="var(--svg-cutout)"
                   strokeWidth={2}
                   data-tip={`Short target first · predicted ${(100 * b.mean_pred).toFixed(1)}% → observed ${(100 * b.observed).toFixed(1)}% (${gap >= 0 ? "+" : ""}${gap.toFixed(1)}pp)\nn = ${b.n}`}
                 />
@@ -534,7 +534,7 @@ export function EvMonotonicityVisual({
           <path d={linePath} fill="none" stroke="var(--text)" strokeWidth={1.6} strokeOpacity={0.75} pointerEvents="none" />
         )}
         {pts.map((p, i) => (
-          <circle key={`pt-${i}`} cx={p.cx} cy={p.cy} r={3.5} fill="#002b36" stroke="var(--text)" strokeWidth={1.6} pointerEvents="none" />
+          <circle key={`pt-${i}`} cx={p.cx} cy={p.cy} r={3.5} fill="var(--svg-cutout)" stroke="var(--text)" strokeWidth={1.6} pointerEvents="none" />
         ))}
       </svg>
       <div className="muted">
@@ -752,7 +752,7 @@ export function TradingPerformanceVisual({ t, venueName }: { t: any; venueName: 
                 cy={y(p.cum)}
                 r={ptsRaw.length > 40 ? 2.8 : 4}
                 fill={win ? "var(--up)" : "var(--down)"}
-                stroke="#002b36"
+                stroke="var(--svg-cutout)"
                 strokeWidth={1.5}
                 data-tip={`#${p.idx} ${p.symbol} ${p.side}\nPnL: ${sg(p.pnl)} USDT${rStr}\nCumulative: ${sg(p.cum)} USDT · DD -${fx(p.dd)}${p.reason ? `\nExit: ${p.reason}` : ""}`}
               />
@@ -1003,9 +1003,9 @@ export function BaseRateDumbbellVisual({
                 strokeLinecap="round"
               />
               {/* Base rate Brier (hollow amber dot) */}
-              <circle cx={xb} cy={cy} r={4.5} fill="#002b36" stroke="var(--warn)" strokeWidth={2} />
+              <circle cx={xb} cy={cy} r={4.5} fill="var(--svg-cutout)" stroke="var(--warn)" strokeWidth={2} />
               {/* Model Brier (solid dot) */}
-              <circle cx={xm} cy={cy} r={5} fill={beats ? "var(--up)" : "var(--down)"} stroke="#002b36" strokeWidth={1.5} />
+              <circle cx={xm} cy={cy} r={5} fill={beats ? "var(--up)" : "var(--down)"} stroke="var(--svg-cutout)" strokeWidth={1.5} />
               <text
                 x={Math.max(xm, xb) + 7}
                 y={cy + 3}
@@ -1103,7 +1103,7 @@ export function MarketVisualPanel({
                 data-tip={`${p.symbol} (click to ${active ? "clear" : "filter"})\nRequests: ${p.requests} · Labelled: ${p.labelled}\nSkill L: ${sg(p.skill_long, 3)} · Skill S: ${sg(p.skill_short, 3)}\nTrades: ${p.trades} · Win: ${pctStr(p.win_rate)} · PnL: ${sg(p.net_pnl_usdt)} USDT`}
               >
                 {active && <circle cx={cx} cy={cy} r={r + 4} fill="none" stroke="var(--accent-hi)" strokeWidth={2} />}
-                <circle cx={cx} cy={cy} r={r} fill={fill} fillOpacity={0.78} stroke="#002b36" strokeWidth={1.6} />
+                <circle cx={cx} cy={cy} r={r} fill={fill} fillOpacity={0.78} stroke="var(--svg-cutout)" strokeWidth={1.6} />
                 <text x={cx} y={cy - r - 4} textAnchor="middle" style={{ fill: active ? "var(--accent-hi)" : "var(--text)", fontWeight: active ? 700 : 500 }}>
                   {shortSym}
                 </text>

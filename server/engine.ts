@@ -30,6 +30,13 @@ import {
 } from "./persistence.ts";
 import { redactSecrets } from "./secrets.ts";
 import {
+  NeuralCoreHub,
+  type NeuralCoreEvent,
+  type NeuralCoreProviderAvailability,
+  type NeuralCoreSnapshot,
+  type NeuralCoreStage,
+} from "./neuralCore.ts";
+import {
   authorizeExploration,
   classifyIntegrityState,
   evaluateForecastCoherence,
@@ -457,6 +464,8 @@ export class Engine {
   inflight = new Set<string>();
   latest_state: Record<string, any> = {};
   subscribers = new Set<(payload: string) => void>();
+  neuralCore = new NeuralCoreHub();
+  decisionNeuralIds = new Map<number, string>();
 
   runs: RunRecord[] = [];
   run!: RunRecord;
@@ -957,6 +966,45 @@ export class Engine {
         // ignore
       }
     }
+  }
+
+  getNeuralCoreProviders(): NeuralCoreProviderAvailability {
+    const geminiConfigured = Boolean(this.s.getModelApiKey("gemini"));
+    const appleStatus = appleIntelligenceStatus();
+    const activeProvider = this.s.model_provider;
+    return {
+      gemini: {
+        configured: geminiConfigured,
+        available: geminiConfigured,
+        active: activeProvider === "gemini",
+        label: MODELS.gemini?.label || "Gemini",
+        reason: geminiConfigured ? null : "GEMINI_API_KEY not configured",
+      },
+      apple: {
+        configured: appleStatus.available,
+        available: appleStatus.available,
+        active: activeProvider === "apple",
+        label: MODELS.apple?.label || "Apple Intelligence",
+        reason: appleStatus.available ? null : appleStatus.reason || "Apple Intelligence unavailable on this platform",
+      },
+      consensusEnabled: false,
+      consensusNote: "Single-provider inference active in live decision pipeline; dual-provider consensus not executed automatically.",
+    };
+  }
+
+  getNeuralCoreSnapshot(symbol?: string | null): NeuralCoreSnapshot {
+    return this.neuralCore.getSnapshot({
+      symbol,
+      engineActive: !this.haltedReason && !this.reconciliationPending,
+      inflightSymbols: Array.from(this.inflight).sort(),
+      providers: this.getNeuralCoreProviders(),
+    });
+  }
+
+  emitNeural(input: Omit<NeuralCoreEvent, "eventId" | "seq"> & { eventId?: string }): NeuralCoreEvent | null {
+    const ev = this.neuralCore.record(input);
+    if (ev) this.emit("neural_core", ev);
+    return ev;
   }
 
   startPrivateStream(): void {
@@ -2664,8 +2712,62 @@ export class Engine {
       this.lastDecidedBarT.set(symbol, options.barTimeMs);
     }
 
+    const neuralDecisionId = `ncd-${this.run.id}-${symbol}-${options.barTimeMs ?? Date.now()}`;
+    const ncStartTs = Date.now();
+    const requestedProvider = this.s.model_provider;
+    const providerStage: NeuralCoreStage = requestedProvider === "apple" ? "AI_APPLE" : "AI_GEMINI";
+
     this.inflight.add(symbol);
     this.emit("settings", {});
+
+    this.emitNeural({
+      decisionId: neuralDecisionId,
+      timestamp: ncStartTs,
+      symbol,
+      stage: "MARKET_DATA",
+      eventType: "completed",
+      status: "completed",
+      durationMs: 0,
+      provider: null,
+      direction: null,
+      confidence: null,
+      expectedValue: null,
+      integrityState: null,
+      message: `${symbol} market snapshot ready @ ${meta.price}`,
+      metadata: {
+        price: meta.price,
+        spread_bp: state.order_book?.spread_bp ?? null,
+        ticker_age_s: meta.freshness?.ticker_age_s ?? null,
+        book_available: Boolean(state.order_book?.available),
+        manual: Boolean(options.manual),
+      },
+    });
+
+    this.emitNeural({
+      decisionId: neuralDecisionId,
+      timestamp: Date.now(),
+      symbol,
+      stage: "FEATURE_ENGINE",
+      eventType: "completed",
+      status: "completed",
+      durationMs: null,
+      provider: null,
+      direction: null,
+      confidence: null,
+      expectedValue: null,
+      integrityState: null,
+      message: `Features computed · regime ${meta.regime || "unknown"} · SL ${meta.sl_bp}bp / TP ${meta.tp_bp}bp`,
+      metadata: {
+        regime: meta.regime ?? null,
+        events: meta.events ?? [],
+        flow_score: meta.flow_score ?? null,
+        sl_bp: meta.sl_bp,
+        tp_bp: meta.tp_bp,
+        horizon_min: meta.horizon_min,
+        volatility_sigma_bp: meta.bracket?.sigma_horizon_bp ?? null,
+        timeframes: Object.keys(state.trend_by_timeframe || {}),
+      },
+    });
 
     try {
       const questions = buildQuestions(meta.sl_bp, meta.tp_bp, meta.horizon_min);
@@ -2676,6 +2778,21 @@ export class Engine {
       }
 
       const t0 = Date.now();
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: t0,
+        symbol,
+        stage: providerStage,
+        eventType: "started",
+        status: "processing",
+        durationMs: null,
+        provider: requestedProvider,
+        direction: null,
+        confidence: null,
+        expectedValue: null,
+        integrityState: null,
+        message: `${requestedProvider === "apple" ? "Apple Intelligence" : "Gemini"} forecast requested for ${symbol}`,
+      });
       const sysRes = await this.callKairosSystemOne(state, questions);
       const { raw, latencyMs, attempts: primaryAttempts } = sysRes;
       const { parsed: origParsed, issues } = parseSystemOneResponse(raw, questions);
@@ -2683,6 +2800,66 @@ export class Engine {
       if (!origParsed.long_bracket?.probs || !origParsed.short_bracket?.probs || origParsed.direction?.p == null) {
         throw new Error(`Incomplete model response: ${issues.join("; ") || "missing bracket or direction probabilities"}`);
       }
+
+      const actualProvider = sysRes.actualProvider || requestedProvider;
+      const actualStage: NeuralCoreStage = actualProvider === "apple" ? "AI_APPLE" : "AI_GEMINI";
+      const aiDirRaw: "LONG" | "SHORT" = origParsed.direction.p >= 0.5 ? "LONG" : "SHORT";
+      const aiConfRaw = origParsed.direction.p >= 0.5 ? origParsed.direction.p : 1 - origParsed.direction.p;
+
+      if (sysRes.fallbackOccurred && actualStage !== providerStage) {
+        this.emitNeural({
+          decisionId: neuralDecisionId,
+          timestamp: Date.now(),
+          symbol,
+          stage: providerStage,
+          eventType: "failed",
+          status: "failed",
+          durationMs: latencyMs || Date.now() - t0,
+          provider: requestedProvider,
+          direction: null,
+          confidence: null,
+          expectedValue: null,
+          integrityState: null,
+          message: redactSecrets(sysRes.fallbackReason || `${requestedProvider} fell back to ${actualProvider}`),
+        });
+      }
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: actualStage,
+        eventType: "completed",
+        status: "completed",
+        durationMs: sysRes.latencyMs || latencyMs || Date.now() - t0,
+        provider: actualProvider,
+        direction: aiDirRaw,
+        confidence: aiConfRaw,
+        expectedValue: null,
+        integrityState: null,
+        message: `${actualProvider === "apple" ? "Apple Intelligence" : "Gemini"} returned ${aiDirRaw} (${(aiConfRaw * 100).toFixed(0)}%) in ${Math.round(sysRes.latencyMs || latencyMs || Date.now() - t0)} ms`,
+        metadata: {
+          model: sysRes.actualModel || this.kairos.model,
+          fallback_occurred: Boolean(sysRes.fallbackOccurred),
+          fallback_reason: sysRes.fallbackReason || null,
+          attempts: sysRes.attempts || primaryAttempts || 1,
+        },
+      });
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "AI_CONSENSUS",
+        eventType: "skipped",
+        status: "not_executed",
+        durationMs: 0,
+        provider: null,
+        direction: null,
+        confidence: null,
+        expectedValue: null,
+        integrityState: null,
+        message: `Dual-provider consensus not executed (single-provider ${actualProvider} forecast)`,
+        metadata: { consensus_performed: false, fallback_policy: "single_provider" },
+      });
 
       const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
       const preEvS = origParsed.short_bracket?.probs ? bracketEv(origParsed.short_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
@@ -2755,6 +2932,39 @@ export class Engine {
       const coherence = integrity.coherence;
       const coherenceFlags = integrity.flags;
 
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "FORECAST_INTEGRITY",
+        eventType: integrity.state === "INVALID" || integrity.state === "RESTRICTED" ? "blocked" : "completed",
+        status:
+          integrity.state === "VALID"
+            ? "completed"
+            : integrity.state === "CAUTION"
+              ? "caution"
+              : "blocked",
+        durationMs: null,
+        provider: null,
+        direction: null,
+        confidence: null,
+        expectedValue: null,
+        integrityState: integrity.state,
+        message:
+          integrity.state === "VALID"
+            ? `Integrity VALID (coherence ${coherence.toFixed(2)})`
+            : integrity.state === "CAUTION"
+              ? `Integrity CAUTION: ${(integrity.warnings[0] || "stricter EV margin applied")}`
+              : `Integrity ${integrity.state}: ${(integrity.reasons.join("; ") || "coherence failure")}`,
+        metadata: {
+          coherence,
+          flags: coherenceFlags,
+          warnings: integrity.warnings,
+          reasons: integrity.reasons,
+          missing_dimensions: integrity.missingDimensions,
+        },
+      });
+
       // Phase 2 STEP 7: Apply calibration weights (zeroing weight on drift alarm if drift_action === "base")
       const drift = this.getDriftStatus();
       const bracketDrift = drift.bracket?.alarm;
@@ -2798,6 +3008,32 @@ export class Engine {
 
       // Phase 2 STEP 9: Risk & Integrity Authorization -> Position Direction Selection
       const modelPreferred: "long" | "short" = (evLong ?? -99) >= (evShort ?? -99) ? "long" : "short";
+      const netBestRaw = modelPreferred === "long" ? evLong : evShort;
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "QUANT_ANALYSIS",
+        eventType: "completed",
+        status: "completed",
+        durationMs: null,
+        provider: null,
+        direction: modelPreferred === "long" ? "LONG" : "SHORT",
+        confidence: null,
+        expectedValue: netBestRaw != null ? roundTo(netBestRaw, 3) : null,
+        integrityState: integrity.state,
+        message: `Quant EV: L ${evLong != null ? evLong.toFixed(2) : "—"}R / S ${evShort != null ? evShort.toFixed(2) : "—"}R · costs ${costs.target_bp ?? "—"}/${costs.stop_bp ?? "—"} bp`,
+        metadata: {
+          ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
+          ev_short_r: evShort != null ? roundTo(evShort, 3) : null,
+          ev_long_raw_r: evLongRaw != null ? roundTo(evLongRaw, 3) : null,
+          ev_short_raw_r: evShortRaw != null ? roundTo(evShortRaw, 3) : null,
+          target_bp: costs.target_bp ?? null,
+          stop_bp: costs.stop_bp ?? null,
+          time_bp: costs.time_bp ?? null,
+          spread_bp: state.order_book?.spread_bp ?? null,
+        },
+      });
       const flowPreferred: "long" | "short" | null = meta.flow_score > 0.02 ? "long" : meta.flow_score < -0.02 ? "short" : null;
       let candidateSide: "long" | "short" = modelPreferred;
       const reasons: string[] = [];
@@ -2991,11 +3227,73 @@ export class Engine {
 
       this.decisions.unshift(rec);
       if (this.decisions.length > 2000) this.decisions.pop();
+      this.decisionNeuralIds.set(rec.id, neuralDecisionId);
+      if (this.decisionNeuralIds.size > 500) {
+        const oldest = this.decisionNeuralIds.keys().next().value;
+        if (oldest != null) this.decisionNeuralIds.delete(oldest);
+      }
       this.validationEpoch++;
       this.last_decision_error = null;
       this.recordReadingFromDecision(rec, false);
       this.scheduleSave();
       this.emit("decision", this.decisionView(rec));
+
+      const riskBlocked = action === "flat" && (safetyReasons.length > 0 || alphaReasons.length > 0);
+      const isPaperOnly = exploration && explorationModeClass === "paper_experimental";
+      const finalDir = action === "long" ? "BUY" : action === "short" ? "SELL" : "FLAT";
+      const finalConf = action === "long" ? pUp : action === "short" ? 1 - pUp : Math.max(pUp, 1 - pUp);
+      const riskStatus = action === "flat" ? "blocked" : isPaperOnly ? "paper_only" : "completed";
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "RISK_AUTHORIZATION",
+        eventType: action === "flat" ? "blocked" : "completed",
+        status: riskStatus,
+        durationMs: null,
+        provider: null,
+        direction: finalDir,
+        confidence: finalConf,
+        expectedValue: bestEv != null ? roundTo(bestEv, 3) : null,
+        integrityState: integrity.state,
+        message:
+          action === "flat"
+            ? (safetyReasons[0] || alphaReasons[0] || reasons[0] || "Blocked by risk/integrity gates")
+            : isPaperOnly
+              ? "Authorized for paper experimental exploration only"
+              : `Risk gates passed (req EV ≥ ${requiredEdgeR.toFixed(2)}R)`,
+        metadata: {
+          safety_reasons: safetyReasons,
+          alpha_reasons: alphaReasons,
+          required_edge_r: Number.isFinite(requiredEdgeR) ? roundTo(requiredEdgeR, 3) : null,
+          exploration_mode_class: explorationModeClass,
+        },
+      });
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "FINAL_DECISION",
+        eventType: action === "flat" ? "blocked" : "completed",
+        status: action === "flat" ? "rejected" : isPaperOnly ? "paper_only" : "authorized",
+        durationMs: Date.now() - ncStartTs,
+        provider: sysRes.actualProvider || requestedProvider,
+        direction: finalDir,
+        confidence: finalConf,
+        expectedValue: bestEv != null ? roundTo(bestEv, 3) : null,
+        integrityState: integrity.state,
+        message:
+          action === "flat"
+            ? `FLAT — ${riskBlocked ? (reasons[0] || "rejected") : "no trade"}`
+            : `${finalDir} ${isPaperOnly ? "(paper)" : "authorized"} · EV ${bestEv != null ? `${bestEv >= 0 ? "+" : ""}${bestEv.toFixed(2)}R` : "—"}`,
+        metadata: {
+          persistedDecisionId: rec.id,
+          action,
+          exploration,
+          exploration_mode_class: explorationModeClass,
+          reason: reasons.join(" · "),
+        },
+      });
 
       const shouldProbe = forceProbe || Math.random() < this.probe_rate;
       if (shouldProbe) {
@@ -3043,6 +3341,38 @@ export class Engine {
       };
       this.decisions.unshift(errRec);
       if (this.decisions.length > 2000) this.decisions.pop();
+      this.decisionNeuralIds.set(errRec.id, neuralDecisionId);
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: providerStage,
+        eventType: "failed",
+        status: "failed",
+        durationMs: Date.now() - ncStartTs,
+        provider: requestedProvider,
+        direction: null,
+        confidence: null,
+        expectedValue: null,
+        integrityState: null,
+        message: msg,
+      });
+      this.emitNeural({
+        decisionId: neuralDecisionId,
+        timestamp: Date.now(),
+        symbol,
+        stage: "FINAL_DECISION",
+        eventType: "failed",
+        status: "failed",
+        durationMs: Date.now() - ncStartTs,
+        provider: requestedProvider,
+        direction: "FLAT",
+        confidence: null,
+        expectedValue: null,
+        integrityState: null,
+        message: `Analysis failed: ${msg}`,
+        metadata: { persistedDecisionId: errRec.id, error: msg },
+      });
       this.emit("decision", this.decisionView(errRec));
       this.emit("event", this.recordEvent("error", "model_error", `${symbol}: ${msg}`, symbol));
       return errRec;
@@ -3573,9 +3903,25 @@ export class Engine {
         if (idx >= 0) this.trades.splice(idx, 1);
       }
     };
+    const execNeuralId = this.decisionNeuralIds.get(dec.id) || `ncd-dec-${dec.id}`;
     const rejectSignal = (kind: string, reason: string) => {
       this.recordDiagnostic("order", "warn", `Rejected ${dec.symbol} ${dec.action}: ${reason}`, dec.symbol);
       this.emit("event", this.recordEvent("warn", kind, `Rejected ${dec.symbol}: ${reason}`, dec.symbol));
+      this.emitNeural({
+        decisionId: execNeuralId,
+        timestamp: Date.now(),
+        symbol: dec.symbol,
+        stage: "EXECUTION",
+        eventType: "blocked",
+        status: "blocked",
+        durationMs: null,
+        provider: null,
+        direction: dec.action === "long" ? "BUY" : "SELL",
+        confidence: null,
+        expectedValue: null,
+        integrityState: dec.decision_json?.integrity_state ?? null,
+        message: `Execution blocked (${kind}): ${reason}`,
+      });
     };
 
     try {
@@ -4322,6 +4668,22 @@ export class Engine {
         dec.symbol
       );
       this.emit("event", this.recordEvent("trade", "trade_open", `${isResting ? "Placed maker" : "Opened"} ${dec.action.toUpperCase()} ${dec.symbol} (${resolvedQty}) @ ${fillRef}`, dec.symbol));
+      this.emitNeural({
+        decisionId: execNeuralId,
+        timestamp: Date.now(),
+        symbol: dec.symbol,
+        stage: "EXECUTION",
+        eventType: "completed",
+        status: tr.risk_breach ? "caution" : "authorized",
+        durationMs: null,
+        provider: null,
+        direction: dec.action === "long" ? "BUY" : "SELL",
+        confidence: null,
+        expectedValue: evR ?? null,
+        integrityState: dec.decision_json?.integrity_state ?? null,
+        message: `${isResting ? "Resting maker order placed" : "Order filled"} qty=${resolvedQty} @ ${fillRef}${tr.risk_breach ? " (risk breach logged)" : ""}`,
+        metadata: { trade_id: tr.id, requested_mode: requestedExecutionMode, actual_mode: actualExecutionMode, fallback_occurred: fallbackOccurred },
+      });
 
       if (isResting) {
         this.watchMakerFill(tr);
@@ -4334,6 +4696,21 @@ export class Engine {
       const msg = redactSecrets(String(err?.message || err));
       this.recordDiagnostic("order", "error", `${dec.symbol} order failed: ${msg}`, dec.symbol);
       this.emit("event", this.recordEvent("error", "order_error", `${dec.symbol}: ${msg}`, dec.symbol));
+      this.emitNeural({
+        decisionId: execNeuralId,
+        timestamp: Date.now(),
+        symbol: dec.symbol,
+        stage: "EXECUTION",
+        eventType: "failed",
+        status: "failed",
+        durationMs: null,
+        provider: null,
+        direction: dec.action === "long" ? "BUY" : "SELL",
+        confidence: null,
+        expectedValue: null,
+        integrityState: dec.decision_json?.integrity_state ?? null,
+        message: `Execution failed: ${msg}`,
+      });
     }
   }
 

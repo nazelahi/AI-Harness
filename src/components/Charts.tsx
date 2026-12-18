@@ -16,6 +16,7 @@ import { Ph, Seg, Switch } from "./ui";
 import { caliCells, caliAshi, useReadings, type Reading } from "@/lib/readings";
 import { CaliCellsView, type NCData } from "./CaliCells";
 import { CaliTerrain, ReadingPanel, ReadingLegend } from "./CaliTerrain";
+import { getActiveTheme, THEME_EVENT, useTheme } from "@/lib/theme";
 
 const UP = "#2ee0a5", DN = "#f46b65";
 const C: Record<string, string> = {
@@ -23,16 +24,48 @@ const C: Record<string, string> = {
   rsi: "#d33682", macd: "#268bd2", macdSig: "#2dd4bf",
 };
 
-const baseOpts = () => ({
-  autoSize: true,
-  layout: { background: { color: "transparent" }, textColor: cssVar("--muted"), fontFamily: cssVar("--mono"), fontSize: 11,
-    panes: { separatorColor: "rgba(42,161,152,.18)", separatorHoverColor: "rgba(45,212,191,.35)", enableResize: true } },
-  grid: { vertLines: { color: "rgba(147,161,161,.06)" }, horzLines: { color: "rgba(147,161,161,.06)" } },
-  timeScale: { timeVisible: true, secondsVisible: false, borderColor: "rgba(42,161,152,.22)", rightOffset: 4 },
-  rightPriceScale: { borderColor: "rgba(42,161,152,.22)" },
-  crosshair: { mode: 0, vertLine: { color: "rgba(45,212,191,.38)", style: 2, labelBackgroundColor: "#073642" }, horzLine: { color: "rgba(45,212,191,.38)", style: 2, labelBackgroundColor: "#073642" } },
-  localization: { timeFormatter: (t: number) => new Date(t * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) },
-});
+const baseOpts = () => {
+  const light = getActiveTheme() === "light";
+  return {
+    autoSize: true,
+    layout: {
+      background: { color: "transparent" },
+      textColor: cssVar("--muted") || (light ? "#526e75" : "#9bb6bc"),
+      fontFamily: cssVar("--mono"),
+      fontSize: 11,
+      panes: {
+        separatorColor: light ? "rgba(13,84,88,.14)" : "rgba(42,161,152,.18)",
+        separatorHoverColor: light ? "rgba(13,122,114,.3)" : "rgba(45,212,191,.35)",
+        enableResize: true,
+      },
+    },
+    grid: {
+      vertLines: { color: light ? "rgba(13,84,88,.08)" : "rgba(147,161,161,.06)" },
+      horzLines: { color: light ? "rgba(13,84,88,.08)" : "rgba(147,161,161,.06)" },
+    },
+    timeScale: {
+      timeVisible: true,
+      secondsVisible: false,
+      borderColor: light ? "rgba(13,84,88,.18)" : "rgba(42,161,152,.22)",
+      rightOffset: 4,
+    },
+    rightPriceScale: { borderColor: light ? "rgba(13,84,88,.18)" : "rgba(42,161,152,.22)" },
+    crosshair: {
+      mode: 0,
+      vertLine: {
+        color: light ? "rgba(13,122,114,.42)" : "rgba(45,212,191,.38)",
+        style: 2,
+        labelBackgroundColor: light ? "#0d7a72" : "#073642",
+      },
+      horzLine: {
+        color: light ? "rgba(13,122,114,.42)" : "rgba(45,212,191,.38)",
+        style: 2,
+        labelBackgroundColor: light ? "#0d7a72" : "#073642",
+      },
+    },
+    localization: { timeFormatter: (t: number) => new Date(t * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) },
+  };
+};
 
 type Line = { key: string; series: ISeriesApi<SeriesType>; values: (b: Candle[]) => Pt[]; color?: (v: number, i: number) => string };
 const line = { lineWidth: 1 as const, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
@@ -54,6 +87,7 @@ export function PriceChart() {
   const ind = useIndicators();
   const chartType = useReadings((x) => x.chartType);
   const rdata = useReadings((x) => x.data);
+  const [theme] = useTheme();
   const cali = useRef<ISeriesApi<"Custom", Time, NCData> | null>(null);
   const nmarks = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const drawCali = useRef<() => void>(() => {});
@@ -72,7 +106,13 @@ export function PriceChart() {
     });
     chart.current = ch;
     candles.current = cs;
+    const onTheme = () => {
+      ch.applyOptions(baseOpts() as any);
+      cs.applyOptions({ priceLineColor: cssVar("--accent") });
+    };
+    window.addEventListener(THEME_EVENT, onTheme);
     return () => {
+      window.removeEventListener(THEME_EVENT, onTheme);
       setBarSink(null);
       ch.remove();
       chart.current = candles.current = marks.current = null;
@@ -266,18 +306,19 @@ export function PriceChart() {
     };
     drawCali.current();
     const mk: SeriesMarker<Time>[] = [];
+    const markerCol = theme === "light" ? "#0f262c" : "#eee8d5";
     if (on && sameSeries) {
       for (const m of rdata!.markers) {
         const t = Math.floor(m.t / 1000);
         if (!byTime.current.has(t)) continue;
         const tag = m.ok === null ? "?" : m.ok ? "✓" : "✗";
         mk.push(m.kind === "top"
-          ? { time: t as UTCTimestamp, position: "aboveBar", shape: "circle", color: "#eee8d5", size: 0.6, text: `top${tag}` }
-          : { time: t as UTCTimestamp, position: "belowBar", shape: "circle", color: "#eee8d5", size: 0.6, text: `bottom${tag}` });
+          ? { time: t as UTCTimestamp, position: "aboveBar", shape: "circle", color: markerCol, size: 0.6, text: `top${tag}` }
+          : { time: t as UTCTimestamp, position: "belowBar", shape: "circle", color: markerCol, size: 0.6, text: `bottom${tag}` });
       }
     }
     nm.setMarkers(mk.sort((a, b) => (a.time as number) - (b.time as number)));
-  }, [chartType, rdata, mkt, pd]);
+  }, [chartType, rdata, mkt, pd, theme]);
 
   // model decisions, pinned to the price they were made at (a decision just after a bar close describes that bar)
   useEffect(() => {
@@ -540,7 +581,15 @@ export function PerfPanel() {
       });
     });
     ro.observe(el);
+    const onTheme = () => {
+      ch.applyOptions(baseOpts() as any);
+      orderRef.current.forEach((sym, i) => {
+        series.current[sym]?.applyOptions({ color: cssVar(SERIES_C[i % 5]) });
+      });
+    };
+    window.addEventListener(THEME_EVENT, onTheme);
     return () => {
+      window.removeEventListener(THEME_EVENT, onTheme);
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
       zeroOwner.current = null;
@@ -747,7 +796,15 @@ export function PerfChart() {
       });
     });
     ro.observe(el);
+    const onTheme = () => {
+      ch.applyOptions(baseOpts() as any);
+      order.forEach((sym, i) => {
+        series.current[sym]?.applyOptions({ color: cssVar(SERIES_C[i % 5]) });
+      });
+    };
+    window.addEventListener(THEME_EVENT, onTheme);
     return () => {
+      window.removeEventListener(THEME_EVENT, onTheme);
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
       ch.remove();

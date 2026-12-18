@@ -289,8 +289,8 @@ function BracketSchematic({
         {/* Reward zone (0 to +RR) */}
         <rect x={xZero} y={40} width={Math.max(2, xTp - xZero)} height={24} rx={4} fill="rgba(46,224,165,0.16)" stroke="rgba(46,224,165,0.45)" />
         {/* Entry line */}
-        <line x1={xZero} y1={22} x2={xZero} y2={82} stroke="#e2e8f0" strokeWidth={1.6} />
-        <text x={xZero} y={15} textAnchor="middle" fill="#e2e8f0">Entry 0R</text>
+        <line x1={xZero} y1={22} x2={xZero} y2={82} stroke="var(--text)" strokeWidth={1.6} />
+        <text x={xZero} y={15} textAnchor="middle" fill="var(--text)">Entry 0R</text>
         {/* Stop marker */}
         <line x1={xStop} y1={32} x2={xStop} y2={74} stroke="var(--down)" strokeWidth={2} />
         <text x={xStop} y={90} textAnchor="middle" fill="var(--down)">-1R Stop</text>

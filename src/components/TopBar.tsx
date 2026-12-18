@@ -1,13 +1,14 @@
 "use client";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  ArrowLeftRight, ChartNoAxesCombined, Info, KeyRound, LayoutGrid, LogOut, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Workflow,
+  ArrowLeftRight, ChartNoAxesCombined, Info, KeyRound, LayoutGrid, LogOut, Moon, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Sun, Workflow,
 } from "lucide-react";
 import { logoutSession, post } from "@/lib/api";
 import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
 import { getState, openConfirm, openPrompt, setState, showNotice, useStore, venueOf } from "@/lib/store";
 import { age, isNum, sg, short, ud } from "@/lib/format";
 import { sound } from "@/lib/sound";
+import { useTheme } from "@/lib/theme";
 import { SoundControls } from "./MacOSToasts";
 import { CoinLogo, ModelLogo, Seg, Switch, VenueLogo } from "./ui";
 
@@ -30,12 +31,12 @@ function BrandMark() {
       <path
         fillRule="evenodd"
         d="M 19.5 13 H 26.5 L 38 51 H 31 L 28.6 42 H 17.4 L 15 51 H 8 Z M 23 21.5 L 19 36 H 27 Z"
-        fill="#eee8d5"
+        fill="var(--text)"
       />
-      <rect x="46.5" y="25" width="7" height="26" rx="1" fill="#eee8d5" />
+      <rect x="46.5" y="25" width="7" height="26" rx="1" fill="var(--text)" />
       <path
         d="M 50 11 C 51 14.5 52 15.5 55.5 16.5 C 52 17.5 51 18.5 50 22 C 49 18.5 48 17.5 44.5 16.5 C 48 15.5 49 14.5 50 11 Z"
-        fill="#2dd4bf"
+        fill="var(--accent-hi)"
       />
     </svg>
   );
@@ -78,6 +79,7 @@ export function AppHeader() {
   const hint = useStore((s) => s.cmdHint);
   const auth = useStore((s) => s.auth);
   const panelCustomized = useStore((s) => s.panelCustomized);
+  const [theme, toggleTheme] = useTheme();
   const locked = auth.checked && auth.requiresAuth && !auth.authenticated;
   const input = useRef<HTMLInputElement>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -263,6 +265,15 @@ export function AppHeader() {
               </button>
               <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "info" } })} aria-label="App info and guide" data-tip="How this app works & function guide">
                 <Info size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button
+                className="iconbtn"
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+                data-tip={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              >
+                {theme === "dark" ? <Sun size={15} strokeWidth={1.75} aria-hidden="true" /> : <Moon size={15} strokeWidth={1.75} aria-hidden="true" />}
               </button>
             </div>
             <button className="btn danger hdr-kill" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">

@@ -19,7 +19,7 @@ import {
   QuestionScoresVisual,
   TradingPerformanceVisual,
 } from "./EvalVisuals";
-import { Download, RefreshCw, Sparkles } from "lucide-react";
+import { ArrowDownUp, Download, ExternalLink, Minus, RefreshCw, Search, Sparkles, TrendingDown, TrendingUp, X } from "lucide-react";
 
 const Panel = ({ code, title, span2, tight, right, children }: { code: string; title: string; span2?: boolean; tight?: boolean; right?: React.ReactNode; children: React.ReactNode }) => (
   <section className={`pnl${span2 ? " span2" : ""}`}>
@@ -487,6 +487,12 @@ export function NewsView() {
   const modelLabel = useModelLabel();
   const [busy, setBusy] = useState(false);
   const [symF, setSymF] = useState("");
+  const [impF, setImpF] = useState<"all" | "high" | "medium" | "low">("all");
+  const [sentF, setSentF] = useState<"all" | "bullish" | "bearish" | "mixed">("all");
+  const [sortBy, setSortBy] = useState<"time" | "impact">("time");
+  const [hlFilter, setHlFilter] = useState<"all" | "rated" | "macro">("all");
+  const [hlQuery, setHlQuery] = useState("");
+  const [openIds, setOpenIds] = useState<Record<string, boolean>>({});
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => { loadNews().catch(() => {}); }, []);
   const analyze = async () => {
@@ -511,8 +517,22 @@ export function NewsView() {
   const forecasts = symF ? allForecasts.filter((f: any) => (f.affected_symbols || []).some((a: any) => a.symbol === symF)) : allForecasts;
   const headlines = symF ? allHeadlines.filter((h: any) => (h.symbols || []).includes(symF)) : allHeadlines;
   const byId = new Map<string, any>(allForecasts.map((f: any) => [f.id, f]));
-  const sentTag = (s: string) => (s === "bullish" ? "long" : s === "bearish" ? "short" : s === "mixed" ? "amb" : "flat");
-  const impTag = (imp: string) => (imp === "high" ? "err" : imp === "medium" ? "amb" : "flat");
+  const headlineById = new Map<string, any>(allHeadlines.map((h: any) => [h.id, h]));
+  const impRank = (imp: string) => (imp === "high" ? 3 : imp === "medium" ? 2 : 1);
+  const fmtHorizon = (m: number) => (m >= 60 && m % 60 === 0 ? `${m / 60}h` : `${m}m`);
+  const dirArrow = (d: string) => (d === "bullish" || d === "long" ? "▲" : d === "bearish" || d === "short" ? "▼" : "•");
+  const dirTone = (d: string) => (d === "bullish" || d === "long" ? "up" : d === "bearish" || d === "short" ? "dn" : d === "mixed" ? "amb" : "muted");
+
+  const ratedHeadlineCount = headlines.filter((h: any) => byId.has(h.id)).length;
+  const macroHeadlineCount = headlines.filter((h: any) => Boolean(h.market_wide)).length;
+  const hlQ = hlQuery.trim().toLowerCase();
+  const visibleHeadlines = headlines.filter((h: any) => {
+    if (hlFilter === "rated" && !byId.has(h.id)) return false;
+    if (hlFilter === "macro" && !h.market_wide) return false;
+    if (hlQ && !`${h.title || ""} ${h.source || ""}`.toLowerCase().includes(hlQ)) return false;
+    return true;
+  });
+  const hasHlFilters = hlFilter !== "all" || hlQ.length > 0;
 
   const sentCounts = { bullish: 0, bearish: 0, mixed: 0, neutral: 0 };
   const impCounts = { high: 0, medium: 0, low: 0 };
@@ -521,6 +541,19 @@ export function NewsView() {
     if (f.impact in impCounts) (impCounts as any)[f.impact]++;
   }
   const fDenom = Math.max(1, forecasts.length);
+
+  const visibleForecasts = forecasts
+    .filter((f: any) => (impF === "all" || f.impact === impF) && (sentF === "all" || f.sentiment === sentF))
+    .slice()
+    .sort((a: any, b: any) => {
+      if (sortBy === "impact") {
+        const dr = impRank(b.impact) - impRank(a.impact);
+        if (dr !== 0) return dr;
+      }
+      return (b.published_ts || b.analyzed_ts || 0) - (a.published_ts || a.analyzed_ts || 0);
+    });
+  const hasCatFilters = impF !== "all" || sentF !== "all";
+  const toggleExpand = (id: string) => setOpenIds((prev) => ({ ...prev, [id]: !prev[id] }));
 
   return (
     <main className="view on">
@@ -573,80 +606,306 @@ export function NewsView() {
       )}
 
       <div className="grid-eval">
-        <section className="pnl" style={{ height: 500, display: "flex", flexDirection: "column" }}>
-          <div className="ph" style={{ flex: "none" }}><PhIcon code="CAT" /><span className="ph-title">{modelLabel} event catalysts</span><span className="ph-r">{forecasts.length ? `${forecasts.length} analyzed · injected into 4h context` : "awaiting headlines"}<ExpandBtn /></span></div>
+        <section className="pnl cat-panel" style={{ height: 540, display: "flex", flexDirection: "column" }}>
+          <div className="ph" style={{ flex: "none" }}>
+            <PhIcon code="CAT" />
+            <span className="ph-title">{modelLabel} event catalysts</span>
+            <span className="ph-r">
+              {forecasts.length ? `${visibleForecasts.length}${hasCatFilters ? ` of ${forecasts.length}` : ""} analyzed · 4h context` : "awaiting headlines"}
+              <ExpandBtn />
+            </span>
+          </div>
+
+          {forecasts.length > 0 && (
+            <div className="cat-toolbar" role="toolbar" aria-label="Filter catalysts">
+              <div className="cat-seg" role="group" aria-label="Filter by impact">
+                {(["all", "high", "medium", "low"] as const).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={`cat-seg-btn${impF === v ? " is-on" : ""}${v === "high" ? " t-dn" : v === "medium" ? " t-warn" : ""}`}
+                    onClick={() => setImpF(v)}
+                    aria-pressed={impF === v}
+                  >
+                    {v === "all" ? "All" : v === "medium" ? "Med" : v[0].toUpperCase() + v.slice(1)}
+                    {v !== "all" && <span className="cat-seg-n mono">{impCounts[v]}</span>}
+                  </button>
+                ))}
+              </div>
+              <div className="cat-seg" role="group" aria-label="Filter by sentiment">
+                {(["all", "bullish", "bearish", "mixed"] as const).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={`cat-seg-btn${sentF === v ? " is-on" : ""}${v === "bullish" ? " t-up" : v === "bearish" ? " t-dn" : v === "mixed" ? " t-warn" : ""}`}
+                    onClick={() => setSentF(v)}
+                    aria-pressed={sentF === v}
+                  >
+                    {v === "all" ? "Any" : v === "bullish" ? "Bull" : v === "bearish" ? "Bear" : "Mixed"}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="cat-sort-btn"
+                onClick={() => setSortBy((s) => (s === "time" ? "impact" : "time"))}
+                data-tip="Toggle sort order between newest and highest impact"
+              >
+                <ArrowDownUp size={11} strokeWidth={1.8} aria-hidden="true" />
+                <span>{sortBy === "time" ? "Newest" : "Impact"}</span>
+              </button>
+            </div>
+          )}
+
           <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
-            {forecasts.length ? (
-              <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
-                <table className="t">
-                  <thead><tr><th>Time</th><th>Impact</th><th>Sentiment</th><th>Horizon</th><th>Affected</th><th>Headline &amp; implication</th></tr></thead>
-                  <tbody>
-                    {forecasts.slice(0, 25).map((f: any) => (
-                      <tr key={f.id}>
-                        <td className="muted">{f.published_ts ? dt(f.published_ts) : dt(f.analyzed_ts)}</td>
-                        <td><span className={`tag ${impTag(f.impact)}`}>{f.impact}</span></td>
-                        <td><span className={`tag ${sentTag(f.sentiment)}`}>{f.sentiment}</span></td>
-                        <td className="r">{f.horizon_min}m</td>
-                        <td>
-                          {(f.affected_symbols || []).map((a: any) => (
-                            <span
-                              key={a.symbol}
-                              className={`tag ${sentTag(a.direction)} mr-1_5 cursor-pointer`}
-                              onClick={() => setSymF(symF === a.symbol ? "" : a.symbol)}
-                            >
-                              <Sym symbol={a.symbol} size={11} /> {Math.round((a.confidence || 0) * 100)}%
-                            </span>
-                          ))}
-                        </td>
-                        <td className="wrap">
-                          <div>{f.title}</div>
-                          <div className="muted">{f.summary}</div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            {visibleForecasts.length ? (
+              <div className="cat-list scroll">
+                {visibleForecasts.slice(0, 30).map((f: any) => {
+                  const linked = headlineById.get(f.id);
+                  const href = safeHref(linked?.link || f.link);
+                  const ts = f.published_ts || f.analyzed_ts;
+                  const summary = String(f.summary || "").trim();
+                  const longSum = summary.length > 145;
+                  const isOpen = Boolean(openIds[f.id]);
+                  const sent = String(f.sentiment || "neutral").toLowerCase();
+                  const imp = String(f.impact || "low").toLowerCase();
+                  const impClass = imp === "high" ? "dn" : imp === "medium" ? "amb" : "cat-teal";
+                  const SentIcon = sent === "bullish" ? TrendingUp : sent === "bearish" ? TrendingDown : Minus;
+
+                  return (
+                    <article key={f.id} className="cat-item">
+                      <div className="cat-meta">
+                        <span className={`cat-sent ${dirTone(sent)}`}>
+                          <SentIcon size={12} strokeWidth={2} aria-hidden="true" />
+                          <span>{sent[0].toUpperCase() + sent.slice(1)}</span>
+                        </span>
+                        <span className="cat-sep" aria-hidden="true">·</span>
+                        <span className={`cat-imp ${impClass}`}>
+                          {imp === "high" ? "High impact" : imp === "medium" ? "Med impact" : "Low impact"}
+                        </span>
+                        {f.horizon_min != null && (
+                          <>
+                            <span className="cat-sep" aria-hidden="true">·</span>
+                            <span className="mono muted">{fmtHorizon(Number(f.horizon_min))}</span>
+                          </>
+                        )}
+                        {linked?.source && (
+                          <>
+                            <span className="cat-sep" aria-hidden="true">·</span>
+                            <span className="cat-src">{linked.source}</span>
+                          </>
+                        )}
+                        <time className="cat-time mono muted">{ts ? dt(ts) : "—"}</time>
+                      </div>
+
+                      <h4 className="cat-title">
+                        {href ? (
+                          <a href={href} target="_blank" rel="noopener noreferrer" className="cat-link">
+                            <span>{f.title}</span>
+                            <ExternalLink size={11} strokeWidth={1.8} className="cat-ext" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          f.title
+                        )}
+                      </h4>
+
+                      {summary && (
+                        <div className="cat-sum-wrap">
+                          <p className={`cat-sum${!isOpen && longSum ? " is-clamped" : ""}`}>{summary}</p>
+                          {longSum && (
+                            <button type="button" className="cat-more-btn" onClick={() => toggleExpand(f.id)}>
+                              {isOpen ? "Show less" : "Read more"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {Array.isArray(f.affected_symbols) && f.affected_symbols.length > 0 && (
+                        <div className="cat-assets">
+                          {f.affected_symbols.map((a: any) => {
+                            const active = symF === a.symbol;
+                            return (
+                              <button
+                                key={a.symbol}
+                                type="button"
+                                className={`cat-asset${active ? " is-on" : ""}`}
+                                onClick={() => setSymF(active ? "" : a.symbol)}
+                                data-tip={`Filter news by ${short(a.symbol)} (${a.direction || "neutral"}, ${Math.round((a.confidence || 0) * 100)}% conf)`}
+                              >
+                                <Sym symbol={a.symbol} size={12} />
+                                <span className={`cat-asset-d mono ${dirTone(String(a.direction || ""))}`}>
+                                  {dirArrow(String(a.direction || ""))}
+                                </span>
+                                <span className="cat-asset-c mono">{Math.round((a.confidence || 0) * 100)}%</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : forecasts.length > 0 && hasCatFilters ? (
+              <div className="cat-empty">
+                <p>No catalysts match the selected impact or sentiment filters.</p>
+                <button type="button" className="btn" onClick={() => { setImpF("all"); setSentF("all"); }}>
+                  Clear filters
+                </button>
               </div>
             ) : (
-              <div className="empty">{symF ? `No analyzed catalysts for ${short(symF)}.` : "No analyzed headlines yet — click Analyze headlines or wait for incoming RSS items."}</div>
+              <div className="cat-empty">
+                <p>{symF ? `No analyzed catalysts for ${short(symF)}.` : "No analyzed headlines yet. Score incoming RSS items to surface market-moving catalysts."}</p>
+                {!symF && configured && (
+                  <button type="button" className="btn primary" disabled={busy} onClick={analyze}>
+                    <Sparkles size={13} strokeWidth={1.7} aria-hidden="true" />
+                    {busy ? "Analyzing…" : "Analyze headlines"}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </section>
-        <section className="pnl" style={{ height: 500, display: "flex", flexDirection: "column" }}>
-          <div className="ph" style={{ flex: "none" }}><PhIcon code="TOP" /><span className="ph-title">Headlines</span><span className="ph-r">{headlines.length ? `${headlines.length} items` : "empty"}<ExpandBtn /></span></div>
+        <section className="pnl cat-panel" style={{ height: 540, display: "flex", flexDirection: "column" }}>
+          <div className="ph" style={{ flex: "none" }}>
+            <PhIcon code="TOP" />
+            <span className="ph-title">Headlines</span>
+            <span className="ph-r">
+              {headlines.length ? `${visibleHeadlines.length}${hasHlFilters ? ` of ${headlines.length}` : ""} items` : "empty"}
+              <ExpandBtn />
+            </span>
+          </div>
+
+          {headlines.length > 0 && (
+            <div className="cat-toolbar" role="toolbar" aria-label="Filter headlines">
+              <div className="cat-seg" role="group" aria-label="Filter headline scope">
+                <button
+                  type="button"
+                  className={`cat-seg-btn${hlFilter === "all" ? " is-on" : ""}`}
+                  onClick={() => setHlFilter("all")}
+                  aria-pressed={hlFilter === "all"}
+                >
+                  All <span className="cat-seg-n mono">{headlines.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`cat-seg-btn${hlFilter === "rated" ? " is-on" : ""}`}
+                  onClick={() => setHlFilter("rated")}
+                  aria-pressed={hlFilter === "rated"}
+                >
+                  Rated <span className="cat-seg-n mono">{ratedHeadlineCount}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`cat-seg-btn${hlFilter === "macro" ? " is-on t-warn" : ""}`}
+                  onClick={() => setHlFilter("macro")}
+                  aria-pressed={hlFilter === "macro"}
+                >
+                  Macro <span className="cat-seg-n mono">{macroHeadlineCount}</span>
+                </button>
+              </div>
+              <div className="hl-search">
+                <Search size={12} strokeWidth={1.8} className="hl-search-ic" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={hlQuery}
+                  onChange={(e) => setHlQuery(e.target.value)}
+                  placeholder="Filter title or source…"
+                  aria-label="Filter headlines"
+                />
+                {hlQuery && (
+                  <button type="button" className="hl-search-clr" onClick={() => setHlQuery("")} aria-label="Clear headline search">
+                    <X size={11} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
-            {headlines.length ? (
-              <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
-                <table className="t"><tbody>
-                  {headlines.map((h: any) => {
-                    const href = safeHref(h.link);
-                    const fc = byId.get(h.id);
-                    return (
-                      <tr key={h.id}>
-                        <td className="muted">{h.published_ts ? dt(h.published_ts) : ""}</td>
-                        <td className="amb">{h.source}</td>
-                        <td className="wrap">
-                          {fc && <span className={`tag ${sentTag(fc.sentiment)} mr-1_5`}>{fc.impact} · {fc.sentiment}</span>}
-                          {href ? <a href={href} target="_blank" rel="noopener noreferrer" style={{ color: "var(--text)" }}>{h.title}</a> : h.title}{" "}
-                          {h.symbols.map((s: string) => (
-                            <span
-                              key={s}
-                              className="tag flat"
-                              style={{ cursor: "pointer", marginRight: 3 }}
-                              onClick={() => setSymF(symF === s ? "" : s)}
-                            >
-                              <Sym symbol={s} size={12} />
+            {visibleHeadlines.length ? (
+              <div className="cat-list scroll">
+                {visibleHeadlines.map((h: any) => {
+                  const href = safeHref(h.link);
+                  const fc = byId.get(h.id);
+                  const fcSent = fc ? String(fc.sentiment || "neutral").toLowerCase() : "";
+                  const fcImp = fc ? String(fc.impact || "low").toLowerCase() : "";
+                  const symsList: string[] = Array.isArray(h.symbols) ? h.symbols : [];
+                  return (
+                    <article key={h.id} className="hl-item">
+                      <div className="cat-meta">
+                        <span className="cat-src">{h.source || "Feed"}</span>
+                        {fc && (
+                          <>
+                            <span className="cat-sep" aria-hidden="true">·</span>
+                            <span className={`cat-imp ${fcImp === "high" ? "dn" : fcImp === "medium" ? "amb" : "cat-teal"}`}>
+                              {fcImp === "high" ? "High" : fcImp === "medium" ? "Med" : "Low"}
                             </span>
-                          ))}
-                          {h.market_wide && <> <span className="tag amb">market-wide</span></>}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody></table>
+                            <span className="cat-sep" aria-hidden="true">·</span>
+                            <span className={`cat-sent ${dirTone(fcSent)}`}>
+                              {fcSent[0].toUpperCase() + fcSent.slice(1)}
+                            </span>
+                          </>
+                        )}
+                        {h.market_wide && (
+                          <>
+                            <span className="cat-sep" aria-hidden="true">·</span>
+                            <span className="hl-macro">Market-wide</span>
+                          </>
+                        )}
+                        <time className="cat-time mono muted">{h.published_ts ? dt(h.published_ts) : "—"}</time>
+                      </div>
+
+                      <h4 className="hl-title">
+                        {href ? (
+                          <a href={href} target="_blank" rel="noopener noreferrer" className="cat-link">
+                            <span>{h.title}</span>
+                            <ExternalLink size={11} strokeWidth={1.8} className="cat-ext" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          h.title
+                        )}
+                      </h4>
+
+                      {symsList.length > 0 && (
+                        <div className="cat-assets">
+                          {symsList.map((s) => {
+                            const active = symF === s;
+                            return (
+                              <button
+                                key={s}
+                                type="button"
+                                className={`cat-asset${active ? " is-on" : ""}`}
+                                onClick={() => setSymF(active ? "" : s)}
+                                data-tip={`Filter news by ${short(s)}`}
+                              >
+                                <Sym symbol={s} size={12} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : headlines.length > 0 && hasHlFilters ? (
+              <div className="cat-empty">
+                <p>No headlines match the current filter or search.</p>
+                <button type="button" className="btn" onClick={() => { setHlFilter("all"); setHlQuery(""); }}>
+                  Clear filters
+                </button>
               </div>
             ) : (
-              <div className="empty">{symF ? `No headlines mentioning ${short(symF)}.` : "No RSS headlines loaded yet — click Refresh or wait for the feed poll."}</div>
+              <div className="cat-empty">
+                <p>{symF ? `No headlines mentioning ${short(symF)}.` : "No RSS headlines loaded yet. Refresh to pull the latest market feeds."}</p>
+                {!symF && (
+                  <button type="button" className="btn" onClick={() => loadNews().catch(() => {})}>
+                    <RefreshCw size={13} strokeWidth={1.7} aria-hidden="true" />
+                    Refresh feeds
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </section>

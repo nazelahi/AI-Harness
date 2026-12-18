@@ -451,9 +451,9 @@ function CurrentCandle({ bar, pd }: { bar: Bar; pd: number }) {
       <div className={up ? "up" : "pu"}>{chg >= 0 ? "+" : ""}{chg.toFixed(2)}% from its open</div>
       <div className="ns-cur-b">
         <svg width="40" height="180" viewBox="0 0 40 180" aria-hidden="true">
-          <line x1="20" x2="20" y1={y(hi)} y2={y(lo)} stroke="#eee8d5" strokeWidth="1.2" />
+          <line x1="20" x2="20" y1={y(hi)} y2={y(lo)} stroke="var(--text)" strokeWidth="1.2" />
           <rect x="8" width="24" y={Math.min(y(bar.open), y(bar.close))} height={Math.max(2, Math.abs(y(bar.open) - y(bar.close)))}
-            fill={up ? "#2ee0a5" : "#7cb8f0"} />
+            fill={up ? "var(--up)" : "var(--info)"} />
         </svg>
         <div className="ns-cur-l">
           <span style={{ top: y(up ? bar.close : bar.open) }}>– {up ? "C" : "O"} {fx(up ? bar.close : bar.open, pd)}</span>

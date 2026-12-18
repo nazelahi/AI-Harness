@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { refreshAuthStatus } from "@/lib/api";
-import { connectSocket, loadDecisions, loadMarket, loadMonitor, loadNews, loadOverview, loadPerf } from "@/lib/data";
+import { connectSocket, loadDecisions, loadMarket, loadMonitor, loadNeuralCoreSnapshot, loadNews, loadOverview, loadPerf } from "@/lib/data";
 import { setState, useStore } from "@/lib/store";
 import { Alerts, AppHeader, ControlBar, StatusLine } from "./TopBar";
 import { AuthGate } from "./AuthGate";
@@ -70,7 +70,7 @@ export default function Terminal() {
         return;
       }
       if (cancelled) return;
-      await Promise.all([loadMonitor(), loadMarket(), loadDecisions(), loadPerf(), loadNews()].map((p) => p.catch(() => {})));
+      await Promise.all([loadMonitor(), loadMarket(), loadDecisions(), loadPerf(), loadNews(), loadNeuralCoreSnapshot()].map((p) => p.catch(() => {})));
       if (cancelled) return;
       stop = [
         connectSocket(),

@@ -2,6 +2,7 @@
 // Tiny external store. High-frequency data (ticks, book) lives in its own slices so a tick
 // re-renders only the components that read that slice, not the whole terminal.
 import { useMemo, useSyncExternalStore } from "react";
+import { INITIAL_NEURAL_CORE_STATE, type NeuralCoreClientState } from "./neuralCore";
 
 export type Tick = { last?: string; mark?: string; bid?: string; ask?: string; testnet_last?: string; pct24h?: number | null; ts: number };
 export type Book = { symbol: string; bids: [number, number][]; asks: [number, number][]; ts: number };
@@ -42,6 +43,7 @@ export type State = {
   asking: string | null;
   panelCustomized: boolean;
   rev: { trades: number; events: number; eval: number; diagnostics: number };
+  neuralCore: NeuralCoreClientState;
 };
 
 let state: State = {
@@ -52,6 +54,7 @@ let state: State = {
   socket: { connected: false, lastMsg: 0, latencyMs: null, msgs: 0 }, modal: null, cmdHint: null, asking: null,
   panelCustomized: false,
   rev: { trades: 0, events: 0, eval: 0, diagnostics: 0 },
+  neuralCore: INITIAL_NEURAL_CORE_STATE,
 };
 const listeners = new Set<() => void>();
 

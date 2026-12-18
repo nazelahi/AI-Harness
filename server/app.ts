@@ -1151,6 +1151,12 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     });
   });
 
+  app.get("/api/neural-core/snapshot", (req, res) => {
+    const rawSym = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const sym = rawSym && SYMBOL_RE.test(rawSym) ? rawSym : null;
+    res.json(engine.getNeuralCoreSnapshot(sym));
+  });
+
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "unknown API route" });
   });

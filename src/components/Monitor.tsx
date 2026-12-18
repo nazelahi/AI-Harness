@@ -6,6 +6,7 @@ import { setState, openConfirm, safeHref, showNotice, useModelLabel, useStore, u
 import { age, cssVar, decimalsOf, dt, fx, hhmm, hhmmss, isNum, px, sg, short, TFL, ud, usd } from "@/lib/format";
 import { IndicatorsMenu, PerfPanel, PriceChart } from "./Charts";
 import { ChartTypeSwitch } from "./CaliTerrain";
+import { NeuralCorePanel } from "./NeuralCore";
 import { ask, setPosCap, useNow } from "./TopBar";
 import { baseOf, CoinLogo, ExpandBtn, ModelLogo, Ph, PhIcon, Seg, Sym } from "./ui";
 import { COIN_LOGOS } from "@/lib/coins";
@@ -163,6 +164,7 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
 
   return (
     <main className="view on" style={hidden ? { display: "none" } : undefined}>
+      <NeuralCorePanel hidden={hidden} />
       <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}`}>
         <section {...dragPanelProps("mon", "a-mon")}>
           <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>
@@ -259,7 +261,9 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
               >
                 {logCollapsed ? <ChevronUp size={15} strokeWidth={1.8} /> : <ChevronDown size={15} strokeWidth={1.8} />}
               </button>
-              <ExpandBtn />
+              <span className="inline-flex" onClickCapture={() => { if (logCollapsed) setLogCollapsed(false); }}>
+                <ExpandBtn />
+              </span>
             </span>
           </div>
           {!logCollapsed && (
@@ -1846,6 +1850,7 @@ function Blotter() {
       <tbody>
         {rows.map((d) => {
           const l = d.label;
+          const reason = d.reason || d.error_msg || "";
           return (
             <tr key={d.id} className={`click ${d.symbol === symbol ? "sel" : ""}`} onClick={() => openDecision(d.id)}>
               <td className="muted">{dt(d.ts)}</td><td className="sym"><Sym symbol={d.symbol} size={14} /></td>
@@ -1854,7 +1859,7 @@ function Blotter() {
               <td className={`r ${ud(d.ev_long_r)}`}>{sg(d.ev_long_r, 3)}</td><td className={`r ${ud(d.ev_short_r)}`}>{sg(d.ev_short_r, 3)}</td>
               <td className="r">{fx(d.setup_quality, 2)}</td><td className="r">{fx(d.sl_bp / 100, 2)}/{fx(d.tp_bp / 100, 2)}</td><td className="r">{fx(d.latency_ms, 0)}</td>
               <td>{l && !l.unlabelable ? <>L {l.long.outcome.replace("_first", "").toUpperCase()} · S {l.short.outcome.replace("_first", "").toUpperCase()} · <span className={ud(l.return_pct)}>{sg(l.return_pct, 2, "%")}</span></> : <span className="muted">pending, scored after {horizon}m</span>}</td>
-              <td className="muted wrap">{d.reason || d.error_msg || ""}</td>
+              <td className="muted blt-reason" title={reason}>{reason}</td>
             </tr>
           );
         })}

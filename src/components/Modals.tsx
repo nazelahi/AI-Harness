@@ -4,6 +4,7 @@ import { api, post } from "@/lib/api";
 import { loadMarket, loadMonitor, loadOverview, loadPerf, selectTf } from "@/lib/data";
 import { setState, useStore, useVenue } from "@/lib/store";
 import { age, dt, fx, hrs, sg, short, ud, usd } from "@/lib/format";
+import { buildInspectorFromDecision } from "@/lib/neuralCore";
 import { PhIcon, Sym } from "./ui";
 import { StrategyModal } from "./StrategyModal";
 import { ConfigModal } from "./ConfigModal";
@@ -153,17 +154,68 @@ function NoticeModal({ d }: { d: { title: string; message: string; tone?: "ok" |
 }
 
 function DecisionModal({ d }: { d: any }) {
+  const v = buildInspectorFromDecision(d);
   return (
     <Dialog>
-      <div className="ph"><PhIcon code="DEC" />Decision #{d.id} · {d.symbol} · {dt(d.ts)}</div>
-      <p>question set {d.qset_version} · {fx(d.latency_ms, 0)} ms · {d.request_bytes ?? "—"} bytes · attempts {d.attempts ?? "—"} · request_id {d.request_id || "—"}</p>
-      {d.issues_json?.length > 0 && <p className="dn">Contract issues: {d.issues_json.join("; ")}</p>}
-      <div className="mgrid">
-        <div><h3>State sent</h3><J x={d.state_json} /></div>
-        <div><h3>Raw answers</h3><J x={d.answers_json} /><h3>Usage · model metadata</h3><J x={{ usage: d.usage_json, meta: d.model_meta_json }} /></div>
-        <div><h3>Policy decision</h3><J x={d.decision_json} /><h3>Realised label</h3><J x={d.label_json || "pending"} /></div>
-        <div><h3>Questions</h3><J x={d.questions_json} />{d.probes?.length > 0 && <><h3>Probes</h3><J x={d.probes} /></>}</div>
+      <div className="ph"><PhIcon code="DEC" />Signal Detail Inspector · #{v.decisionId} · {v.symbol} · {dt(v.ts)}</div>
+      <div className="nc-insp-grid">
+        <div className="nc-insp-col">
+          <h4>Decision &amp; Provider</h4>
+          <dl className="nc-insp-dl">
+            <div><dt>Action</dt><dd className={`mono ${v.action === "long" ? "up" : v.action === "short" ? "dn" : "muted"}`}>{v.action.toUpperCase()}</dd></div>
+            <div><dt>Provider</dt><dd className="mono">{v.provider}{v.model ? ` (${v.model})` : ""}</dd></div>
+            <div><dt>Fallback</dt><dd className="mono">{v.fallbackOccurred ? `Yes: ${v.fallbackReason || "fallback"}` : "No"}</dd></div>
+            <div><dt>Latency</dt><dd className="mono">{v.latencyMs != null ? `${Math.round(v.latencyMs)} ms` : "—"}</dd></div>
+            <div><dt>Consensus</dt><dd className="mono">{v.consensusPerformed ? "Executed" : "Not executed (single-provider)"}</dd></div>
+          </dl>
+        </div>
+        <div className="nc-insp-col">
+          <h4>Forecast Integrity</h4>
+          <dl className="nc-insp-dl">
+            <div><dt>State</dt><dd className={`mono ${v.integrityState === "VALID" ? "nc-txt-teal" : v.integrityState === "CAUTION" ? "nc-txt-warn" : v.integrityState ? "dn" : "muted"}`}>{v.integrityState || "Not recorded"}</dd></div>
+            <div><dt>Coherence</dt><dd className="mono">{v.coherence != null ? fx(v.coherence, 3) : "—"}</dd></div>
+            <div><dt>Flags</dt><dd className="mono">{v.coherenceFlags.length ? v.coherenceFlags.join(", ") : "None"}</dd></div>
+            <div><dt>Warnings</dt><dd className="mono">{v.integrityWarnings.length ? v.integrityWarnings.join("; ") : "None"}</dd></div>
+            <div><dt>Rejections</dt><dd className="mono dn">{v.integrityReasons.length ? v.integrityReasons.join("; ") : "None"}</dd></div>
+          </dl>
+        </div>
+        <div className="nc-insp-col">
+          <h4>Quant EV &amp; Costs</h4>
+          <dl className="nc-insp-dl">
+            <div><dt>EV Long</dt><dd className={`mono ${ud(v.evLongR)}`}>{sg(v.evLongR, 3)}R</dd></div>
+            <div><dt>EV Short</dt><dd className={`mono ${ud(v.evShortR)}`}>{sg(v.evShortR, 3)}R</dd></div>
+            <div><dt>Req. Edge</dt><dd className="mono">{v.requiredEdgeR != null ? `${fx(v.requiredEdgeR, 2)}R` : "—"}</dd></div>
+            <div><dt>Costs (T/S/Tm)</dt><dd className="mono">{v.targetCostBp != null ? `${fx(v.targetCostBp, 1)} / ${fx(v.stopCostBp, 1)} / ${fx(v.timeCostBp, 1)} bp` : "—"}</dd></div>
+            <div><dt>Spread</dt><dd className="mono">{v.spreadBp != null ? `${fx(v.spreadBp, 2)} bp` : "—"}</dd></div>
+          </dl>
+        </div>
+        <div className="nc-insp-col">
+          <h4>Features &amp; Outcome</h4>
+          <dl className="nc-insp-dl">
+            <div><dt>Regime</dt><dd className="mono">{v.regime || "—"}</dd></div>
+            <div><dt>Events</dt><dd className="mono">{v.events.length ? v.events.join(", ") : "None"}</dd></div>
+            <div><dt>Flow Score</dt><dd className="mono">{v.flowScore != null ? sg(v.flowScore, 2) : "—"}</dd></div>
+            <div><dt>P(up) cal/raw</dt><dd className="mono">{v.pUp != null ? `${(v.pUp * 100).toFixed(1)}%` : "—"} / {v.pUpRaw != null ? `${(v.pUpRaw * 100).toFixed(1)}%` : "—"}</dd></div>
+            <div><dt>Setup Quality</dt><dd className="mono">{v.setupQuality != null ? `${fx(v.setupQuality, 2)} / 4` : "—"}</dd></div>
+          </dl>
+        </div>
       </div>
+      {(v.reason || v.errorMsg) && (
+        <p className={v.errorMsg ? "dn" : "muted"} style={{ marginTop: 4 }}>
+          {v.errorMsg ? `Error: ${v.errorMsg}` : `Reason / gates: ${v.reason}`}
+        </p>
+      )}
+      {d.issues_json?.length > 0 && <p className="dn">Contract issues: {d.issues_json.join("; ")}</p>}
+      <details style={{ margin: "8px 18px 0" }}>
+        <summary className="muted" style={{ fontSize: 12 }}>Raw persisted payloads (state, answers, policy, label, probes)</summary>
+        <p style={{ margin: "8px 0" }}>question set {d.qset_version} · {fx(d.latency_ms, 0)} ms · {d.request_bytes ?? "—"} bytes · attempts {d.attempts ?? "—"} · request_id {d.request_id || "—"}</p>
+        <div className="mgrid" style={{ marginLeft: 0, marginRight: 0 }}>
+          <div><h3>State sent</h3><J x={d.state_json} /></div>
+          <div><h3>Raw answers</h3><J x={d.answers_json} /><h3>Usage · model metadata</h3><J x={{ usage: d.usage_json, meta: d.model_meta_json }} /></div>
+          <div><h3>Policy decision</h3><J x={d.decision_json} /><h3>Realised label</h3><J x={d.label_json || "pending"} /></div>
+          <div><h3>Questions</h3><J x={d.questions_json} />{d.probes?.length > 0 && <><h3>Probes</h3><J x={d.probes} /></>}</div>
+        </div>
+      </details>
     </Dialog>
   );
 }

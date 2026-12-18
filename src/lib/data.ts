@@ -2,6 +2,7 @@
 // Loaders (REST, for slow-changing data) and the live socket (/ws, for everything that moves).
 import { api, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
+import { applyNeuralCoreEvent, applyNeuralCoreSnapshot, type NeuralCoreSnapshot } from "./neuralCore";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
 
 const CHART_TFS = new Set(["1", "5", "15", "60", "240"]);
@@ -64,11 +65,19 @@ export async function loadNews() {
   if (!news || typeof news !== "object") return;
   setState({ news });
 }
+export async function loadNeuralCoreSnapshot(symbol?: string | null) {
+  const sym = symbol ?? getState().symbol;
+  const qs = sym ? `?symbol=${encodeURIComponent(sym)}` : "";
+  const snap = await api<NeuralCoreSnapshot>(`/api/neural-core/snapshot${qs}`);
+  if (!snap || typeof snap !== "object" || !Array.isArray(snap.events)) return;
+  setState((s) => ({ neuralCore: applyNeuralCoreSnapshot(s.neuralCore, snap) }));
+}
 
 export function selectSymbol(symbol: string) {
   setState({ symbol, mkt: null });
   sendWatch();
   loadMarket().catch((e: any) => setState({ apiError: String(e?.message || e) }));
+  loadNeuralCoreSnapshot(symbol).catch(() => {});
   clearReadings();
   if (currentChartType() !== "candles") loadReadings().catch(() => {});
 }
@@ -115,6 +124,7 @@ export function connectSocket() {
       retry = 500;
       setState((s) => ({ socket: { ...s.socket, connected: true } }));
       sendWatch();
+      loadNeuralCoreSnapshot().catch(() => {});
     };
     sock.onmessage = (e) => {
       if (closed) return;
@@ -174,10 +184,16 @@ export function connectSocket() {
         }
         setState((s) => ({ rev: { ...s.rev, events: s.rev.events + 1 } }));
       } else if (kind === "diagnostic") setState((s) => ({ rev: { ...s.rev, diagnostics: s.rev.diagnostics + 1 } }));
+      else if (kind === "neural_core" && msg.data) {
+        setState((s) => ({ neuralCore: applyNeuralCoreEvent(s.neuralCore, msg.data) }));
+      }
     };
     sock.onclose = (ev) => {
       if (ws === sock) ws = null;
-      setState((s) => ({ socket: { ...s.socket, connected: false } }));
+      setState((s) => ({
+        socket: { ...s.socket, connected: false },
+        neuralCore: { ...s.neuralCore, connected: false },
+      }));
       if (closed) return;
       if (ev.code === 4401) {
         setState((s) => ({ auth: { ...s.auth, checked: true, requiresAuth: true, authenticated: false } }));

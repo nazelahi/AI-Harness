@@ -237,7 +237,7 @@ export function SymbolForestPanel({ v }: { v: any }) {
                     <line x1={x(c1)} x2={x(c1)} y1={cy - 4} y2={cy + 4} stroke={tone} strokeWidth={1.6} />
                   </>
                 )}
-                {sk !== null && <circle cx={x(sk)} cy={cy} r={4} fill={tone} stroke="#002b36" strokeWidth={1.5} />}
+                {sk !== null && <circle cx={x(sk)} cy={cy} r={4} fill={tone} stroke="var(--svg-cutout)" strokeWidth={1.5} />}
               </g>
             );
           })}
@@ -603,7 +603,7 @@ export function ValidExecVisual({ ex }: { ex: any }) {
               <path d={path} fill="none" stroke={last >= 0 ? "var(--up)" : "var(--down)"} strokeWidth={2} />
               {pts.map((p, i) => (
                 <g key={p.label} data-tip={i === 0 ? "Entry reference (0bp)" : `${p.label} markout: ${sg(p.val, 2)}bp (n=${(p as any).n})`}>
-                  <circle cx={x(i)} cy={y(p.val)} r={3.8} fill={p.val >= 0 ? "var(--up)" : "var(--down)"} stroke="#002b36" strokeWidth={1.5} />
+                  <circle cx={x(i)} cy={y(p.val)} r={3.8} fill={p.val >= 0 ? "var(--up)" : "var(--down)"} stroke="var(--svg-cutout)" strokeWidth={1.5} />
                   <text x={x(i)} y={H - 5} textAnchor="middle">{p.label}</text>
                 </g>
               ))}

@@ -197,88 +197,88 @@ function ArchitectureDiagram() {
       <svg viewBox="0 0 760 176" width="100%" className="info-svg" role="img" aria-label="End to end trading loop diagram">
         <defs>
           <linearGradient id="gTeal" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="rgba(45,212,191,0.28)" />
-            <stop offset="100%" stopColor="rgba(2,32,41,0.85)" />
+            <stop offset="0%" stopColor="var(--accent-soft)" />
+            <stop offset="100%" stopColor="var(--surface-card)" />
           </linearGradient>
           <linearGradient id="gUp" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="rgba(46,224,165,0.26)" />
-            <stop offset="100%" stopColor="rgba(2,32,41,0.85)" />
+            <stop offset="0%" stopColor="var(--up-bg)" />
+            <stop offset="100%" stopColor="var(--surface-card)" />
           </linearGradient>
           <linearGradient id="gWarn" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="rgba(217,164,38,0.25)" />
-            <stop offset="100%" stopColor="rgba(2,32,41,0.85)" />
+            <stop offset="0%" stopColor="rgba(217,164,38,0.18)" />
+            <stop offset="100%" stopColor="var(--surface-card)" />
           </linearGradient>
           <marker id="arrTeal" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-            <polygon points="0 0, 7 3.5, 0 7" fill="#2dd4bf" />
+            <polygon points="0 0, 7 3.5, 0 7" fill="var(--accent-hi)" />
           </marker>
           <marker id="arrUp" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-            <polygon points="0 0, 7 3.5, 0 7" fill="#2ee0a5" />
+            <polygon points="0 0, 7 3.5, 0 7" fill="var(--up)" />
           </marker>
         </defs>
 
         {/* Stage 1 */}
-        <rect x="8" y="22" width="154" height="106" rx="12" fill="url(#gTeal)" stroke="rgba(45,212,191,0.48)" strokeWidth="1.3" />
-        <text x="22" y="42" fill="#2dd4bf" fontWeight="700" fontSize="10">1 · MARKET STREAM</text>
-        <text x="22" y="61" fill="#eee8d5" fontWeight="700" fontSize="12.5">Binance Live Feed</text>
-        <line x1="30" y1="78" x2="30" y2="110" stroke="#2ee0a5" strokeWidth="1.4" />
-        <rect x="26" y="85" width="8" height="16" rx="2" fill="#2ee0a5" />
-        <line x1="46" y1="74" x2="46" y2="106" stroke="#f46b65" strokeWidth="1.4" />
-        <rect x="42" y="80" width="8" height="15" rx="2" fill="#f46b65" />
-        <line x1="62" y1="70" x2="62" y2="102" stroke="#2ee0a5" strokeWidth="1.4" />
-        <rect x="58" y="75" width="8" height="18" rx="2" fill="#2ee0a5" />
-        <text x="82" y="88" fill="#9bb6bc" fontSize="9.5">Candles</text>
-        <text x="82" y="101" fill="#9bb6bc" fontSize="9.5">Orderbook</text>
-        <text x="82" y="114" fill="#9bb6bc" fontSize="9.5">Flow &amp; News</text>
+        <rect x="8" y="22" width="154" height="106" rx="12" fill="url(#gTeal)" stroke="var(--line-hi)" strokeWidth="1.3" />
+        <text x="22" y="42" fill="var(--accent-hi)" fontWeight="700" fontSize="10">1 · MARKET STREAM</text>
+        <text x="22" y="61" fill="var(--text)" fontWeight="700" fontSize="12.5">Binance Live Feed</text>
+        <line x1="30" y1="78" x2="30" y2="110" stroke="var(--up)" strokeWidth="1.4" />
+        <rect x="26" y="85" width="8" height="16" rx="2" fill="var(--up)" />
+        <line x1="46" y1="74" x2="46" y2="106" stroke="var(--down)" strokeWidth="1.4" />
+        <rect x="42" y="80" width="8" height="15" rx="2" fill="var(--down)" />
+        <line x1="62" y1="70" x2="62" y2="102" stroke="var(--up)" strokeWidth="1.4" />
+        <rect x="58" y="75" width="8" height="18" rx="2" fill="var(--up)" />
+        <text x="82" y="88" fill="var(--muted)" fontSize="9.5">Candles</text>
+        <text x="82" y="101" fill="var(--muted)" fontSize="9.5">Orderbook</text>
+        <text x="82" y="114" fill="var(--muted)" fontSize="9.5">Flow &amp; News</text>
 
-        <line x1="164" y1="75" x2="194" y2="75" stroke="#2dd4bf" strokeWidth="2" markerEnd="url(#arrTeal)" />
+        <line x1="164" y1="75" x2="194" y2="75" stroke="var(--accent-hi)" strokeWidth="2" markerEnd="url(#arrTeal)" />
 
         {/* Stage 2 */}
-        <rect x="198" y="22" width="160" height="106" rx="12" fill="url(#gTeal)" stroke="rgba(45,212,191,0.48)" strokeWidth="1.3" />
-        <text x="212" y="42" fill="#2dd4bf" fontWeight="700" fontSize="10">2 · AI FORECAST</text>
-        <text x="212" y="61" fill="#eee8d5" fontWeight="700" fontSize="12.5">Signal Scoring</text>
-        <rect x="212" y="74" width="42" height="20" rx="5" fill="rgba(46,224,165,0.22)" stroke="#2ee0a5" />
-        <text x="233" y="87" textAnchor="middle" fill="#6ee7b7" fontWeight="700" fontSize="9.5">LONG</text>
-        <rect x="259" y="74" width="44" height="20" rx="5" fill="rgba(244,107,101,0.22)" stroke="#f46b65" />
-        <text x="281" y="87" textAnchor="middle" fill="#fca5a5" fontWeight="700" fontSize="9.5">SHORT</text>
-        <rect x="308" y="74" width="38" height="20" rx="5" fill="rgba(148,163,184,0.16)" stroke="rgba(148,163,184,0.45)" />
-        <text x="327" y="87" textAnchor="middle" fill="#9bb6bc" fontWeight="700" fontSize="9.5">FLAT</text>
-        <text x="212" y="114" fill="#9bb6bc" fontSize="9.5">Calibrated P(up) + Expected EV</text>
+        <rect x="198" y="22" width="160" height="106" rx="12" fill="url(#gTeal)" stroke="var(--line-hi)" strokeWidth="1.3" />
+        <text x="212" y="42" fill="var(--accent-hi)" fontWeight="700" fontSize="10">2 · AI FORECAST</text>
+        <text x="212" y="61" fill="var(--text)" fontWeight="700" fontSize="12.5">Signal Scoring</text>
+        <rect x="212" y="74" width="42" height="20" rx="5" fill="var(--up-bg)" stroke="var(--up)" />
+        <text x="233" y="87" textAnchor="middle" fill="var(--up-text)" fontWeight="700" fontSize="9.5">LONG</text>
+        <rect x="259" y="74" width="44" height="20" rx="5" fill="var(--down-bg)" stroke="var(--down)" />
+        <text x="281" y="87" textAnchor="middle" fill="var(--down-text)" fontWeight="700" fontSize="9.5">SHORT</text>
+        <rect x="308" y="74" width="38" height="20" rx="5" fill="var(--surface-subtle)" stroke="var(--line)" />
+        <text x="327" y="87" textAnchor="middle" fill="var(--muted)" fontWeight="700" fontSize="9.5">FLAT</text>
+        <text x="212" y="114" fill="var(--muted)" fontSize="9.5">Calibrated P(up) + Expected EV</text>
 
-        <line x1="360" y1="75" x2="390" y2="75" stroke="#2dd4bf" strokeWidth="2" markerEnd="url(#arrTeal)" />
+        <line x1="360" y1="75" x2="390" y2="75" stroke="var(--accent-hi)" strokeWidth="2" markerEnd="url(#arrTeal)" />
 
         {/* Stage 3 */}
-        <rect x="394" y="22" width="160" height="106" rx="12" fill="url(#gWarn)" stroke="rgba(217,164,38,0.52)" strokeWidth="1.3" />
-        <text x="408" y="42" fill="#d9a426" fontWeight="700" fontSize="10">3 · SAFETY FUNNEL</text>
-        <text x="408" y="61" fill="#eee8d5" fontWeight="700" fontSize="12.5">Strategy &amp; Risk Gates</text>
-        <rect x="408" y="72" width="132" height="12" rx="3" fill="rgba(45,212,191,0.18)" />
-        <text x="414" y="81" fill="#c2d4d6" fontSize="8.8">✓ Min EV &amp; Setup Quality</text>
-        <rect x="408" y="88" width="132" height="12" rx="3" fill="rgba(45,212,191,0.18)" />
-        <text x="414" y="97" fill="#c2d4d6" fontSize="8.8">✓ Spread ≤ Cap &amp; Book Depth</text>
-        <rect x="408" y="104" width="132" height="12" rx="3" fill="rgba(45,212,191,0.18)" />
-        <text x="414" y="113" fill="#c2d4d6" fontSize="8.8">✓ Max Positions &amp; Loss Limits</text>
+        <rect x="394" y="22" width="160" height="106" rx="12" fill="url(#gWarn)" stroke="rgba(217,164,38,0.55)" strokeWidth="1.3" />
+        <text x="408" y="42" fill="var(--warn)" fontWeight="700" fontSize="10">3 · SAFETY FUNNEL</text>
+        <text x="408" y="61" fill="var(--text)" fontWeight="700" fontSize="12.5">Strategy &amp; Risk Gates</text>
+        <rect x="408" y="72" width="132" height="12" rx="3" fill="var(--accent-soft)" />
+        <text x="414" y="81" fill="var(--text-2)" fontSize="8.8">✓ Min EV &amp; Setup Quality</text>
+        <rect x="408" y="88" width="132" height="12" rx="3" fill="var(--accent-soft)" />
+        <text x="414" y="97" fill="var(--text-2)" fontSize="8.8">✓ Spread ≤ Cap &amp; Book Depth</text>
+        <rect x="408" y="104" width="132" height="12" rx="3" fill="var(--accent-soft)" />
+        <text x="414" y="113" fill="var(--text-2)" fontSize="8.8">✓ Max Positions &amp; Loss Limits</text>
 
-        <line x1="556" y1="75" x2="586" y2="75" stroke="#2ee0a5" strokeWidth="2" markerEnd="url(#arrUp)" />
+        <line x1="556" y1="75" x2="586" y2="75" stroke="var(--up)" strokeWidth="2" markerEnd="url(#arrUp)" />
 
         {/* Stage 4 */}
-        <rect x="590" y="22" width="162" height="106" rx="12" fill="url(#gUp)" stroke="rgba(46,224,165,0.55)" strokeWidth="1.3" />
-        <text x="604" y="42" fill="#2ee0a5" fontWeight="700" fontSize="10">4 · AUTO EXECUTION</text>
-        <text x="604" y="61" fill="#eee8d5" fontWeight="700" fontSize="12.5">Sized Order + TP/SL</text>
-        <line x1="606" y1="82" x2="736" y2="82" stroke="rgba(148,163,184,0.3)" strokeWidth="3" strokeLinecap="round" />
-        <circle cx="628" cy="82" r="5" fill="#f46b65" />
-        <circle cx="668" cy="82" r="5" fill="#eee8d5" />
-        <circle cx="722" cy="82" r="5" fill="#2ee0a5" />
-        <text x="628" y="99" textAnchor="middle" fill="#fca5a5" fontSize="8.8">Stop</text>
-        <text x="668" y="99" textAnchor="middle" fill="#eee8d5" fontSize="8.8">Entry</text>
-        <text x="722" y="99" textAnchor="middle" fill="#6ee7b7" fontSize="8.8">Target</text>
-        <text x="604" y="116" fill="#9bb6bc" fontSize="9.5">Risk % ÷ Stop % = Position $</text>
+        <rect x="590" y="22" width="162" height="106" rx="12" fill="url(#gUp)" stroke="var(--up)" strokeWidth="1.3" />
+        <text x="604" y="42" fill="var(--up-text)" fontWeight="700" fontSize="10">4 · AUTO EXECUTION</text>
+        <text x="604" y="61" fill="var(--text)" fontWeight="700" fontSize="12.5">Sized Order + TP/SL</text>
+        <line x1="606" y1="82" x2="736" y2="82" stroke="var(--line)" strokeWidth="3" strokeLinecap="round" />
+        <circle cx="628" cy="82" r="5" fill="var(--down)" />
+        <circle cx="668" cy="82" r="5" fill="var(--text)" />
+        <circle cx="722" cy="82" r="5" fill="var(--up)" />
+        <text x="628" y="99" textAnchor="middle" fill="var(--down-text)" fontSize="8.8">Stop</text>
+        <text x="668" y="99" textAnchor="middle" fill="var(--text)" fontSize="8.8">Entry</text>
+        <text x="722" y="99" textAnchor="middle" fill="var(--up-text)" fontSize="8.8">Target</text>
+        <text x="604" y="116" fill="var(--muted)" fontSize="9.5">Risk % ÷ Stop % = Position $</text>
 
-        <rect x="8" y="142" width="744" height="24" rx="7" fill="rgba(2,32,41,0.72)" stroke="rgba(45,212,191,0.2)" />
-        <circle cx="26" cy="154" r="4" fill="#2ee0a5" />
-        <text x="36" y="158" fill="#c2d4d6" fontSize="10">Auto-trade ON + Gates Pass → Opens Position</text>
-        <circle cx="288" cy="154" r="4" fill="#38bdf8" />
-        <text x="298" y="158" fill="#c2d4d6" fontSize="10">Explore ON → Smaller 0.1% Test Trade</text>
-        <circle cx="526" cy="154" r="4" fill="#9bb6bc" />
-        <text x="536" y="158" fill="#c2d4d6" fontSize="10">Auto-trade OFF → Evaluates &amp; Logs Only</text>
+        <rect x="8" y="142" width="744" height="24" rx="7" fill="var(--bar)" stroke="var(--line)" />
+        <circle cx="26" cy="154" r="4" fill="var(--up)" />
+        <text x="36" y="158" fill="var(--text-2)" fontSize="10">Auto-trade ON + Gates Pass → Opens Position</text>
+        <circle cx="288" cy="154" r="4" fill="var(--info)" />
+        <text x="298" y="158" fill="var(--text-2)" fontSize="10">Explore ON → Smaller 0.1% Test Trade</text>
+        <circle cx="526" cy="154" r="4" fill="var(--muted)" />
+        <text x="536" y="158" fill="var(--text-2)" fontSize="10">Auto-trade OFF → Evaluates &amp; Logs Only</text>
       </svg>
     </div>
   );
@@ -488,14 +488,14 @@ function ScreenThumb({ kind }: { kind: State["view"] }) {
   if (kind === "valid") {
     return (
       <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-        <rect x="4" y="4" width="172" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-        <line x1="90" y1="12" x2="90" y2="64" stroke="rgba(148,163,184,0.4)" strokeDasharray="3 2" />
-        <line x1="96" y1="22" x2="154" y2="22" stroke="#2ee0a5" strokeWidth="3" strokeLinecap="round" />
-        <circle cx="126" cy="22" r="4" fill="#fff" />
-        <line x1="70" y1="38" x2="132" y2="38" stroke="#2dd4bf" strokeWidth="3" strokeLinecap="round" />
-        <circle cx="104" cy="38" r="4" fill="#fff" />
-        <line x1="42" y1="54" x2="98" y2="54" stroke="#f46b65" strokeWidth="3" strokeLinecap="round" />
-        <circle cx="68" cy="54" r="4" fill="#fff" />
+        <rect x="4" y="4" width="172" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <line x1="90" y1="12" x2="90" y2="64" stroke="var(--faint)" strokeDasharray="3 2" />
+        <line x1="96" y1="22" x2="154" y2="22" stroke="var(--up)" strokeWidth="3" strokeLinecap="round" />
+        <circle cx="126" cy="22" r="4" fill="var(--svg-cutout)" stroke="var(--up)" strokeWidth="1.6" />
+        <line x1="70" y1="38" x2="132" y2="38" stroke="var(--accent-hi)" strokeWidth="3" strokeLinecap="round" />
+        <circle cx="104" cy="38" r="4" fill="var(--svg-cutout)" stroke="var(--accent-hi)" strokeWidth="1.6" />
+        <line x1="42" y1="54" x2="98" y2="54" stroke="var(--down)" strokeWidth="3" strokeLinecap="round" />
+        <circle cx="68" cy="54" r="4" fill="var(--svg-cutout)" stroke="var(--down)" strokeWidth="1.6" />
       </svg>
     );
   }
@@ -613,29 +613,29 @@ function SizingSimulator() {
         </div>
 
         <svg viewBox="0 0 680 94" width="100%" className="info-svg" role="img" aria-label="Position sizing calculation graphic">
-          <rect x="8" y="10" width="150" height="58" rx="10" fill="rgba(45,212,191,0.12)" stroke="rgba(45,212,191,0.35)" />
-          <text x="20" y="29" fill="#9bb6bc" fontSize="10">MAX LOSS AT STOP</text>
-          <text x="20" y="52" fill="#2dd4bf" fontWeight="700" fontSize="18">${riskUsd.toFixed(0)}</text>
+          <rect x="8" y="10" width="150" height="58" rx="10" fill="var(--accent-soft)" stroke="var(--line-hi)" />
+          <text x="20" y="29" fill="var(--muted)" fontSize="10">MAX LOSS AT STOP</text>
+          <text x="20" y="52" fill="var(--accent-hi)" fontWeight="700" fontSize="18">${riskUsd.toFixed(0)}</text>
 
-          <text x="174" y="45" fill="#9bb6bc" fontWeight="700" fontSize="16">÷</text>
+          <text x="174" y="45" fill="var(--muted)" fontWeight="700" fontSize="16">÷</text>
 
-          <rect x="194" y="10" width="144" height="58" rx="10" fill="rgba(244,107,101,0.12)" stroke="rgba(244,107,101,0.4)" />
-          <text x="206" y="29" fill="#9bb6bc" fontSize="10">STOP DISTANCE</text>
-          <text x="206" y="52" fill="#fca5a5" fontWeight="700" fontSize="18">{stopPct.toFixed(2)}%</text>
+          <rect x="194" y="10" width="144" height="58" rx="10" fill="var(--down-bg)" stroke="var(--down)" />
+          <text x="206" y="29" fill="var(--muted)" fontSize="10">STOP DISTANCE</text>
+          <text x="206" y="52" fill="var(--down-text)" fontWeight="700" fontSize="18">{stopPct.toFixed(2)}%</text>
 
-          <text x="354" y="45" fill="#9bb6bc" fontWeight="700" fontSize="16">=</text>
+          <text x="354" y="45" fill="var(--muted)" fontWeight="700" fontSize="16">=</text>
 
-          <rect x="374" y="10" width="298" height="58" rx="10" fill="rgba(46,224,165,0.14)" stroke="rgba(46,224,165,0.48)" />
-          <text x="388" y="28" fill="#9bb6bc" fontSize="10">
+          <rect x="374" y="10" width="298" height="58" rx="10" fill="var(--up-bg)" stroke="var(--up)" />
+          <text x="388" y="28" fill="var(--muted)" fontSize="10">
             POSITION SIZE (CAPPED AT ${maxNotional.toLocaleString()})
           </text>
-          <text x="388" y="50" fill="#6ee7b7" fontWeight="700" fontSize="18">${Math.round(finalNotional).toLocaleString()} USDT</text>
-          <text x="658" y="50" textAnchor="end" fill="#c2d4d6" fontSize="10">Margin: ${Math.round(marginUsed).toLocaleString()}</text>
+          <text x="388" y="50" fill="var(--up-text)" fontWeight="700" fontSize="18">${Math.round(finalNotional).toLocaleString()} USDT</text>
+          <text x="658" y="50" textAnchor="end" fill="var(--text-2)" fontSize="10">Margin: ${Math.round(marginUsed).toLocaleString()}</text>
 
-          <rect x="388" y="56" width="268" height="5" rx="2.5" fill="rgba(1,25,32,0.75)" />
-          <rect x="388" y="56" width={Math.max(4, (268 * barPct) / 100)} height="5" rx="2.5" fill="#2ee0a5" />
+          <rect x="388" y="56" width="268" height="5" rx="2.5" fill="var(--bar-2)" stroke="var(--line-2)" strokeWidth="0.6" />
+          <rect x="388" y="56" width={Math.max(4, (268 * barPct) / 100)} height="5" rx="2.5" fill="var(--up)" />
 
-          <text x="8" y="86" fill="#9bb6bc" fontSize="10">
+          <text x="8" y="86" fill="var(--muted)" fontSize="10">
             {rawNotional > maxNotional
               ? `Raw size ($${Math.round(rawNotional).toLocaleString()}) was capped by your $${maxNotional.toLocaleString()} max notional limit.`
               : "Tighter stops automatically allow a larger position while keeping your max dollar risk identical."}
