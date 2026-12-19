@@ -102,6 +102,21 @@ export interface NeuralCoreSnapshot {
   events: NeuralCoreEvent[];
 }
 
+export interface NeuralCoreHistoryCursor {
+  beforeTs: number;
+  beforeSeq: number;
+}
+
+export interface NeuralCoreHistoryResponse {
+  serverTs: number;
+  symbol: string | null;
+  events: NeuralCoreEvent[];
+  hasMore: boolean;
+  nextCursor: NeuralCoreHistoryCursor | null;
+  total: number;
+  available?: boolean;
+}
+
 export interface NeuralCoreClientState {
   connected: boolean;
   loaded: boolean;
@@ -113,6 +128,12 @@ export interface NeuralCoreClientState {
   bySymbol: Record<string, NeuralCoreDecisionSummary>;
   recentBySymbol: Record<string, NeuralCoreDecisionSummary[]>;
   eventsBySymbol: Record<string, NeuralCoreEvent[]>;
+  /** Durable event history loaded from the server (survives restarts), keyed by symbol. */
+  historyBySymbol: Record<string, NeuralCoreEvent[]>;
+  historyHasMoreBySymbol: Record<string, boolean>;
+  /** undefined = never fetched, null = reached the beginning of persisted history. */
+  historyCursorBySymbol: Record<string, NeuralCoreHistoryCursor | null | undefined>;
+  historyTotalBySymbol: Record<string, number>;
 }
 
 export const INITIAL_NEURAL_CORE_STATE: NeuralCoreClientState = {
@@ -126,6 +147,10 @@ export const INITIAL_NEURAL_CORE_STATE: NeuralCoreClientState = {
   bySymbol: {},
   recentBySymbol: {},
   eventsBySymbol: {},
+  historyBySymbol: {},
+  historyHasMoreBySymbol: {},
+  historyCursorBySymbol: {},
+  historyTotalBySymbol: {},
 };
 
 const MAX_EVENTS_PER_SYMBOL = 160;
@@ -190,6 +215,7 @@ export function applyNeuralCoreSnapshot(
   }
 
   return {
+    ...prev,
     connected: true,
     loaded: true,
     lastSeq: Math.max(prev.lastSeq, snap.lastSeq || 0),
@@ -312,6 +338,264 @@ export function applyNeuralCoreEvent(
     bySymbol: { ...prev.bySymbol, [sym]: nextActive },
     recentBySymbol: { ...prev.recentBySymbol, [sym]: nextRecent.slice(0, MAX_RECENT_PER_SYMBOL) },
     eventsBySymbol: { ...prev.eventsBySymbol, [sym]: nextEvents },
+  };
+}
+
+
+const MAX_HISTORY_PER_SYMBOL = 5000;
+
+/** Merge a page of durable DB history into the client state (dedup by eventId). */
+export function applyNeuralCoreHistory(
+  prev: NeuralCoreClientState,
+  symbol: string,
+  events: NeuralCoreEvent[],
+  hasMore: boolean,
+  nextCursor: NeuralCoreHistoryCursor | null = null,
+  total?: number
+): NeuralCoreClientState {
+  const sym = String(symbol || "").toUpperCase();
+  if (!sym) return prev;
+  const merged = new Map<string, NeuralCoreEvent>();
+  for (const e of prev.historyBySymbol?.[sym] || []) {
+    if (e?.eventId) merged.set(e.eventId, e);
+  }
+  for (const e of events || []) {
+    if (e?.eventId) merged.set(e.eventId, { ...e, symbol: String(e.symbol || sym).toUpperCase() });
+  }
+  const sorted = Array.from(merged.values())
+    .sort((a, b) => a.timestamp - b.timestamp || a.seq - b.seq)
+    .slice(-MAX_HISTORY_PER_SYMBOL);
+  return {
+    ...prev,
+    historyBySymbol: { ...(prev.historyBySymbol || {}), [sym]: sorted },
+    historyHasMoreBySymbol: { ...(prev.historyHasMoreBySymbol || {}), [sym]: Boolean(hasMore) },
+    historyCursorBySymbol: { ...(prev.historyCursorBySymbol || {}), [sym]: nextCursor },
+    historyTotalBySymbol: {
+      ...(prev.historyTotalBySymbol || {}),
+      [sym]: Number.isFinite(Number(total)) ? Number(total) : (prev.historyTotalBySymbol?.[sym] ?? sorted.length),
+    },
+  };
+}
+
+/** Deduplicate and chronologically merge live + persisted events. */
+export function mergeNeuralEvents(live: NeuralCoreEvent[] = [], history: NeuralCoreEvent[] = []): NeuralCoreEvent[] {
+  const map = new Map<string, NeuralCoreEvent>();
+  for (const e of history || []) if (e?.eventId) map.set(e.eventId, e);
+  for (const e of live || []) if (e?.eventId) map.set(e.eventId, e);
+  return Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp || a.seq - b.seq);
+}
+
+/** Group raw events into per-decision summaries (used for durable history cycles). */
+export function summarizeNeuralEvents(events: NeuralCoreEvent[] = []): NeuralCoreDecisionSummary[] {
+  const map = new Map<string, NeuralCoreDecisionSummary>();
+  const sorted = (events || [])
+    .filter((e) => e && e.eventId && e.decisionId)
+    .slice()
+    .sort((a, b) => a.timestamp - b.timestamp || a.seq - b.seq);
+  for (const ev of sorted) {
+    let s = map.get(ev.decisionId);
+    if (!s) {
+      s = {
+        decisionId: ev.decisionId,
+        persistedDecisionId: null,
+        symbol: String(ev.symbol || "").toUpperCase(),
+        startedAt: ev.timestamp,
+        updatedAt: ev.timestamp,
+        completedAt: null,
+        finalAction: null,
+        finalStatus: "processing",
+        integrityState: null,
+        netEvR: null,
+        confidence: null,
+        durationMs: null,
+        stages: {},
+        events: [],
+      };
+      map.set(ev.decisionId, s);
+    }
+    if (isNewerStageEvent(s.stages[ev.stage], ev)) s.stages[ev.stage] = ev;
+    s.events.push(ev);
+    if (s.events.length > 64) s.events.splice(0, s.events.length - 64);
+    s.startedAt = Math.min(s.startedAt, ev.timestamp);
+    s.updatedAt = Math.max(s.updatedAt, ev.timestamp);
+    if (ev.integrityState) s.integrityState = ev.integrityState;
+    if (ev.stage === "QUANT_ANALYSIS" && ev.expectedValue != null) s.netEvR = ev.expectedValue;
+    if ((ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_CONSENSUS") && ev.confidence != null) {
+      s.confidence = ev.confidence;
+    }
+    if (ev.stage === "FINAL_DECISION") {
+      s.finalAction = ev.direction;
+      s.finalStatus = ev.status;
+      s.completedAt = ev.timestamp;
+      s.durationMs = Math.max(0, Math.round(ev.timestamp - s.startedAt));
+      if (ev.expectedValue != null) s.netEvR = ev.expectedValue;
+      if (ev.confidence != null) s.confidence = ev.confidence;
+      const pid = Number((ev.metadata as any)?.persistedDecisionId);
+      if (Number.isInteger(pid) && pid > 0) s.persistedDecisionId = pid;
+    } else if (
+      ev.eventType === "failed" &&
+      (ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "MARKET_DATA") &&
+      !s.completedAt
+    ) {
+      s.finalStatus = "failed";
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export interface NeuralCoreGateItem {
+  kind: "safety" | "alpha" | "integrity" | "pass";
+  passed: boolean;
+  text: string;
+}
+
+export interface NeuralCoreExplanationView extends PersistedInspectorView {
+  requestedProvider: string | null;
+  attempts: number | null;
+  providerLatencyMs: number | null;
+  pBigMove: number | null;
+  pBigMoveBase: number | null;
+  expectedMoveInD: number | null;
+  strategyId: string | null;
+  strategyName: string | null;
+  strategySelectionReason: string | null;
+  sideSource: string | null;
+  modelSide: string | null;
+  strictAction: string | null;
+  exploration: boolean;
+  explorationModeClass: string | null;
+  mirrorAgree: boolean | null;
+  symmetrized: boolean | null;
+  regimeDetail: string | null;
+  slBp: number | null;
+  tpBp: number | null;
+  horizonMin: number | null;
+  price: number | null;
+  reasonParts: string[];
+  missingDimensions: string[];
+  safetyReasons: string[];
+  alphaReasons: string[];
+  requiredEdgeEventR: number | null;
+  integrityStateEvent: string | null;
+  gateItems: NeuralCoreGateItem[];
+  weights: Record<string, unknown> | null;
+  bestEvR: number | null;
+}
+
+function numOrNull(v: unknown): number | null {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function stringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.map((x) => String(x)).filter((x) => x.length > 0) : [];
+}
+
+/**
+ * Build a faithful decision explanation purely from a persisted decision record
+ * plus optional pipeline events (risk/integrity metadata). No fabricated values:
+ * every missing field stays null / "—" in the UI.
+ */
+export function buildExplanationView(d: any, events: NeuralCoreEvent[] = []): NeuralCoreExplanationView {
+  const base = buildInspectorFromDecision(d);
+  const dj = d?.decision_json || {};
+  const mm = d?.model_meta_json || {};
+  const evList = Array.isArray(events) ? events : [];
+  const riskEv = evList.find((e) => e.stage === "RISK_AUTHORIZATION") || null;
+  const intEv = evList.find((e) => e.stage === "FORECAST_INTEGRITY") || null;
+  const riskMeta = (riskEv?.metadata || {}) as any;
+  const intMeta = (intEv?.metadata || {}) as any;
+
+  const safetyReasons = stringList(riskMeta.safety_reasons);
+  const alphaReasons = stringList(riskMeta.alpha_reasons);
+  const requiredEdgeEventR = numOrNull(riskMeta.required_edge_r);
+  const integrityReasons = base.integrityReasons.length ? base.integrityReasons : stringList(intMeta.reasons);
+  const integrityWarnings = base.integrityWarnings.length ? base.integrityWarnings : stringList(intMeta.warnings);
+  const coherenceFlags = base.coherenceFlags.length ? base.coherenceFlags : stringList(intMeta.flags);
+  const coherence = base.coherence ?? numOrNull(intMeta.coherence);
+  const missingDimensions = stringList(dj.missing_dimensions).length
+    ? stringList(dj.missing_dimensions)
+    : stringList(intMeta.missing_dimensions);
+  const integrityState = base.integrityState ?? intEv?.integrityState ?? null;
+  const requiredEdgeR = base.requiredEdgeR ?? requiredEdgeEventR;
+
+  const reasonParts = String(base.reason || "")
+    .split(" · ")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const gateItems: NeuralCoreGateItem[] = [];
+  for (const s of safetyReasons) gateItems.push({ kind: "safety", passed: false, text: s });
+  for (const s of alphaReasons) gateItems.push({ kind: "alpha", passed: false, text: s });
+  for (const s of integrityReasons) {
+    if (!safetyReasons.some((x) => x.includes(s))) gateItems.push({ kind: "integrity", passed: false, text: `Integrity gate: ${s}` });
+  }
+  if (gateItems.length === 0) {
+    const authorized = base.action === "long" || base.action === "short";
+    if (authorized) {
+      gateItems.push({
+        kind: "pass",
+        passed: true,
+        text:
+          requiredEdgeR != null
+            ? `All safety & integrity gates passed (required EV ≥ ${requiredEdgeR.toFixed(2)}R)`
+            : "All safety & integrity gates passed",
+      });
+    } else {
+      for (const part of reasonParts) gateItems.push({ kind: "alpha", passed: false, text: part });
+    }
+  }
+
+  const evLong = base.evLongR;
+  const evShort = base.evShortR;
+  const bestEvR =
+    base.action === "long"
+      ? evLong
+      : base.action === "short"
+        ? evShort
+        : evLong != null && evShort != null
+          ? Math.max(evLong, evShort)
+          : (evLong ?? evShort ?? null);
+
+  return {
+    ...base,
+    integrityState,
+    integrityReasons,
+    integrityWarnings,
+    coherenceFlags,
+    coherence,
+    requiredEdgeR,
+    reasonParts,
+    missingDimensions,
+    safetyReasons,
+    alphaReasons,
+    requiredEdgeEventR,
+    integrityStateEvent: intEv?.integrityState ?? riskEv?.integrityState ?? null,
+    gateItems,
+    bestEvR,
+    requestedProvider: mm.requested_provider ? String(mm.requested_provider) : null,
+    attempts: numOrNull(mm.attempts ?? d?.attempts),
+    providerLatencyMs: numOrNull(mm.latency_ms),
+    pBigMove: numOrNull(dj.p_big_move),
+    pBigMoveBase: numOrNull(dj.p_big_move_base),
+    expectedMoveInD: numOrNull(dj.expected_move_in_d),
+    strategyId: dj.strategy_id ? String(dj.strategy_id) : null,
+    strategyName: dj.strategy_name ? String(dj.strategy_name) : null,
+    strategySelectionReason: dj.strategy_selection_reason ? String(dj.strategy_selection_reason) : null,
+    sideSource: dj.side_source ? String(dj.side_source) : null,
+    modelSide: dj.model_side ? String(dj.model_side) : null,
+    strictAction: dj.strict_action ? String(dj.strict_action) : null,
+    exploration: Boolean(dj.exploration),
+    explorationModeClass: dj.exploration_mode_class ? String(dj.exploration_mode_class) : null,
+    mirrorAgree: typeof dj.mirror_agree === "boolean" ? dj.mirror_agree : null,
+    symmetrized: typeof dj.symmetrized === "boolean" ? dj.symmetrized : typeof mm.symmetrized === "boolean" ? mm.symmetrized : null,
+    regimeDetail: dj.regime_detail ? String(dj.regime_detail) : null,
+    slBp: numOrNull(d?.sl_bp),
+    tpBp: numOrNull(d?.tp_bp),
+    horizonMin: numOrNull(d?.horizon_min),
+    price: numOrNull(d?.price),
+    weights: dj.weights && typeof dj.weights === "object" ? (dj.weights as Record<string, unknown>) : null,
   };
 }
 

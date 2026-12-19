@@ -18,7 +18,10 @@ import { ContextFeed } from "./contextFeed.ts";
 import {
   checkDatabaseIntegrity,
   getDbHealth,
+  readNeuralCoreHydrationDb,
+  readNeuralCoreMaxSeqDb,
   recordExecutionAuditDb,
+  recordNeuralCoreEventDb,
   recordRiskIncidentDb,
   type RiskIncidentRow,
 } from "./db.ts";
@@ -492,7 +495,7 @@ export class Engine {
   inflight = new Set<string>();
   latest_state: Record<string, any> = {};
   subscribers = new Set<(payload: string) => void>();
-  neuralCore = new NeuralCoreHub();
+  neuralCore: NeuralCoreHub;
   decisionNeuralIds = new Map<number, string>();
 
   runs: RunRecord[] = [];
@@ -621,6 +624,9 @@ export class Engine {
 
   constructor(settings: Settings, opts: { persistenceDir?: string } = {}) {
     this.s = settings;
+    this.neuralCore = new NeuralCoreHub({
+      persist: (ev) => recordNeuralCoreEventDb(ev),
+    });
     this.riskState = this.createEmptyRiskState(Date.now());
     this.persistence = new StatePersistence(opts.persistenceDir);
     this.adaptiveStrategy = new AdaptiveStrategyManager();
@@ -683,6 +689,9 @@ export class Engine {
       const integrity = checkDatabaseIntegrity();
       if (integrity !== "ok") {
         this.recordDiagnostic("persistence", "error", `SQLite integrity check failed: ${integrity}`);
+      } else {
+        const persistedNeural = readNeuralCoreHydrationDb(400);
+        if (persistedNeural.length) this.neuralCore.hydrate(persistedNeural, readNeuralCoreMaxSeqDb());
       }
     }
 

@@ -102,9 +102,50 @@ export interface NeuralCoreSnapshot {
   events: NeuralCoreEvent[];
 }
 
+export interface NeuralCoreHubOptions {
+  /** Durable write-through hook (SQLite). Must never throw into the live pipeline. */
+  persist?: (event: NeuralCoreEvent) => void;
+}
+
 const MAX_EVENTS = 400;
 const MAX_DECISIONS_PER_SYMBOL = 20;
 const MAX_RECENT_DECISIONS = 40;
+
+function normalizeEvent(
+  input: any,
+  seq: number,
+  explicitEventId?: string
+): NeuralCoreEvent | null {
+  if (!input || typeof input !== "object") return null;
+  const decisionId = String(input.decisionId || "").trim();
+  const stage = input.stage as NeuralCoreStage;
+  const eventType = input.eventType as NeuralCoreEventType;
+  const status = input.status as NeuralCoreStatus;
+  if (!decisionId || !stage || !eventType || !status) return null;
+  const cleanTs = Number.isFinite(input.timestamp) && Number(input.timestamp) > 0 ? Number(input.timestamp) : Date.now();
+  const eventId = explicitEventId || input.eventId || `nc-${seq}-${decisionId}-${stage}-${eventType}`;
+  return {
+    ...input,
+    eventId,
+    seq,
+    timestamp: cleanTs,
+    symbol: String(input.symbol || "").toUpperCase(),
+    durationMs:
+      input.durationMs != null && Number.isFinite(input.durationMs)
+        ? Math.max(0, Math.round(Number(input.durationMs)))
+        : null,
+    provider: input.provider ?? null,
+    direction: input.direction ?? null,
+    confidence:
+      input.confidence != null && Number.isFinite(input.confidence)
+        ? Math.max(0, Math.min(1, Number(input.confidence)))
+        : null,
+    expectedValue:
+      input.expectedValue != null && Number.isFinite(input.expectedValue) ? Number(input.expectedValue) : null,
+    integrityState: input.integrityState ?? null,
+    message: String(input.message || "").slice(0, 320),
+  };
+}
 
 export class NeuralCoreHub {
   private seq = 0;
@@ -114,25 +155,40 @@ export class NeuralCoreHub {
   private symbolOrder = new Map<string, string[]>();
   private recentIds: string[] = [];
 
+  constructor(private opts: NeuralCoreHubOptions = {}) {}
+
   record(input: Omit<NeuralCoreEvent, "eventId" | "seq"> & { eventId?: string }): NeuralCoreEvent | null {
     const seq = ++this.seq;
-    const eventId = input.eventId || `nc-${seq}-${input.decisionId}-${input.stage}-${input.eventType}`;
-    if (this.eventIds.has(eventId)) return null;
+    const ev = normalizeEvent(input, seq, input.eventId);
+    if (!ev) return null;
+    if (!this.ingest(ev, true)) return null;
+    return ev;
+  }
 
-    const cleanTs = Number.isFinite(input.timestamp) && input.timestamp > 0 ? input.timestamp : Date.now();
-    const ev: NeuralCoreEvent = {
-      ...input,
-      eventId,
-      seq,
-      timestamp: cleanTs,
-      symbol: String(input.symbol || "").toUpperCase(),
-      durationMs: input.durationMs != null && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
-      confidence: input.confidence != null && Number.isFinite(input.confidence) ? Math.max(0, Math.min(1, input.confidence)) : null,
-      expectedValue: input.expectedValue != null && Number.isFinite(input.expectedValue) ? Number(input.expectedValue) : null,
-      message: String(input.message || "").slice(0, 320),
-    };
+  /**
+   * Restore previously persisted events into the in-memory live view.
+   * Events keep their original ids, sequences and timestamps; nothing is re-persisted.
+   */
+  hydrate(events: NeuralCoreEvent[], seqFloor = 0): number {
+    const floor = Number.isFinite(Number(seqFloor)) ? Math.max(0, Math.trunc(Number(seqFloor))) : 0;
+    this.seq = Math.max(this.seq, floor);
+    const sorted = (Array.isArray(events) ? events : [])
+      .filter((e) => e && typeof e === "object")
+      .slice()
+      .sort((a, b) => Number(a.timestamp) - Number(b.timestamp) || Number(a.seq) - Number(b.seq));
+    let restored = 0;
+    for (const raw of sorted) {
+      const ev = normalizeEvent(raw, Number.isFinite(Number(raw.seq)) ? Math.max(1, Math.trunc(Number(raw.seq))) : 0, raw.eventId);
+      if (!ev || !ev.eventId) continue;
+      this.seq = Math.max(this.seq, ev.seq);
+      if (this.ingest(ev, false)) restored++;
+    }
+    return restored;
+  }
 
-    this.eventIds.add(eventId);
+  private ingest(ev: NeuralCoreEvent, live: boolean): boolean {
+    if (this.eventIds.has(ev.eventId)) return false;
+    this.eventIds.add(ev.eventId);
     this.eventLog.push(ev);
     if (this.eventLog.length > MAX_EVENTS) {
       const removed = this.eventLog.shift();
@@ -209,7 +265,14 @@ export class NeuralCoreHub {
       }
     }
 
-    return ev;
+    if (live) {
+      try {
+        this.opts.persist?.(ev);
+      } catch {
+        // durable write-through must never break the live decision pipeline
+      }
+    }
+    return true;
   }
 
   getSnapshot(opts: {

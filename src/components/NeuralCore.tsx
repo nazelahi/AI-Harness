@@ -1,21 +1,42 @@
 "use client";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/lib/store";
-import { loadNeuralCoreSnapshot } from "@/lib/data";
+import { fetchDecisionDetail, loadNeuralCoreHistory, loadNeuralCoreSnapshot } from "@/lib/data";
 import {
+  buildExplanationView,
   deriveEdgeActive,
   formatStageShortLabel,
+  mergeNeuralEvents,
   stageStatusDisplay,
   statusTone,
+  summarizeNeuralEvents,
   type NeuralCoreDecisionSummary,
   type NeuralCoreEvent,
+  type NeuralCoreProviderAvailability,
   type NeuralCoreStage,
   type NeuralCoreStatus,
 } from "@/lib/neuralCore";
 import { age, fx, hhmmss, isNum, px, sg, short } from "@/lib/format";
 import { ask, useNow } from "./TopBar";
 import { openDecision } from "./Monitor";
-import { ChevronDown, ChevronUp, FileSearch, Loader2, Pause, Play, Sparkles, Zap, Search, Filter, Download, Cpu, Layers, Activity } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  CircleCheck,
+  CircleSlash,
+  Cpu,
+  Download,
+  FileSearch,
+  History,
+  Layers,
+  Loader2,
+  Pause,
+  Play,
+  Search,
+  Sparkles,
+  Zap,
+} from "lucide-react";
 import { useTheme } from "@/lib/theme";
 
 type NodePos = {
@@ -28,6 +49,8 @@ type NodePos = {
 
 const SVG_W = 1060;
 const SVG_H = 140;
+const CORE_X = 372;
+const CORE_Y = 62;
 
 const NODES: NodePos[] = [
   { stage: "MARKET_DATA", x: 52, y: 62, label: "Market Data", r: 16 },
@@ -62,6 +85,29 @@ const EDGES: EdgeDef[] = [
   { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 912 62 C 940 62, 962 62, 988 62" },
 ];
 
+const STAGE_STATUS_OPTIONS: Array<{ value: NeuralCoreStatus; label: string }> = [
+  { value: "completed", label: "Completed" },
+  { value: "processing", label: "Processing" },
+  { value: "blocked", label: "Blocked" },
+  { value: "failed", label: "Failed" },
+  { value: "authorized", label: "Authorized" },
+  { value: "rejected", label: "Rejected" },
+  { value: "caution", label: "Caution" },
+  { value: "paper_only", label: "Paper only" },
+  { value: "not_executed", label: "Not run" },
+  { value: "unavailable", label: "Unavailable" },
+];
+
+function fmtDurMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  const v = Math.max(0, ms);
+  if (v < 1000) return Math.round(v) + "ms";
+  if (v < 60000) return (v / 1000).toFixed(1) + "s";
+  const m = Math.floor(v / 60000);
+  const s = Math.round((v % 60000) / 1000);
+  return m + "m " + s + "s";
+}
+
 function actionToneClass(action: string | null | undefined): string {
   const a = (action || "").toUpperCase();
   if (a === "BUY" || a === "LONG") return "up";
@@ -85,7 +131,7 @@ function toneHex(tone: ReturnType<typeof statusTone>): string {
 function resolveStageStatus(
   stage: NeuralCoreStage,
   summary: NeuralCoreDecisionSummary | null,
-  providers: ReturnType<typeof useStore<any>> | null,
+  providers: NeuralCoreProviderAvailability | null,
   askingThis: boolean
 ): NeuralCoreStatus {
   const ev = summary?.stages[stage];
@@ -107,6 +153,26 @@ function resolveStageStatus(
     return "idle";
   }
   return ev?.status || "idle";
+}
+
+function awaitingStageMessage(
+  stage: NeuralCoreStage,
+  status: NeuralCoreStatus,
+  providers: NeuralCoreProviderAvailability | null
+): string {
+  if (stage === "AI_APPLE") {
+    return providers?.apple.available ? "Not reached in this cycle yet." : providers?.apple.reason || "Unavailable on this platform.";
+  }
+  if (stage === "AI_GEMINI") {
+    return providers?.gemini.available ? "Not reached in this cycle yet." : providers?.gemini.reason || "GEMINI_API_KEY not configured.";
+  }
+  if (stage === "AI_CONSENSUS") {
+    if (status === "not_executed") {
+      return providers?.consensusNote || "Single-provider inference active; dual-provider consensus was not executed.";
+    }
+    return "Not reached in this cycle yet.";
+  }
+  return "Awaiting live event for this stage.";
 }
 
 function NodeIcon({ stage, color, status }: { stage: NeuralCoreStage; color: string; status: NeuralCoreStatus }) {
@@ -191,7 +257,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const tick = useStore((s) => (s.symbol ? s.ticks[s.symbol] : undefined));
   const mkt = useStore((s) => s.mkt);
   const latestDec = useStore((s) => (s.symbol ? s.latest[s.symbol] : undefined));
-  const now = useNow(5000);
+  const now = useNow(1000);
   const [theme] = useTheme();
   const isLight = theme === "light";
 
@@ -218,8 +284,21 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const [pageVisible, setPageVisible] = useState<boolean>(() => (typeof document === "undefined" ? true : !document.hidden));
   const [reducedMotion, setReducedMotion] = useState(false);
   const [tickPulseKey, setTickPulseKey] = useState(0);
+
+  // Neural Core Pro state (declared unconditionally at the top level of the component)
+  const [activeTab, setActiveTab] = useState<"live" | "history" | "explain" | "telemetry" | "cycles">("live");
+  const [eventQuery, setEventQuery] = useState("");
+  const [stageFilter, setStageFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [rawDecision, setRawDecision] = useState<any | null>(null);
+  const [rawDecisionErr, setRawDecisionErr] = useState<string | null>(null);
+  const [rawDecisionLoading, setRawDecisionLoading] = useState(false);
+
   const lastTickTsRef = useRef<number>(0);
   const panelRef = useRef<HTMLElement>(null);
+  const historyAutoLoadedRef = useRef<Record<string, true>>({});
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -293,19 +372,37 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     () => (activeSym ? neural.recentBySymbol[activeSym] || [] : []),
     [neural.recentBySymbol, activeSym]
   );
+  const historyEvents = useMemo(
+    () => (activeSym ? neural.historyBySymbol?.[activeSym] || [] : []),
+    [neural.historyBySymbol, activeSym]
+  );
+  const historyCycles = useMemo(() => summarizeNeuralEvents(historyEvents), [historyEvents]);
+  const cycles = useMemo(() => {
+    const map = new Map<string, NeuralCoreDecisionSummary>();
+    for (const d of historyCycles) map.set(d.decisionId, d);
+    for (const d of recentDecisions) map.set(d.decisionId, d);
+    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 60);
+  }, [historyCycles, recentDecisions]);
 
   const activeSummary: NeuralCoreDecisionSummary | null = useMemo(() => {
     if (!activeSym) return null;
     if (selectedDecisionId) {
-      return recentDecisions.find((d) => d.decisionId === selectedDecisionId) || neural.bySymbol[activeSym] || null;
+      return cycles.find((d) => d.decisionId === selectedDecisionId) || neural.bySymbol[activeSym] || null;
     }
-    return neural.bySymbol[activeSym] || null;
-  }, [activeSym, selectedDecisionId, recentDecisions, neural.bySymbol]);
+    return neural.bySymbol[activeSym] || cycles[0] || null;
+  }, [activeSym, selectedDecisionId, cycles, neural.bySymbol]);
 
   const symbolEvents = useMemo(
     () => (activeSym ? neural.eventsBySymbol[activeSym] || [] : []),
     [neural.eventsBySymbol, activeSym]
   );
+  const mergedSymbolEvents = useMemo(
+    () => mergeNeuralEvents(symbolEvents, historyEvents),
+    [symbolEvents, historyEvents]
+  );
+  const historyCursor = activeSym ? neural.historyCursorBySymbol?.[activeSym] : undefined;
+  const historyHasMore = activeSym ? Boolean(neural.historyHasMoreBySymbol?.[activeSym]) : false;
+  const historyTotal = activeSym ? (neural.historyTotalBySymbol?.[activeSym] ?? 0) : 0;
 
   const providers = neural.providers;
   const askingThis = Boolean(activeSym && (asking === activeSym || neural.inflightSymbols.includes(activeSym)));
@@ -363,9 +460,10 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const nodeSub = (stage: NeuralCoreStage): string => {
     const ev = activeSummary?.stages[stage];
     const st = nodeStatuses[stage];
+    const liveElapsed = ev && st === "processing" ? fmtDurMs(Math.max(0, now - ev.timestamp)) : null;
     if (stage === "MARKET_DATA") {
       if (!socketConnected) return "Offline";
-      if (tickerAge != null && tickerAge > 15) return `Stale ${Math.round(tickerAge)}s`;
+      if (tickerAge != null && tickerAge > 15) return "Stale " + Math.round(tickerAge) + "s";
       if (livePrice != null && isNum(livePrice)) return px(livePrice);
       return "Streaming";
     }
@@ -375,24 +473,25 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     }
     if (stage === "AI_GEMINI") {
       if (st === "unavailable") return "Not set";
-      if (st === "processing") return "Analyzing";
-      if (ev?.direction) return `${ev.direction} ${ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : ""}`.trim();
+      if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
+      if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
       return stageStatusDisplay(st);
     }
     if (stage === "AI_APPLE") {
       if (st === "unavailable") return "Unavailable";
-      if (st === "processing") return "Analyzing";
-      if (ev?.direction) return `${ev.direction} ${ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : ""}`.trim();
+      if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
+      if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
       return stageStatusDisplay(st);
     }
     if (stage === "AI_CONSENSUS") return st === "not_executed" ? "Not run" : stageStatusDisplay(st);
     if (stage === "FORECAST_INTEGRITY") return ev?.integrityState || stageStatusDisplay(st);
-    if (stage === "QUANT_ANALYSIS") return ev?.expectedValue != null ? `${ev.expectedValue >= 0 ? "+" : ""}${ev.expectedValue.toFixed(2)}R` : stageStatusDisplay(st);
-    if (stage === "FINAL_DECISION") return ev?.direction ? `${ev.direction}` : stageStatusDisplay(st);
+    if (stage === "QUANT_ANALYSIS") return ev?.expectedValue != null ? (ev.expectedValue >= 0 ? "+" : "") + ev.expectedValue.toFixed(2) + "R" : stageStatusDisplay(st);
+    if (stage === "FINAL_DECISION") return ev?.direction ? ev.direction : stageStatusDisplay(st);
     if (stage === "EXECUTION") {
       const ordStatus = ev?.metadata?.order_status || ev?.metadata?.mode;
       return ordStatus ? String(ordStatus).replace(/_/g, " ") : stageStatusDisplay(st);
     }
+    if (st === "processing" && liveElapsed) return ("Running " + liveElapsed).trim();
     return stageStatusDisplay(st);
   };
 
@@ -430,15 +529,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     : (matchingLatestDec && isNum(matchingLatestDec.latency_ms) ? Math.round(Number(matchingLatestDec.latency_ms)) : null);
   const modeLabel = providers ? (providers.consensusEnabled ? "Consensus" : "Single") : null;
 
-  const timelineEvents = useMemo(() => {
-    const src = selectedDecisionId && activeSummary ? activeSummary.events : symbolEvents;
-    return [...src].reverse().slice(0, 40);
-  }, [selectedDecisionId, activeSummary, symbolEvents]);
-
-  const handleOpenInspector = () => {
-    if (finalPersistedId) openDecision(finalPersistedId);
-  };
-
   const engineStatusLabel = !neural.connected && !socketConnected
     ? "Offline"
     : neural.engineActive
@@ -467,10 +557,233 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               ? "nc-verdict-blocked"
               : "nc-verdict-neutral";
 
+  // Real-time processing: which stage is currently running (if any)
+  let activeStageInfo: { stage: NeuralCoreStage; index: number; event: NeuralCoreEvent | null } | null = null;
+  for (let i = 0; i < NODES.length; i++) {
+    if (nodeStatuses[NODES[i].stage] === "processing") {
+      activeStageInfo = { stage: NODES[i].stage, index: i, event: activeSummary?.stages[NODES[i].stage] || null };
+      break;
+    }
+  }
+  const liveLatestEvent = activeSummary?.events?.[activeSummary.events.length - 1] || mergedSymbolEvents[mergedSymbolEvents.length - 1] || null;
+  const eventsPerMin = mergedSymbolEvents.filter((ev) => now - ev.timestamp <= 60000).length;
+  const liveProgressPct = activeStageInfo
+    ? Math.round(((activeStageInfo.index + 0.5) / NODES.length) * 100)
+    : activeSummary
+      ? Math.round((Object.values(activeSummary.stages).filter((e) => e && e.status !== "processing" && e.status !== "waiting" && e.status !== "idle").length / NODES.length) * 100)
+      : 0;
+
+  const traceMaxDur = useMemo(
+    () => Math.max(1, ...NODES.map((n) => activeSummary?.stages[n.stage]?.durationMs ?? 0)),
+    [activeSummary]
+  );
+
+  // Central neural core color reflects live pipeline state
+  const coreBlocked =
+    nodeStatuses.FORECAST_INTEGRITY === "blocked" ||
+    nodeStatuses.FORECAST_INTEGRITY === "failed" ||
+    nodeStatuses.RISK_AUTHORIZATION === "blocked" ||
+    nodeStatuses.FINAL_DECISION === "blocked" ||
+    nodeStatuses.FINAL_DECISION === "failed" ||
+    nodeStatuses.FINAL_DECISION === "rejected";
+  const coreAuthorized = nodeStatuses.FINAL_DECISION === "authorized" || nodeStatuses.FINAL_DECISION === "paper_only";
+  const coreColor = anyProcessing
+    ? (isLight ? "#0369a1" : "#38bdf8")
+    : coreBlocked
+      ? (isLight ? "#c92a2a" : "#f46b65")
+      : coreAuthorized
+        ? (isLight ? "#087f5b" : "#2ee0a5")
+        : (isLight ? "#0d7a72" : "#2dd4bf");
+
+  // ---- Decision X-Ray: fetch the raw persisted decision (real fields only)
+  const explainDecisionId = activeSummary?.persistedDecisionId ?? matchingLatestDec?.id ?? null;
+  const explanation = useMemo(() => {
+    if (!rawDecision || explainDecisionId == null || Number(rawDecision.id) !== explainDecisionId) return null;
+    return buildExplanationView(rawDecision, activeSummary?.events || []);
+  }, [rawDecision, explainDecisionId, activeSummary]);
+  const finalEv = activeSummary?.stages.FINAL_DECISION || null;
+  const finalEvMeta = (finalEv?.metadata || {}) as any;
+  const liveReason =
+    (typeof finalEvMeta.reason === "string" && finalEvMeta.reason) ||
+    finalEv?.message ||
+    "";
+
+  useEffect(() => {
+    if (!expanded || activeTab !== "explain") return;
+    if (explainDecisionId == null) {
+      setRawDecision(null);
+      setRawDecisionErr(null);
+      setRawDecisionLoading(false);
+      return;
+    }
+    if (rawDecision && Number(rawDecision.id) === explainDecisionId) return;
+    let cancelled = false;
+    setRawDecisionLoading(true);
+    setRawDecisionErr(null);
+    fetchDecisionDetail(explainDecisionId)
+      .then((d) => {
+        if (cancelled) return;
+        setRawDecision(d);
+        setRawDecisionLoading(false);
+      })
+      .catch((e: any) => {
+        if (cancelled) return;
+        setRawDecisionErr(String(e?.message || e));
+        setRawDecisionLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [expanded, activeTab, explainDecisionId, rawDecision]);
+
+  // ---- Durable event history loading (SQLite-backed, survives restarts)
+  async function loadHistoryPage(cursor?: { beforeTs: number; beforeSeq: number } | null) {
+    if (!activeSym) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      await loadNeuralCoreHistory(activeSym, {
+        limit: 100,
+        beforeTs: cursor ? cursor.beforeTs : null,
+        beforeSeq: cursor ? cursor.beforeSeq : null,
+      });
+    } catch (e: any) {
+      setHistoryError(String(e?.message || e));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  const handleLoadOlder = () => {
+    if (!activeSym || historyLoading) return;
+    if (historyCursor) {
+      if (!historyHasMore) return;
+      void loadHistoryPage(historyCursor);
+    } else if (historyCursor === undefined) {
+      historyAutoLoadedRef.current[activeSym] = true;
+      void loadHistoryPage(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!expanded || activeTab !== "history" || !activeSym) return;
+    if (historyCursor !== undefined) return;
+    if (historyAutoLoadedRef.current[activeSym]) return;
+    historyAutoLoadedRef.current[activeSym] = true;
+    void loadHistoryPage(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, activeTab, activeSym, historyCursor]);
+
+  // History tab shows live + persisted events merged, or the locked decision only
+  const lockedDecisionEvents = useMemo(() => {
+    if (!selectedDecisionId || !activeSummary) return [];
+    const fromMerged = mergedSymbolEvents.filter((e) => e.decisionId === activeSummary.decisionId);
+    return fromMerged.length ? fromMerged : activeSummary.events;
+  }, [selectedDecisionId, activeSummary, mergedSymbolEvents]);
+
+  const historySourceEvents = useMemo(() => {
+    const src = selectedDecisionId && activeSummary ? lockedDecisionEvents : mergedSymbolEvents;
+    return src.slice().sort((a, b) => b.timestamp - a.timestamp || b.seq - a.seq);
+  }, [selectedDecisionId, activeSummary, lockedDecisionEvents, mergedSymbolEvents]);
+
+  const filteredHistoryEvents = useMemo(() => {
+    const q = eventQuery.trim().toLowerCase();
+    return historySourceEvents.filter((ev) => {
+      if (stageFilter && ev.stage !== stageFilter) return false;
+      if (statusFilter && ev.status !== statusFilter) return false;
+      if (q) {
+        const hay = (ev.message + " " + ev.stage + " " + ev.status + " " + ev.symbol + " " + (ev.provider || "") + " " + ev.decisionId).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [historySourceEvents, stageFilter, statusFilter, eventQuery]);
+
+  const exportEventsCsv = () => {
+    const quote = '"';
+    const cell = (v: unknown) => quote + String(v ?? "").split(quote).join(quote + quote) + quote;
+    const headers = "eventId,decisionId,timestamp,symbol,stage,eventType,status,durationMs,provider,direction,confidence,expectedValue,integrityState,message\n";
+    const rows = filteredHistoryEvents
+      .map((e) =>
+        [
+          cell(e.eventId),
+          cell(e.decisionId),
+          String(e.timestamp),
+          cell(e.symbol),
+          cell(e.stage),
+          cell(e.eventType),
+          cell(e.status),
+          String(e.durationMs ?? ""),
+          cell(e.provider ?? ""),
+          cell(e.direction ?? ""),
+          String(e.confidence ?? ""),
+          String(e.expectedValue ?? ""),
+          cell(e.integrityState ?? ""),
+          cell(e.message),
+        ].join(",")
+      )
+      .join("\n");
+    const blob = new Blob([headers + rows], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "neural-audit-" + (activeSym || "all") + "-" + Date.now() + ".csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  // ---- Real telemetry computed from loaded events and decision cycles
+  const telemetry = useMemo(() => {
+    const events = mergedSymbolEvents;
+    const cutoff = now - 60000;
+    const lastMinute = events.filter((e) => e.timestamp >= cutoff).length;
+    const spanMs = events.length > 1 ? Math.max(events[events.length - 1].timestamp - events[0].timestamp, 1000) : 0;
+    const avgRate = spanMs > 0 ? events.length / (spanMs / 60000) : 0;
+    const latencies = cycles
+      .map((c) => c.durationMs)
+      .filter((v): v is number => v != null && Number.isFinite(v) && v > 0);
+    const avgLatency = latencies.length ? latencies.reduce((a, b) => a + b, 0) / latencies.length : null;
+    const sortedLat = [...latencies].sort((a, b) => a - b);
+    const p95Latency = sortedLat.length ? sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))] : null;
+    const stageStats = NODES.map((n) => {
+      const samples = events
+        .filter((e) => e.stage === n.stage && e.durationMs != null && Number.isFinite(e.durationMs) && (e.durationMs as number) >= 0)
+        .map((e) => e.durationMs as number);
+      const avg = samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : null;
+      const max = samples.length ? Math.max(...samples) : null;
+      return { stage: n.stage, label: n.label, count: samples.length, avg, max };
+    });
+    const maxAvg = Math.max(0, ...stageStats.map((s) => s.avg ?? 0));
+    const slowest = [...stageStats].filter((s) => s.avg != null).sort((a, b) => (b.avg as number) - (a.avg as number))[0] || null;
+    const providerCounts: Record<string, number> = {};
+    for (const e of events) {
+      if ((e.stage === "AI_GEMINI" || e.stage === "AI_APPLE") && e.eventType === "completed") {
+        const p = (e.provider || (e.stage === "AI_GEMINI" ? "gemini" : "apple")).toLowerCase();
+        providerCounts[p] = (providerCounts[p] || 0) + 1;
+      }
+    }
+    return {
+      totalEvents: Math.max(historyTotal, events.length),
+      lastMinute,
+      avgRate,
+      avgLatency,
+      p95Latency,
+      latencySamples: latencies.length,
+      stageStats,
+      maxAvg,
+      slowest,
+      providerCounts,
+    };
+  }, [mergedSymbolEvents, cycles, now, historyTotal]);
+
+  const handleOpenInspector = () => {
+    if (finalPersistedId) openDecision(finalPersistedId);
+  };
+
   return (
     <section
       ref={panelRef}
-      className={`nc-panel${collapsed ? " nc-collapsed" : ""}${expanded && !collapsed ? " nc-expanded" : ""}${anyProcessing ? " nc-processing" : ""}`}
+      className={"nc-panel" + (collapsed ? " nc-collapsed" : "") + (expanded && !collapsed ? " nc-expanded" : "") + (anyProcessing ? " nc-processing" : "")}
       aria-label="Real-Time Neural Core"
       data-testid="neural-core-panel"
     >
@@ -484,8 +797,9 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       >
         <div className="nc-head-left">
           <span className="nc-brand-wrap">
-            <Sparkles size={14} strokeWidth={1.8} className={`nc-brand-ic${anyProcessing ? " nc-brand-live" : ""}`} aria-hidden="true" />
+            <Sparkles size={14} strokeWidth={1.8} className={"nc-brand-ic" + (anyProcessing ? " nc-brand-live" : "")} aria-hidden="true" />
             <span className="nc-title">Neural Core</span>
+            <span className="nc-pro-badge">PRO</span>
           </span>
           <span className="nc-divider-v" aria-hidden="true" />
           <span className="nc-sym mono">{activeSym ? short(activeSym) : "—"}</span>
@@ -493,7 +807,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             <span className="nc-price mono">{px(livePrice)}</span>
           )}
           {pct24 != null && (
-            <span className={`nc-pct mono ${Number(pct24) >= 0 ? "up" : "dn"}`}>{sg(pct24, 2, "%")}</span>
+            <span className={"nc-pct mono " + (Number(pct24) >= 0 ? "up" : "dn")}>{sg(pct24, 2, "%")}</span>
           )}
         </div>
 
@@ -508,7 +822,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               <>
                 <span className={dirClass}>{finalDir}</span>
                 <span className="nc-sep" aria-hidden="true">·</span>
-                <span className={evClass}>{finalNetEv != null ? `${finalNetEv >= 0 ? "+" : ""}${fx(finalNetEv, 2)}R` : "—"}</span>
+                <span className={evClass}>{finalNetEv != null ? (finalNetEv >= 0 ? "+" : "") + fx(finalNetEv, 2) + "R" : "—"}</span>
                 {finalIntegrity && (
                   <>
                     <span className="nc-sep" aria-hidden="true">·</span>
@@ -518,7 +832,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               </>
             )}
             <span className="nc-sep nc-hide-md" aria-hidden="true">·</span>
-            <span className={`nc-hide-md ${engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}`}>{engineStatusLabel}</span>
+            <span className={"nc-hide-md " + (engineStatusLabel === "Active" ? "nc-txt-teal" : "dn")}>{engineStatusLabel}</span>
           </div>
         )}
 
@@ -527,7 +841,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             <div className="nc-ctl-group">
               <button
                 type="button"
-                className={`nc-btn${motionOn ? " is-on" : ""}`}
+                className={"nc-btn" + (motionOn ? " is-on" : "")}
                 onClick={toggleMotion}
                 aria-pressed={motionOn}
                 data-tip={motionOn ? "Pause neural animations" : "Resume neural animations"}
@@ -547,15 +861,19 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               </button>
               <button
                 type="button"
-                className={`nc-btn${expanded ? " is-on" : ""}`}
+                className={"nc-btn" + (expanded ? " is-on" : "")}
                 onClick={() => {
-                  if (!expanded) loadNeuralCoreSnapshot(activeSym).catch(() => {});
+                  if (!expanded) {
+                    loadNeuralCoreSnapshot(activeSym).catch(() => {});
+                    loadNeuralCoreHistory(activeSym, { limit: 100 }).catch(() => {});
+                  }
                   setExpanded((x) => !x);
                 }}
                 aria-expanded={expanded}
+                data-tip="Open Neural Core Pro views"
               >
                 {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                <span className="nc-hide-sm">Timeline</span>
+                <span className="nc-hide-sm">Pro</span>
               </button>
             </div>
           )}
@@ -576,298 +894,426 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       {!collapsed && (
         <>
           <div className="nc-body">
-            {/* Primary Bay: Horizontal Neural Pipeline Visualization */}
+            {/* Primary Bay: Horizontal Neural Pipeline + Central Neural Core Visualization */}
             <div className="nc-canvas-bay" role="region" aria-label="AI signal processing pipeline">
-              <svg
-                className={`nc-svg${animEnabled ? " nc-anim" : ""}`}
-                viewBox={`0 0 ${SVG_W} ${SVG_H}`}
-                preserveAspectRatio="xMidYMid meet"
-              >
-                <defs>
-                  <radialGradient id="nc-chamber-glow" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stopColor="var(--accent-hi)" stopOpacity="0.22" />
-                    <stop offset="52%" stopColor="var(--accent)" stopOpacity="0.08" />
-                    <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
-                  </radialGradient>
-                  <filter id="nc-glow-soft" x="-45%" y="-45%" width="190%" height="190%">
-                    <feGaussianBlur stdDeviation="2.4" result="blur" />
-                    <feMerge>
-                      <feMergeNode in="blur" />
-                      <feMergeNode in="SourceGraphic" />
-                    </feMerge>
-                  </filter>
-                </defs>
+              <div className="nc-canvas-inner">
+                <svg
+                  className={"nc-svg" + (animEnabled ? " nc-anim" : "")}
+                  viewBox={"0 0 " + SVG_W + " " + SVG_H}
+                  preserveAspectRatio="xMidYMid meet"
+                  role="img"
+                  aria-label="Neural pipeline visualization"
+                >
+                  <defs>
+                    <radialGradient id="nc-chamber-glow" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="var(--accent-hi)" stopOpacity="0.22" />
+                      <stop offset="52%" stopColor="var(--accent)" stopOpacity="0.08" />
+                      <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-core-halo" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor={coreColor} stopOpacity="0.46" />
+                      <stop offset="44%" stopColor={coreColor} stopOpacity="0.16" />
+                      <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-core-orb" cx="38%" cy="34%" r="68%">
+                      <stop offset="0%" stopColor="#f0fdfa" stopOpacity="0.98" />
+                      <stop offset="42%" stopColor={coreColor} stopOpacity="0.86" />
+                      <stop offset="100%" stopColor={coreColor} stopOpacity="0.34" />
+                    </radialGradient>
+                    <filter id="nc-glow-soft" x="-45%" y="-45%" width="190%" height="190%">
+                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
+                    <filter id="nc-glow-core" x="-90%" y="-90%" width="280%" height="280%">
+                      <feGaussianBlur stdDeviation="4.2" result="blur" />
+                      <feMerge>
+                        <feMergeNode in="blur" />
+                        <feMergeNode in="SourceGraphic" />
+                      </feMerge>
+                    </filter>
+                  </defs>
 
-                {/* Subtle AI Intelligence Chamber framing Gemini / Apple / Consensus */}
-                <g transform="translate(372, 60)">
-                  <ellipse rx="126" ry="54" fill="url(#nc-chamber-glow)" className={animEnabled ? "nc-core-breathe" : ""} />
-                  <ellipse
-                    rx="118"
-                    ry="50"
-                    fill="none"
-                    stroke={isLight ? "rgba(13,122,114,0.2)" : "rgba(45,212,191,0.11)"}
-                    strokeWidth="0.9"
-                    strokeDasharray="3 6"
-                  />
-                </g>
+                  {/* Subtle AI Intelligence Chamber framing Gemini / Apple / Consensus */}
+                  <g transform="translate(372, 60)">
+                    <ellipse rx="126" ry="54" fill="url(#nc-chamber-glow)" className={animEnabled ? "nc-core-breathe" : undefined} />
+                    <ellipse
+                      rx="118"
+                      ry="50"
+                      fill="none"
+                      stroke={isLight ? "rgba(13,122,114,0.2)" : "rgba(45,212,191,0.11)"}
+                      strokeWidth="0.9"
+                      strokeDasharray="3 6"
+                    />
+                  </g>
 
-                {/* Rotating concentric holographic core centered behind provider split */}
-                <g transform="translate(300, 60)">
-                  <circle
-                    r="46"
-                    fill="none"
-                    stroke={isLight ? "rgba(13,122,114,0.22)" : "rgba(45,212,191,0.15)"}
-                    strokeWidth="0.85"
-                    strokeDasharray="2 7"
-                    className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : ""}
-                  />
-                  <circle
-                    r="34"
-                    fill="none"
-                    stroke={isLight ? "rgba(3,105,161,0.26)" : "rgba(56,189,248,0.22)"}
+                  {/* Rotating holographic core centered behind provider split */}
+                  <g transform="translate(300, 60)">
+                    <circle
+                      r="46"
+                      fill="none"
+                      stroke={isLight ? "rgba(13,122,114,0.22)" : "rgba(45,212,191,0.15)"}
+                      strokeWidth="0.85"
+                      strokeDasharray="2 7"
+                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}
+                    />
+                    <circle
+                      r="34"
+                      fill="none"
+                      stroke={isLight ? "rgba(3,105,161,0.26)" : "rgba(56,189,248,0.22)"}
+                      strokeWidth="1"
+                      strokeDasharray="14 20"
+                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}
+                    />
+                  </g>
+
+                  {/* Ambient horizontal guide rails split clear of the AI branch chamber */}
+                  <line
+                    x1="32"
+                    y1="62"
+                    x2="146"
+                    y2="62"
+                    stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
                     strokeWidth="1"
-                    strokeDasharray="14 20"
-                    className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : ""}
+                    strokeDasharray={animEnabled ? "14 28" : "2 6"}
+                    className={animEnabled ? "nc-edge-flow-slow" : undefined}
                   />
-                </g>
+                  <line
+                    x1="460"
+                    y1="62"
+                    x2="1028"
+                    y2="62"
+                    stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
+                    strokeWidth="1"
+                    strokeDasharray={animEnabled ? "14 28" : "2 6"}
+                    className={animEnabled ? "nc-edge-flow-slow" : undefined}
+                  />
 
-                {/* Ambient horizontal guide rail split clear of the AI branch chamber */}
-                <line
-                  x1="32"
-                  y1="62"
-                  x2="146"
-                  y2="62"
-                  stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
-                  strokeWidth="1"
-                  strokeDasharray={animEnabled ? "14 28" : "2 6"}
-                  className={animEnabled ? "nc-edge-flow-slow" : undefined}
-                />
-                <line
-                  x1="460"
-                  y1="62"
-                  x2="1028"
-                  y2="62"
-                  stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
-                  strokeWidth="1"
-                  strokeDasharray={animEnabled ? "14 28" : "2 6"}
-                  className={animEnabled ? "nc-edge-flow-slow" : undefined}
-                />
-
-                {/* Honest single-provider bypass directly into Integrity when consensus did not run */}
-                {isSingleBypass && (() => {
-                  const bypassPath =
-                    nodeStatuses.AI_GEMINI === "completed"
-                      ? "M 314.5 26 C 408 8, 496 14, 551 52"
-                      : "M 314.5 94 C 408 124, 496 118, 551 72";
-                  const bypassBlocked =
-                    nodeStatuses.FORECAST_INTEGRITY === "blocked" || nodeStatuses.FORECAST_INTEGRITY === "failed";
-                  const bypassPulse = nodeStatuses.FORECAST_INTEGRITY === "processing";
-                  const bypassStroke = bypassBlocked
-                    ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
-                    : bypassPulse
-                      ? (isLight ? "rgba(3,105,161,0.92)" : "rgba(56,189,248,0.92)")
-                      : (isLight ? "rgba(13,122,114,0.76)" : "rgba(45,212,191,0.72)");
-                  return (
-                    <g>
-                      <path
-                        d={bypassPath}
-                        fill="none"
-                        stroke={bypassStroke}
-                        strokeWidth={bypassPulse ? 2 : 1.6}
-                        strokeDasharray={animEnabled && !bypassBlocked ? "6 5" : undefined}
-                        className={animEnabled && !bypassBlocked ? (bypassPulse ? "nc-edge-flow-fast" : "nc-edge-flow") : ""}
-                        data-edge="single-bypass"
-                        data-edge-state={bypassBlocked ? "blocked" : bypassPulse ? "pulse" : "active"}
-                      />
-                      {animEnabled && !bypassBlocked && (
-                        <circle
-                          r={bypassPulse ? 3 : 2.5}
-                          fill={bypassPulse ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
-                          filter={isLight ? undefined : "url(#nc-glow-soft)"}
-                        >
-                          <animateMotion dur={bypassPulse ? "1.15s" : "2.6s"} repeatCount="indefinite" path={bypassPath} />
-                        </circle>
-                      )}
-                      {animEnabled && bypassBlocked && (
-                        <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
-                          <animateMotion dur="2.5s" repeatCount="indefinite" path={bypassPath} />
-                        </circle>
-                      )}
+                  {/* Central Neural Core: halo, rings and neuron ring behind the conduits */}
+                  <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} data-testid="neural-core-orb" aria-hidden="true">
+                    <circle r="50" fill="url(#nc-core-halo)" className={animEnabled ? "nc-core-halo-pulse" : undefined} />
+                    <circle
+                      r="33"
+                      fill="none"
+                      stroke={coreColor}
+                      strokeOpacity="0.36"
+                      strokeWidth="0.9"
+                      strokeDasharray="2 6"
+                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}
+                    />
+                    <circle
+                      r="25"
+                      fill="none"
+                      stroke={coreColor}
+                      strokeOpacity="0.3"
+                      strokeWidth="0.8"
+                      strokeDasharray="10 16"
+                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}
+                    />
+                    <g className={animEnabled ? (anyProcessing ? "nc-neuron-ring nc-neuron-fast" : "nc-neuron-ring") : undefined}>
+                      {Array.from({ length: 8 }).map((_, i) => {
+                        const a = (i / 8) * Math.PI * 2;
+                        return (
+                          <circle
+                            key={i}
+                            cx={Math.cos(a) * 35}
+                            cy={Math.sin(a) * 27}
+                            r={i % 2 === 0 ? 1.9 : 1.3}
+                            fill={coreColor}
+                            opacity={i % 2 === 0 ? 0.82 : 0.46}
+                          />
+                        );
+                      })}
                     </g>
-                  );
-                })()}
+                    {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => (
+                      <line key={deg} x1="0" y1="0" x2="16" y2="0" transform={"rotate(" + deg + ")"} stroke={coreColor} strokeOpacity={anyProcessing ? "0.36" : "0.2"} strokeWidth="0.7" />
+                    ))}
+                  </g>
 
-                {/* Synaptic conduits */}
-                {EDGES.map((edge, idx) => {
-                  const state = deriveEdgeActive(activeSummary, edge.from, edge.to);
-                  const fromSt = nodeStatuses[edge.from];
-                  const toSt = nodeStatuses[edge.to];
-                  const blocked = state === "blocked";
-                  const inactive =
-                    state === "inactive" ||
-                    fromSt === "unavailable" ||
-                    toSt === "unavailable" ||
-                    fromSt === "not_executed" ||
-                    toSt === "not_executed";
-                  const isMarketFeed = edge.id === "md-fe";
-                  const liveFeed = isMarketFeed && socketConnected && !isFeedStale;
-                  const stroke = blocked
-                    ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
-                    : state === "active"
-                      ? (isLight ? "rgba(13,122,114,0.88)" : "rgba(45,212,191,0.82)")
-                      : state === "pulse"
+                  {/* Honest single-provider bypass directly into Integrity when consensus did not run */}
+                  {isSingleBypass && (() => {
+                    const bypassPath =
+                      nodeStatuses.AI_GEMINI === "completed"
+                        ? "M 314.5 26 C 408 8, 496 14, 551 52"
+                        : "M 314.5 94 C 408 124, 496 118, 551 72";
+                    const bypassBlocked =
+                      nodeStatuses.FORECAST_INTEGRITY === "blocked" || nodeStatuses.FORECAST_INTEGRITY === "failed";
+                    const bypassPulse = nodeStatuses.FORECAST_INTEGRITY === "processing";
+                    const bypassStroke = bypassBlocked
+                      ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
+                      : bypassPulse
                         ? (isLight ? "rgba(3,105,161,0.92)" : "rgba(56,189,248,0.92)")
-                        : liveFeed
-                          ? (isLight ? "rgba(13,122,114,0.62)" : "rgba(45,212,191,0.52)")
-                          : inactive
-                            ? (isLight ? "rgba(103,129,137,0.34)" : "rgba(91,125,133,0.26)")
-                            : (isLight ? "rgba(13,84,88,0.28)" : "rgba(45,212,191,0.24)");
-                  const animateFlow = animEnabled && !inactive && !blocked;
-                  const showBead = animEnabled && !inactive && !blocked && (state === "pulse" || liveFeed || state === "active");
-                  const beadDur = state === "pulse" ? "1.15s" : liveFeed ? "2.3s" : "3s";
+                        : (isLight ? "rgba(13,122,114,0.76)" : "rgba(45,212,191,0.72)");
+                    return (
+                      <g>
+                        <path
+                          d={bypassPath}
+                          fill="none"
+                          stroke={bypassStroke}
+                          strokeWidth={bypassPulse ? 2 : 1.6}
+                          strokeDasharray={animEnabled && !bypassBlocked ? "6 5" : undefined}
+                          className={animEnabled && !bypassBlocked ? (bypassPulse ? "nc-edge-flow-fast" : "nc-edge-flow") : undefined}
+                          data-edge="single-bypass"
+                          data-edge-state={bypassBlocked ? "blocked" : bypassPulse ? "pulse" : "active"}
+                        />
+                        {animEnabled && !bypassBlocked && (
+                          <circle
+                            r={bypassPulse ? 3 : 2.5}
+                            fill={bypassPulse ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
+                            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+                          >
+                            <animateMotion dur={bypassPulse ? "1.15s" : "2.6s"} repeatCount="indefinite" path={bypassPath} />
+                          </circle>
+                        )}
+                        {animEnabled && bypassBlocked && (
+                          <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
+                            <animateMotion dur="2.5s" repeatCount="indefinite" path={bypassPath} />
+                          </circle>
+                        )}
+                      </g>
+                    );
+                  })()}
 
-                  return (
-                    <g key={edge.id}>
-                      <path
-                        d={edge.d}
-                        fill="none"
-                        stroke={stroke}
-                        strokeWidth={state === "pulse" ? 2.2 : state === "active" ? 1.75 : liveFeed ? 1.55 : 1.15}
-                        strokeDasharray={inactive ? "3 4" : animateFlow ? "6 7" : undefined}
-                        className={
-                          animateFlow
-                            ? state === "pulse"
-                              ? "nc-edge-flow-fast"
-                              : state === "active" || liveFeed
-                                ? "nc-edge-flow"
-                                : "nc-edge-flow-slow"
-                            : undefined
-                        }
-                        data-edge={edge.id}
-                        data-edge-state={state}
-                      />
-                      {showBead && (
+                  {/* Synaptic conduits */}
+                  {EDGES.map((edge, idx) => {
+                    const state = deriveEdgeActive(activeSummary, edge.from, edge.to);
+                    const fromSt = nodeStatuses[edge.from];
+                    const toSt = nodeStatuses[edge.to];
+                    const blocked = state === "blocked";
+                    const inactive =
+                      state === "inactive" ||
+                      fromSt === "unavailable" ||
+                      toSt === "unavailable" ||
+                      fromSt === "not_executed" ||
+                      toSt === "not_executed";
+                    const isMarketFeed = edge.id === "md-fe";
+                    const liveFeed = isMarketFeed && socketConnected && !isFeedStale;
+                    const stroke = blocked
+                      ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
+                      : state === "active"
+                        ? (isLight ? "rgba(13,122,114,0.88)" : "rgba(45,212,191,0.82)")
+                        : state === "pulse"
+                          ? (isLight ? "rgba(3,105,161,0.92)" : "rgba(56,189,248,0.92)")
+                          : liveFeed
+                            ? (isLight ? "rgba(13,122,114,0.62)" : "rgba(45,212,191,0.52)")
+                            : inactive
+                              ? (isLight ? "rgba(103,129,137,0.34)" : "rgba(91,125,133,0.26)")
+                              : (isLight ? "rgba(13,84,88,0.28)" : "rgba(45,212,191,0.24)");
+                    const animateFlow = animEnabled && !inactive && !blocked;
+                    const showBead = animEnabled && !inactive && !blocked && (state === "pulse" || liveFeed || state === "active");
+                    const beadDur = state === "pulse" ? "1.15s" : liveFeed ? "2.3s" : "3s";
+
+                    return (
+                      <g key={edge.id}>
+                        <path
+                          d={edge.d}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={state === "pulse" ? 2.2 : state === "active" ? 1.75 : liveFeed ? 1.55 : 1.15}
+                          strokeDasharray={inactive ? "3 4" : animateFlow ? "6 7" : undefined}
+                          className={
+                            animateFlow
+                              ? state === "pulse"
+                                ? "nc-edge-flow-fast"
+                                : state === "active" || liveFeed
+                                  ? "nc-edge-flow"
+                                  : "nc-edge-flow-slow"
+                              : undefined
+                          }
+                          data-edge={edge.id}
+                          data-edge-state={state}
+                        />
+                        {showBead && (
+                          <circle
+                            r={state === "pulse" ? 3 : 2.1}
+                            fill={state === "pulse" ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
+                            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+                          >
+                            <animateMotion dur={beadDur} begin={(idx * 0.22).toFixed(2) + "s"} repeatCount="indefinite" path={edge.d} />
+                          </circle>
+                        )}
+                        {animEnabled && isMarketFeed && tickPulseKey > 0 && (
+                          <circle
+                            key={"tk-" + tickPulseKey}
+                            r="3.2"
+                            fill={isLight ? "#0f766e" : "#99f6e4"}
+                            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+                          >
+                            <animateMotion dur="0.72s" fill="freeze" path={edge.d} />
+                            <animate attributeName="opacity" from="1" to="0" dur="0.72s" fill="freeze" />
+                          </circle>
+                        )}
+                        {animEnabled && blocked && (
+                          <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
+                            <animateMotion dur="2.5s" repeatCount="indefinite" path={edge.d} />
+                          </circle>
+                        )}
+                      </g>
+                    );
+                  })}
+
+                  {/* Central Neural Core orb (above conduits, below nodes) */}
+                  <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} aria-hidden="true">
+                    <circle
+                      r="15.5"
+                      fill="url(#nc-core-orb)"
+                      stroke={coreColor}
+                      strokeWidth={anyProcessing ? 2 : 1.35}
+                      filter={!isLight ? "url(#nc-glow-core)" : undefined}
+                      className={animEnabled && anyProcessing ? "nc-core-orb-pulse" : undefined}
+                    />
+                    <circle
+                      r="7.4"
+                      fill="none"
+                      stroke={isLight ? "rgba(13,122,114,0.5)" : "rgba(236,254,255,0.55)"}
+                      strokeWidth="0.8"
+                      strokeDasharray="2 3"
+                    />
+                    <circle
+                      r="5.8"
+                      fill={isLight ? "#ffffff" : "#f0fdfa"}
+                      opacity={isLight ? 0.92 : 0.86}
+                      className={animEnabled ? "nc-core-inner-pulse" : undefined}
+                    />
+                    <polygon
+                      points="0,-10 10,0 0,10 -10,0"
+                      fill="none"
+                      stroke={isLight ? "#0d7a72" : "#ecfeff"}
+                      strokeWidth="1.1"
+                      opacity={0.85}
+                      className={
+                        animEnabled
+                          ? anyProcessing
+                            ? "nc-core-diamond nc-core-diamond-fast"
+                            : "nc-core-diamond"
+                          : undefined
+                      }
+                    />
+                  </g>
+
+                  {/* Multi-layered Glass Pipeline Nodes with Crisp Inline Icons */}
+                  {NODES.map((n) => {
+                    const st = nodeStatuses[n.stage];
+                    const tone = statusTone(st);
+                    const color = toneHex(tone);
+                    const isSel = selectedStage === n.stage;
+                    const isUnavailable = st === "unavailable" || st === "not_executed";
+                    const showPulseRing = animEnabled && st === "processing";
+
+                    return (
+                      <g
+                        key={n.stage}
+                        className="nc-node"
+                        transform={"translate(" + n.x + ", " + n.y + ")"}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={n.label + ": " + stageStatusDisplay(st)}
+                        data-stage={n.stage}
+                        data-status={st}
+                        onClick={() => setSelectedStage((prev) => (prev === n.stage ? null : n.stage))}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedStage((prev) => (prev === n.stage ? null : n.stage));
+                          }
+                        }}
+                      >
+                        {showPulseRing && (
+                          <circle r={n.r + 6} fill="none" stroke={color} strokeWidth="1.4" className="nc-node-pulse" />
+                        )}
+                        {animEnabled && n.stage === "MARKET_DATA" && !isFeedStale && tickPulseKey > 0 && (
+                          <circle key={"mr-" + tickPulseKey} r={n.r + 2} fill="none" stroke={isLight ? "#0d7a72" : "#5eead4"} strokeWidth="1.3" className="nc-tick-ripple" />
+                        )}
+                        {animEnabled && (st === "completed" || st === "authorized" || (n.stage === "MARKET_DATA" && socketConnected && !isFeedStale)) && (
+                          <circle r={n.r + 4} fill="none" stroke={color} strokeWidth="0.9" className="nc-node-ambient-breathe" />
+                        )}
                         <circle
-                          r={state === "pulse" ? 3 : 2.1}
-                          fill={state === "pulse" ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
-                          filter={isLight ? undefined : "url(#nc-glow-soft)"}
-                        >
-                          <animateMotion dur={beadDur} begin={`${(idx * 0.22).toFixed(2)}s`} repeatCount="indefinite" path={edge.d} />
-                        </circle>
-                      )}
-                      {animEnabled && isMarketFeed && tickPulseKey > 0 && (
+                          r={n.r + 5.5}
+                          fill="none"
+                          stroke="var(--accent-hi)"
+                          strokeWidth="1.1"
+                          className={isSel ? "nc-node-ring-sel" : "nc-node-hover-ring"}
+                        />
                         <circle
-                          key={`tk-${tickPulseKey}`}
-                          r="3.2"
-                          fill={isLight ? "#0f766e" : "#99f6e4"}
-                          filter={isLight ? undefined : "url(#nc-glow-soft)"}
-                        >
-                          <animateMotion dur="0.72s" fill="freeze" path={edge.d} />
-                          <animate attributeName="opacity" from="1" to="0" dur="0.72s" fill="freeze" />
-                        </circle>
-                      )}
-                      {animEnabled && blocked && (
-                        <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
-                          <animateMotion dur="2.5s" repeatCount="indefinite" path={edge.d} />
-                        </circle>
-                      )}
-                    </g>
-                  );
-                })}
+                          r={n.r}
+                          fill={isUnavailable ? "var(--nc-node-bg-off)" : "var(--nc-node-bg)"}
+                          stroke={color}
+                          strokeWidth={st === "authorized" || st === "processing" || isSel ? 2 : 1.35}
+                          strokeDasharray={isUnavailable ? "3 3" : undefined}
+                          filter={!isLight && (st === "authorized" || st === "processing" || st === "completed") ? "url(#nc-glow-soft)" : undefined}
+                        />
+                        {!isUnavailable && (
+                          <circle r={n.r - 3.2} fill="none" stroke={color} strokeWidth="0.6" opacity="0.28" />
+                        )}
+                        <NodeIcon stage={n.stage} color={isUnavailable ? "var(--faint)" : color} status={st} />
+                        <text y={n.r + 11.5} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
+                          {n.label}
+                        </text>
+                        <text y={n.r + 22} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.4" fontFamily="var(--mono)">
+                          {nodeSub(n.stage).slice(0, 15)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
 
-                {/* Multi-layered Glass Pipeline Nodes with Crisp Inline Icons */}
-                {NODES.map((n) => {
-                  const st = nodeStatuses[n.stage];
-                  const tone = statusTone(st);
-                  const color = toneHex(tone);
-                  const isSel = selectedStage === n.stage;
-                  const isUnavailable = st === "unavailable" || st === "not_executed";
-                  const showPulseRing = animEnabled && st === "processing";
+                {/* Real-time processing strip: live stage, elapsed timer, progress and latest event */}
+                <div className={"nc-live-strip" + (anyProcessing ? " is-active" : "")} aria-live="polite">
+                  <span className={"nc-live-dot" + (anyProcessing ? " is-hot" : activeSym ? " is-on" : "")} aria-hidden="true" />
+                  {activeStageInfo ? (
+                    <>
+                      <span className="nc-live-k">Processing</span>
+                      <span className="nc-live-stage mono">{formatStageShortLabel(activeStageInfo.stage)}</span>
+                      <span className="nc-live-elapsed mono">
+                        {activeStageInfo.event ? fmtDurMs(Math.max(0, now - activeStageInfo.event.timestamp)) : "live"}
+                      </span>
+                      <span className="nc-live-bar" aria-hidden="true">
+                        <i style={{ width: liveProgressPct + "%" }} />
+                      </span>
+                      <span className="nc-live-msg" title={liveLatestEvent?.message || ""}>
+                        {liveLatestEvent?.message || "Pipeline processing…"}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="nc-live-k">Latest</span>
+                      <span className="nc-live-stage mono">{liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage) : "Idle"}</span>
+                      <span className={"nc-live-msg" + (liveLatestEvent ? "" : " is-empty")} title={liveLatestEvent?.message || ""}>
+                        {liveLatestEvent ? liveLatestEvent.message : "Waiting for the next pipeline event…"}
+                      </span>
+                      <span className="nc-live-rate mono">{eventsPerMin}/min</span>
+                    </>
+                  )}
+                </div>
 
-                  return (
-                    <g
-                      key={n.stage}
-                      className="nc-node"
-                      transform={`translate(${n.x}, ${n.y})`}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`${n.label}: ${stageStatusDisplay(st)}`}
-                      data-stage={n.stage}
-                      data-status={st}
-                      onClick={() => setSelectedStage((prev) => (prev === n.stage ? null : n.stage))}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedStage((prev) => (prev === n.stage ? null : n.stage));
-                        }
-                      }}
-                    >
-                      {showPulseRing && (
-                        <circle r={n.r + 6} fill="none" stroke={color} strokeWidth="1.4" className="nc-node-pulse" />
-                      )}
-                      {animEnabled && n.stage === "MARKET_DATA" && !isFeedStale && tickPulseKey > 0 && (
-                        <circle key={`mr-${tickPulseKey}`} r={n.r + 2} fill="none" stroke={isLight ? "#0d7a72" : "#5eead4"} strokeWidth="1.3" className="nc-tick-ripple" />
-                      )}
-                      {animEnabled && (st === "completed" || st === "authorized" || (n.stage === "MARKET_DATA" && socketConnected && !isFeedStale)) && (
-                        <circle r={n.r + 4} fill="none" stroke={color} strokeWidth="0.9" className="nc-node-ambient-breathe" />
-                      )}
-                      <circle
-                        r={n.r + 5.5}
-                        fill="none"
-                        stroke="var(--accent-hi)"
-                        strokeWidth="1.1"
-                        className={isSel ? "nc-node-ring-sel" : "nc-node-hover-ring"}
-                      />
-                      {/* Outer glass rim */}
-                      <circle
-                        r={n.r}
-                        fill={isUnavailable ? "var(--nc-node-bg-off)" : "var(--nc-node-bg)"}
-                        stroke={color}
-                        strokeWidth={st === "authorized" || st === "processing" || isSel ? 2 : 1.35}
-                        strokeDasharray={isUnavailable ? "3 3" : undefined}
-                        filter={!isLight && (st === "authorized" || st === "processing" || st === "completed") ? "url(#nc-glow-soft)" : undefined}
-                      />
-                      {/* Delicate inner bevel ring */}
-                      {!isUnavailable && (
-                        <circle r={n.r - 3.2} fill="none" stroke={color} strokeWidth="0.6" opacity="0.28" />
-                      )}
-                      <NodeIcon stage={n.stage} color={isUnavailable ? "var(--faint)" : color} status={st} />
-                      <text y={n.r + 11.5} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
-                        {n.label}
-                      </text>
-                      <text y={n.r + 22} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.4" fontFamily="var(--mono)">
-                        {nodeSub(n.stage).slice(0, 15)}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-
-              {/* Compact Mobile Step Grid (replaces SVG <= 780px to avoid horizontal scrolling) */}
-              <div className="nc-mobile-steps" role="list" aria-label="Pipeline stages">
-                {NODES.map((n) => {
-                  const st = nodeStatuses[n.stage];
-                  const tone = statusTone(st);
-                  const isSel = selectedStage === n.stage;
-                  return (
-                    <button
-                      key={n.stage}
-                      type="button"
-                      role="listitem"
-                      className={`nc-m-step nc-m-tone-${tone}${isSel ? " is-sel" : ""}`}
-                      onClick={() => setSelectedStage((prev) => (prev === n.stage ? null : n.stage))}
-                    >
-                      <span className="nc-m-label">{n.label}</span>
-                      <span className={`nc-m-sub mono nc-tone-${tone}`}>{nodeSub(n.stage)}</span>
-                    </button>
-                  );
-                })}
+                {/* Compact Mobile Step Grid (replaces SVG <= 780px to avoid horizontal scrolling) */}
+                <div className="nc-mobile-steps" role="list" aria-label="Pipeline stages">
+                  {NODES.map((n) => {
+                    const st = nodeStatuses[n.stage];
+                    const tone = statusTone(st);
+                    const isSel = selectedStage === n.stage;
+                    return (
+                      <button
+                        key={n.stage}
+                        type="button"
+                        role="listitem"
+                        className={"nc-m-step nc-m-tone-" + tone + (isSel ? " is-sel" : "")}
+                        onClick={() => setSelectedStage((prev) => (prev === n.stage ? null : n.stage))}
+                      >
+                        <span className="nc-m-label">{n.label}</span>
+                        <span className={"nc-m-sub mono nc-tone-" + tone}>{nodeSub(n.stage)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
             {/* Right Bay: Clean Organized 2x2 Signal Verdict Card */}
             <aside
-              className={`nc-verdict-bay ${verdictTone}${isSignalStale ? " nc-stale" : ""}`}
+              className={"nc-verdict-bay " + verdictTone + (isSignalStale ? " nc-stale" : "")}
               data-decision={finalDir}
               data-stale={isSignalStale ? "1" : "0"}
               aria-label="Signal verdict summary"
@@ -875,21 +1321,21 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               <div className="nc-kpi-grid">
                 <div className="nc-kpi">
                   <span className="nc-kpi-l">Signal</span>
-                  <b className={`nc-kpi-v mono ${dirClass}`}>{finalDir}</b>
+                  <b className={"nc-kpi-v mono " + dirClass}>{finalDir}</b>
                 </div>
                 <div className="nc-kpi">
                   <span className="nc-kpi-l">Net EV</span>
-                  <b className={`nc-kpi-v mono ${evClass}`}>
-                    {finalNetEv != null ? `${finalNetEv >= 0 ? "+" : ""}${fx(finalNetEv, 2)}R` : "—"}
+                  <b className={"nc-kpi-v mono " + evClass}>
+                    {finalNetEv != null ? (finalNetEv >= 0 ? "+" : "") + fx(finalNetEv, 2) + "R" : "—"}
                   </b>
                 </div>
                 <div className="nc-kpi">
                   <span className="nc-kpi-l">Confidence</span>
-                  <b className="nc-kpi-v mono">{finalConf != null ? `${Math.round(finalConf * 100)}%` : "—"}</b>
+                  <b className="nc-kpi-v mono">{finalConf != null ? Math.round(finalConf * 100) + "%" : "—"}</b>
                 </div>
                 <div className="nc-kpi">
                   <span className="nc-kpi-l">Integrity</span>
-                  <b className={`nc-kpi-v mono ${intClass}`}>{finalIntegrity || "—"}</b>
+                  <b className={"nc-kpi-v mono " + intClass}>{finalIntegrity || "—"}</b>
                 </div>
               </div>
 
@@ -898,14 +1344,14 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   <span className={engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}>{engineStatusLabel}</span>
                   {" · "}
                   {signalAgeSec != null
-                    ? `${age(signalAgeSec)}${isSignalStale ? " stale" : " ago"}`
+                    ? age(signalAgeSec) + (isSignalStale ? " stale" : " ago")
                     : tickerAge != null
-                      ? `feed ${Math.round(tickerAge)}s`
+                      ? "feed " + Math.round(tickerAge) + "s"
                       : socketConnected
                         ? "waiting"
                         : "offline"}
-                  {cycleMs != null ? ` · ${cycleMs >= 1000 ? `${(cycleMs / 1000).toFixed(1)}s` : `${cycleMs}ms`}` : ""}
-                  {modeLabel ? ` · ${modeLabel}` : ""}
+                  {cycleMs != null ? " · " + (cycleMs >= 1000 ? (cycleMs / 1000).toFixed(1) + "s" : cycleMs + "ms") : ""}
+                  {modeLabel ? " · " + modeLabel : ""}
                 </span>
                 {finalPersistedId != null && (
                   <button type="button" className="nc-inspect-btn" onClick={handleOpenInspector}>
@@ -919,11 +1365,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
 
           {/* Contextual Stage Inspector Strip (appears only on click) */}
           {inspectedStage && (
-            <div className="nc-stage-detail" role="region" aria-label={`${formatStageShortLabel(inspectedStage)} details`}>
+            <div className="nc-stage-detail" role="region" aria-label={formatStageShortLabel(inspectedStage) + " details"}>
               <div className="nc-detail-row">
                 <b>{formatStageShortLabel(inspectedStage)}</b>
                 <span className="nc-sep" aria-hidden="true">·</span>
-                <span className={`mono nc-tone-${statusTone(nodeStatuses[inspectedStage])}`}>
+                <span className={"mono nc-tone-" + statusTone(nodeStatuses[inspectedStage])}>
                   {stageStatusDisplay(nodeStatuses[inspectedStage])}
                 </span>
                 {inspectedEvent?.durationMs != null && (
@@ -939,15 +1385,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   </>
                 )}
                 <span className="nc-detail-inline-msg muted">
-                  {inspectedEvent?.message || (
-                    inspectedStage === "AI_APPLE" && !providers?.apple.available
-                      ? providers?.apple.reason || "Unavailable on this platform."
-                      : inspectedStage === "AI_GEMINI" && !providers?.gemini.available
-                        ? providers?.gemini.reason || "GEMINI_API_KEY not configured."
-                        : inspectedStage === "AI_CONSENSUS"
-                          ? providers?.consensusNote || "Single-provider inference active; dual-provider consensus was not executed."
-                          : "Awaiting live event for this stage."
-                  )}
+                  {inspectedEvent?.message || awaitingStageMessage(inspectedStage, nodeStatuses[inspectedStage], providers)}
                 </span>
                 {selectedStage && (
                   <button type="button" className="nc-btn nc-detail-close" onClick={() => setSelectedStage(null)}>
@@ -957,7 +1395,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               </div>
               {selectedStage && inspectedEvent?.metadata && Object.keys(inspectedEvent.metadata).length > 0 && (
                 <div className="nc-detail-meta mono">
-                  {Object.entries(inspectedEvent.metadata).slice(0, 8).map(([k, v]) => (
+                  {Object.entries(inspectedEvent.metadata).slice(0, 10).map(([k, v]) => (
                     <span key={k}>
                       <i className="muted">{k.replace(/_/g, " ")}:</i>{" "}
                       {Array.isArray(v)
@@ -974,293 +1412,874 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             </div>
           )}
 
-          {/* Expanded Lower Section: 4-Pillar Neural Core Pro Advanced Dashboard */}
-          {expanded && (() => {
-            const [activeTab, setActiveTab] = useState<"timeline" | "telemetry" | "explain" | "recent">("timeline");
-            const [eventQuery, setEventQuery] = useState("");
-            const [stageFilter, setStageFilter] = useState<string>("");
-            const [statusFilter, setStatusFilter] = useState<string>("");
-
-            const allEvents = selectedDecisionId && activeSummary ? activeSummary.events : symbolEvents;
-            const filteredEvents = allEvents.filter((ev) => {
-              if (stageFilter && ev.stage !== stageFilter) return false;
-              if (statusFilter && ev.status !== statusFilter) return false;
-              if (eventQuery && !`${ev.message} ${ev.stage} ${ev.status} ${ev.symbol}`.toLowerCase().includes(eventQuery.toLowerCase())) return false;
-              return true;
-            }).slice().reverse();
-
-            const exportEventsCsv = () => {
-              const headers = "eventId,decisionId,timestamp,symbol,stage,eventType,status,durationMs,provider,direction,confidence,expectedValue,integrityState,message\n";
-              const rows = filteredEvents.map((e) => `"${e.eventId}","${e.decisionId}",${e.timestamp},"${e.symbol}","${e.stage}","${e.eventType}","${e.status}",${e.durationMs ?? ""},"${e.provider ?? ""}","${e.direction ?? ""}",${e.confidence ?? ""},${e.expectedValue ?? ""},"${e.integrityState ?? ""}","${e.message.replace(/"/g, '""')}"`).join("\n");
-              const blob = new Blob([headers + rows], { type: "text/csv" });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = `neural-audit-${activeSym || "all"}-${Date.now()}.csv`;
-              a.click();
-              setTimeout(() => URL.revokeObjectURL(url), 1000);
-            };
-
-            const latestActiveEv = activeSummary?.stages.FINAL_DECISION || activeSummary?.stages.AI_GEMINI || activeSummary?.stages.AI_APPLE;
-            const explainMeta = (latestActiveEv?.metadata as any) || {};
-
-            return (
-              <div className="nc-expanded-wrap">
-                <div className="nc-tabs-bar" role="tablist" aria-label="Neural Core Pro advanced views">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "timeline"}
-                    className={`nc-tab-btn${activeTab === "timeline" ? " is-on" : ""}`}
-                    onClick={() => setActiveTab("timeline")}
-                  >
-                    <Activity size={13} aria-hidden="true" />
-                    <span>Audit &amp; Timeline ({filteredEvents.length})</span>
+          {/* Expanded Lower Section: Neural Core Pro Dashboard */}
+          {expanded && (
+            <div className="nc-expanded-wrap">
+              <div className="nc-tabs-bar" role="tablist" aria-label="Neural Core Pro views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "live"}
+                  className={`nc-tab-btn${activeTab === "live" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("live")}
+                >
+                  <Activity size={13} aria-hidden="true" />
+                  <span>Live Trace ({symbolEvents.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "history"}
+                  className={`nc-tab-btn${activeTab === "history" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("history")}
+                >
+                  <History size={13} aria-hidden="true" />
+                  <span>
+                    Event History ({mergedSymbolEvents.length}
+                    {historyTotal > mergedSymbolEvents.length ? ` / ${historyTotal}` : ""})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "explain"}
+                  className={`nc-tab-btn${activeTab === "explain" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("explain")}
+                >
+                  <Sparkles size={13} aria-hidden="true" />
+                  <span>Decision X-Ray</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "telemetry"}
+                  className={`nc-tab-btn${activeTab === "telemetry" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("telemetry")}
+                >
+                  <Cpu size={13} aria-hidden="true" />
+                  <span>Telemetry</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "cycles"}
+                  className={`nc-tab-btn${activeTab === "cycles" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("cycles")}
+                >
+                  <Layers size={13} aria-hidden="true" />
+                  <span>Cycles ({cycles.length})</span>
+                </button>
+                <span className="grow" />
+                {selectedDecisionId && (
+                  <button type="button" className="nc-btn nc-sm" onClick={() => setSelectedDecisionId(null)}>
+                    Clear Decision Lock
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "telemetry"}
-                    className={`nc-tab-btn${activeTab === "telemetry" ? " is-on" : ""}`}
-                    onClick={() => setActiveTab("telemetry")}
-                  >
-                    <Cpu size={13} aria-hidden="true" />
-                    <span>Tensor Telemetry</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "explain"}
-                    className={`nc-tab-btn${activeTab === "explain" ? " is-on" : ""}`}
-                    onClick={() => setActiveTab("explain")}
-                  >
-                    <Sparkles size={13} aria-hidden="true" />
-                    <span>Explainability X-Ray</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "recent"}
-                    className={`nc-tab-btn${activeTab === "recent" ? " is-on" : ""}`}
-                    onClick={() => setActiveTab("recent")}
-                  >
-                    <Layers size={13} aria-hidden="true" />
-                    <span>Recent Cycles ({recentDecisions.length})</span>
-                  </button>
-                  <span className="grow" />
-                  {selectedDecisionId && (
-                    <button type="button" className="nc-btn nc-sm" onClick={() => setSelectedDecisionId(null)}>
-                      Clear Decision Lock
-                    </button>
-                  )}
-                </div>
+                )}
+              </div>
 
-                {activeTab === "timeline" && (
-                  <div className="nc-pane nc-pane-full">
-                    <div className="nc-filter-toolbar">
-                      <div className="nc-search-box">
-                        <Search size={13} className="muted" aria-hidden="true" />
-                        <input
-                          type="text"
-                          placeholder="Search telemetry events, stages, messages…"
-                          value={eventQuery}
-                          onChange={(e) => setEventQuery(e.target.value)}
-                        />
+              {activeTab === "live" && (
+                <div className="nc-pane nc-pane-full">
+                  <div className="nc-pane-h">
+                    <b>Live Pipeline Trace · {activeSym ? short(activeSym) : "—"}</b>
+                    <span className="muted mono">
+                      {activeStageInfo
+                        ? `Running ${formatStageShortLabel(activeStageInfo.stage)}`
+                        : activeSummary
+                          ? "Cycle idle"
+                          : "No cycle yet"}
+                      {activeSummary ? ` · ${activeSummary.decisionId}` : ""}
+                    </span>
+                  </div>
+                  <div className="nc-trace-grid">
+                    {NODES.map((n, idx) => {
+                      const st = nodeStatuses[n.stage];
+                      const ev = activeSummary?.stages[n.stage] || null;
+                      const tone = statusTone(st);
+                      const liveElapsed = ev && st === "processing" ? Math.max(0, now - ev.timestamp) : null;
+                      const dur = ev?.durationMs != null ? ev.durationMs : liveElapsed;
+                      const msg = ev?.message || awaitingStageMessage(n.stage, st, providers);
+                      return (
+                        <div key={n.stage} className={`nc-trace-row${st === "processing" ? " is-active" : ""}`}>
+                          <span className="nc-trace-idx mono">{String(idx + 1).padStart(2, "0")}</span>
+                          <span className={`nc-trace-stage nc-tone-${tone}`}>{n.label}</span>
+                          <span className={`nc-trace-status mono nc-tone-${tone}`}>{stageStatusDisplay(st)}</span>
+                          <span className="nc-trace-dur mono">{dur != null ? fmtDurMs(dur) : "—"}</span>
+                          <span className="nc-trace-msg" title={msg}>{msg}</span>
+                          <span className="nc-trace-meta mono muted">
+                            {ev?.provider ? ev.provider : ""}
+                            {ev?.confidence != null ? ` ${Math.round(ev.confidence * 100)}%` : ""}
+                            {ev?.expectedValue != null ? ` ${ev.expectedValue >= 0 ? "+" : ""}${ev.expectedValue.toFixed(2)}R` : ""}
+                            {ev?.timestamp ? ` ${hhmmss(ev.timestamp / 1000)}` : ""}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
+                    <b>Live Event Stream</b>
+                    <span className="muted mono">
+                      {symbolEvents.length} live events · {eventsPerMin}/min
+                    </span>
+                  </div>
+                  <div className="nc-timeline scroll">
+                    {symbolEvents.length === 0 ? (
+                      <div className="nc-empty">
+                        Live pipeline events for {activeSym || "this symbol"} stream here as the engine runs.
                       </div>
-                      <select className="nc-select" value={stageFilter} onChange={(e) => setStageFilter(e.target.value)} aria-label="Filter by stage">
-                        <option value="">All stages</option>
-                        {NODES.map((n) => <option key={n.stage} value={n.stage}>{n.label}</option>)}
-                      </select>
-                      <select className="nc-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
-                        <option value="">All statuses</option>
-                        <option value="completed">Completed</option>
-                        <option value="processing">Processing</option>
-                        <option value="blocked">Blocked</option>
-                        <option value="failed">Failed</option>
-                        <option value="authorized">Authorized</option>
-                      </select>
-                      {filteredEvents.length > 0 && (
-                        <button type="button" className="nc-btn nc-btn-accent" onClick={exportEventsCsv} data-tip="Export filtered audit log to CSV">
-                          <Download size={12} aria-hidden="true" />
-                          <span>Export CSV</span>
-                        </button>
-                      )}
-                    </div>
-                    <div className="nc-timeline scroll">
-                      {filteredEvents.length === 0 ? (
-                        <div className="nc-empty">No telemetry events match the active search or filters.</div>
-                      ) : (
-                        filteredEvents.map((ev) => (
+                    ) : (
+                      symbolEvents
+                        .slice()
+                        .reverse()
+                        .slice(0, 80)
+                        .map((ev) => (
                           <div key={ev.eventId} className="nc-tl-row">
                             <span className="mono muted nc-tl-ts">{hhmmss(ev.timestamp / 1000)}</span>
-                            <span className={`mono nc-tl-st nc-tone-${statusTone(ev.status)}`}>{formatStageShortLabel(ev.stage)}</span>
+                            <span className={`mono nc-tl-st nc-tone-${statusTone(ev.status)}`}>
+                              {formatStageShortLabel(ev.stage)}
+                            </span>
                             <span className="nc-tl-msg">{ev.message}</span>
-                            {ev.confidence != null && <span className="mono nc-txt-teal">{Math.round(ev.confidence * 100)}%</span>}
-                            <span className="mono muted nc-tl-dur">{ev.durationMs != null ? `${ev.durationMs}ms` : ""}</span>
+                            {ev.confidence != null && (
+                              <span className="mono nc-txt-teal">{Math.round(ev.confidence * 100)}%</span>
+                            )}
+                            <span className="mono muted nc-tl-dur">{fmtDurMs(ev.durationMs)}</span>
                           </div>
                         ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "history" && (
+                <div className="nc-pane nc-pane-full">
+                  <div className="nc-filter-toolbar">
+                    <div className="nc-search-box">
+                      <Search size={13} className="muted" aria-hidden="true" />
+                      <input
+                        type="text"
+                        placeholder="Search events, stages, decisions, providers…"
+                        value={eventQuery}
+                        onChange={(e) => setEventQuery(e.target.value)}
+                      />
+                    </div>
+                    <select
+                      className="nc-select"
+                      value={stageFilter}
+                      onChange={(e) => setStageFilter(e.target.value)}
+                      aria-label="Filter by stage"
+                    >
+                      <option value="">All stages</option>
+                      {NODES.map((n) => (
+                        <option key={n.stage} value={n.stage}>
+                          {n.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="nc-select"
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                      aria-label="Filter by status"
+                    >
+                      <option value="">All statuses</option>
+                      {STAGE_STATUS_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                    {filteredHistoryEvents.length > 0 && (
+                      <button
+                        type="button"
+                        className="nc-btn nc-btn-accent"
+                        onClick={exportEventsCsv}
+                        data-tip="Export filtered event history to CSV"
+                      >
+                        <Download size={12} aria-hidden="true" />
+                        <span>Export CSV</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="nc-history-meta mono muted">
+                    {selectedDecisionId && activeSummary
+                      ? `Locked to decision ${activeSummary.decisionId} · `
+                      : ""}
+                    Showing {filteredHistoryEvents.length} of {historySourceEvents.length} loaded events
+                    {historyTotal > 0 ? ` · ${historyTotal} stored for ${activeSym}` : ""}
+                    {historyCursor === undefined ? " · loading durable history…" : ""}
+                  </div>
+                  <div className="nc-timeline scroll">
+                    {historyLoading && mergedSymbolEvents.length === 0 ? (
+                      <div className="nc-empty">
+                        <Loader2 size={13} className="spin" aria-hidden="true" /> Loading persisted event history…
+                      </div>
+                    ) : filteredHistoryEvents.length === 0 ? (
+                      <div className="nc-empty">
+                        {mergedSymbolEvents.length === 0
+                          ? "No neural events have been recorded for this symbol yet."
+                          : "No events match the active search or filters."}
+                      </div>
+                    ) : (
+                      filteredHistoryEvents.map((ev) => (
+                        <div key={ev.eventId} className="nc-tl-row">
+                          <span className="mono muted nc-tl-ts">{hhmmss(ev.timestamp / 1000)}</span>
+                          <span className={`mono nc-tl-st nc-tone-${statusTone(ev.status)}`}>
+                            {formatStageShortLabel(ev.stage)}
+                          </span>
+                          <span className="nc-tl-msg">{ev.message}</span>
+                          <span className="mono muted nc-tl-dec" title={ev.decisionId}>
+                            {ev.decisionId.length > 22 ? ev.decisionId.slice(-20) : ev.decisionId}
+                          </span>
+                          {ev.confidence != null && (
+                            <span className="mono nc-txt-teal">{Math.round(ev.confidence * 100)}%</span>
+                          )}
+                          <span className="mono muted nc-tl-dur">{fmtDurMs(ev.durationMs)}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <div className="nc-history-foot">
+                    {historyError && <span className="dn mono nc-history-err">{historyError}</span>}
+                    <span className="muted mono nc-history-count">
+                      {historyHasMore
+                        ? "More persisted events are available on the server."
+                        : historyCursor === undefined
+                          ? ""
+                          : "Beginning of persisted history reached."}
+                    </span>
+                    <button
+                      type="button"
+                      className="nc-btn"
+                      disabled={historyLoading || !historyHasMore}
+                      onClick={handleLoadOlder}
+                    >
+                      {historyLoading ? (
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                      ) : (
+                        <History size={12} aria-hidden="true" />
                       )}
+                      <span>{historyLoading ? "Loading…" : "Load older"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "explain" && (
+                <div className="nc-pane nc-pane-full">
+                  {explainDecisionId == null ? (
+                    <div className="nc-empty">
+                      No persisted decision is attached to the current cycle yet. Run a forecast to populate the X-Ray.
+                    </div>
+                  ) : rawDecisionLoading && !explanation ? (
+                    <div className="nc-empty">
+                      <Loader2 size={13} className="spin" aria-hidden="true" /> Loading persisted decision #
+                      {explainDecisionId}…
+                    </div>
+                  ) : rawDecisionErr ? (
+                    <div className="nc-empty">
+                      Could not load decision #{explainDecisionId}: {rawDecisionErr}
+                    </div>
+                  ) : !explanation ? (
+                    <div className="nc-empty">Decision #{explainDecisionId} has no stored explanation yet.</div>
+                  ) : (
+                    <>
+                      <div className="nc-xray-head">
+                        <div className="nc-xray-title">
+                          <span className="nc-pane-k mono">Decision #{explanation.decisionId}</span>
+                          <b className={"nc-xray-act mono " + actionToneClass(explanation.action)}>
+                            {String(explanation.action || "flat").toUpperCase()}
+                          </b>
+                          <span className="muted mono">
+                            {explanation.symbol} · {hhmmss(explanation.ts / 1000)}
+                          </span>
+                        </div>
+                        <div className="nc-xray-badges mono">
+                          <span
+                            className={
+                              explanation.integrityState === "VALID"
+                                ? "nc-txt-teal"
+                                : explanation.integrityState
+                                  ? "nc-txt-warn"
+                                  : "muted"
+                            }
+                          >
+                            {explanation.integrityState || "—"}
+                          </span>
+                          <span className="muted">
+                            {explanation.provider}
+                            {explanation.model ? " / " + explanation.model : ""}
+                          </span>
+                          {explanation.latencyMs != null && (
+                            <span className="muted">{fmtDurMs(explanation.latencyMs)}</span>
+                          )}
+                          <button
+                            type="button"
+                            className="nc-btn nc-sm"
+                            onClick={() => openDecision(explanation.decisionId)}
+                          >
+                            <FileSearch size={11} aria-hidden="true" />
+                            <span>Open Inspector</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="nc-explain-grid">
+                        <div className="nc-exp-card">
+                          <h4>Why This Decision? · Gates &amp; Reasoning</h4>
+                          <div className="nc-reason-box mono">
+                            {explanation.reason ||
+                              liveReason ||
+                              "No reasoning text was recorded for this decision."}
+                          </div>
+                          <div className="nc-gate-list">
+                            {explanation.gateItems.length === 0 ? (
+                              <div className="nc-empty nc-sm-empty">No gate decisions were recorded.</div>
+                            ) : (
+                              explanation.gateItems.map((g, i) => (
+                                <div
+                                  key={i}
+                                  className={"nc-gate-row " + (g.passed ? "is-pass" : "is-block")}
+                                >
+                                  {g.passed ? (
+                                    <CircleCheck size={13} aria-hidden="true" />
+                                  ) : (
+                                    <CircleSlash size={13} aria-hidden="true" />
+                                  )}
+                                  <span className="nc-gate-kind mono">{g.kind}</span>
+                                  <span>{g.text}</span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                          <dl className="nc-exp-dl mono">
+                            <div>
+                              <dt>Strategy</dt>
+                              <dd>
+                                {explanation.strategyName || explanation.strategyId || "—"}
+                                {explanation.strategySelectionReason
+                                  ? " · " + explanation.strategySelectionReason
+                                  : ""}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Side source</dt>
+                              <dd>{explanation.sideSource || "—"}</dd>
+                            </div>
+                            <div>
+                              <dt>Model side</dt>
+                              <dd>{explanation.modelSide || "—"}</dd>
+                            </div>
+                            <div>
+                              <dt>Strict action</dt>
+                              <dd>{explanation.strictAction || "—"}</dd>
+                            </div>
+                            <div>
+                              <dt>Exploration</dt>
+                              <dd>
+                                {explanation.exploration
+                                  ? `yes${explanation.explorationModeClass ? " (" + explanation.explorationModeClass + ")" : ""}`
+                                  : "no"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Model</dt>
+                              <dd>
+                                {explanation.provider}
+                                {explanation.model ? " / " + explanation.model : ""}
+                                {explanation.fallbackOccurred ? " (fallback)" : ""}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Requested provider</dt>
+                              <dd>{explanation.requestedProvider || "—"}</dd>
+                            </div>
+                            <div>
+                              <dt>Attempts / latency</dt>
+                              <dd>
+                                {explanation.attempts != null ? explanation.attempts : "—"} /{" "}
+                                {explanation.providerLatencyMs != null
+                                  ? fmtDurMs(explanation.providerLatencyMs)
+                                  : "—"}
+                              </dd>
+                            </div>
+                            {explanation.fallbackReason && (
+                              <div>
+                                <dt>Fallback reason</dt>
+                                <dd>{explanation.fallbackReason}</dd>
+                              </div>
+                            )}
+                            <div>
+                              <dt>Consensus</dt>
+                              <dd>{explanation.consensusPerformed ? "performed" : "not performed"}</dd>
+                            </div>
+                            <div>
+                              <dt>Symmetrized / mirror</dt>
+                              <dd>
+                                {explanation.symmetrized == null
+                                  ? "—"
+                                  : explanation.symmetrized
+                                    ? "yes"
+                                    : "no"}{" "}
+                                /{" "}
+                                {explanation.mirrorAgree == null
+                                  ? "—"
+                                  : explanation.mirrorAgree
+                                    ? "agree"
+                                    : "disagree"}
+                              </dd>
+                            </div>
+                          </dl>
+                        </div>
+
+                        <div className="nc-exp-card">
+                          <h4>Quant EV, Costs &amp; Calibration</h4>
+                          <dl className="nc-exp-dl mono">
+                            <div>
+                              <dt>Calibrated P(up)</dt>
+                              <dd
+                                className={
+                                  explanation.pUp != null && explanation.pUp >= 0.5 ? "up" : ""
+                                }
+                              >
+                                {explanation.pUp != null
+                                  ? (explanation.pUp * 100).toFixed(1) + "%"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Raw model P(up)</dt>
+                              <dd>
+                                {explanation.pUpRaw != null
+                                  ? (explanation.pUpRaw * 100).toFixed(1) + "%"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>P(big move) / base</dt>
+                              <dd>
+                                {explanation.pBigMove != null
+                                  ? (explanation.pBigMove * 100).toFixed(1) + "%"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.pBigMoveBase != null
+                                  ? (explanation.pBigMoveBase * 100).toFixed(1) + "%"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Expected move</dt>
+                              <dd>
+                                {explanation.expectedMoveInD != null
+                                  ? explanation.expectedMoveInD.toFixed(2) + "D"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>EV long (net / raw)</dt>
+                              <dd
+                                className={
+                                  explanation.evLongR != null
+                                    ? explanation.evLongR >= 0
+                                      ? "up"
+                                      : "dn"
+                                    : ""
+                                }
+                              >
+                                {explanation.evLongR != null
+                                  ? (explanation.evLongR >= 0 ? "+" : "") +
+                                    explanation.evLongR.toFixed(2) +
+                                    "R"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.evLongRawR != null
+                                  ? explanation.evLongRawR.toFixed(2) + "R"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>EV short (net / raw)</dt>
+                              <dd
+                                className={
+                                  explanation.evShortR != null
+                                    ? explanation.evShortR >= 0
+                                      ? "up"
+                                      : "dn"
+                                    : ""
+                                }
+                              >
+                                {explanation.evShortR != null
+                                  ? (explanation.evShortR >= 0 ? "+" : "") +
+                                    explanation.evShortR.toFixed(2) +
+                                    "R"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.evShortRawR != null
+                                  ? explanation.evShortRawR.toFixed(2) + "R"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Best EV / required edge</dt>
+                              <dd>
+                                {explanation.bestEvR != null
+                                  ? (explanation.bestEvR >= 0 ? "+" : "") +
+                                    explanation.bestEvR.toFixed(2) +
+                                    "R"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.requiredEdgeR != null
+                                  ? explanation.requiredEdgeR.toFixed(2) + "R"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Costs target / stop / time / spread</dt>
+                              <dd>
+                                {explanation.targetCostBp != null
+                                  ? explanation.targetCostBp.toFixed(1)
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.stopCostBp != null
+                                  ? explanation.stopCostBp.toFixed(1)
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.timeCostBp != null
+                                  ? explanation.timeCostBp.toFixed(1)
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.spreadBp != null
+                                  ? explanation.spreadBp.toFixed(1)
+                                  : "—"}{" "}
+                                bp
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>SL / TP / horizon</dt>
+                              <dd>
+                                {explanation.slBp != null
+                                  ? explanation.slBp.toFixed(1) + " bp"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.tpBp != null
+                                  ? explanation.tpBp.toFixed(1) + " bp"
+                                  : "—"}{" "}
+                                /{" "}
+                                {explanation.horizonMin != null
+                                  ? explanation.horizonMin + "m"
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Regime / flow</dt>
+                              <dd>
+                                {explanation.regime || "—"}
+                                {explanation.regimeDetail
+                                  ? " · " + explanation.regimeDetail
+                                  : ""}{" "}
+                                /{" "}
+                                {explanation.flowScore != null
+                                  ? explanation.flowScore.toFixed(2)
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Setup quality</dt>
+                              <dd>
+                                {explanation.setupQuality != null
+                                  ? explanation.setupQuality.toFixed(2)
+                                  : "—"}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Coherence</dt>
+                              <dd>
+                                {explanation.coherence != null
+                                  ? explanation.coherence.toFixed(2)
+                                  : "—"}
+                                {explanation.coherenceFlags.length
+                                  ? " · " + explanation.coherenceFlags.join(", ")
+                                  : ""}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>Price</dt>
+                              <dd>
+                                {explanation.price != null ? px(explanation.price) : "—"}
+                              </dd>
+                            </div>
+                            {explanation.errorMsg && (
+                              <div>
+                                <dt>Error</dt>
+                                <dd className="dn">{explanation.errorMsg}</dd>
+                              </div>
+                            )}
+                          </dl>
+                        </div>
+                      </div>
+
+                      {(explanation.integrityReasons.length > 0 ||
+                        explanation.integrityWarnings.length > 0 ||
+                        explanation.missingDimensions.length > 0) && (
+                        <div className="nc-exp-card" style={{ marginTop: 12 }}>
+                          <h4>Integrity &amp; Data Quality Notes</h4>
+                          <div className="nc-note-list mono">
+                            {explanation.missingDimensions.map((m, i) => (
+                              <span key={"m" + i} className="nc-note muted">
+                                missing: {m}
+                              </span>
+                            ))}
+                            {explanation.integrityReasons.map((m, i) => (
+                              <span key={"r" + i} className="nc-note dn">
+                                {m}
+                              </span>
+                            ))}
+                            {explanation.integrityWarnings.map((m, i) => (
+                              <span key={"w" + i} className="nc-note nc-txt-warn">
+                                {m}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {explanation.weights && Object.keys(explanation.weights).length > 0 && (
+                        <>
+                          <div className="nc-pane-h" style={{ marginTop: 14 }}>
+                            <b>Model Feature Weights</b>
+                            <span className="muted mono">
+                              {Object.keys(explanation.weights).length} recorded
+                            </span>
+                          </div>
+                          <div className="nc-feat-list">
+                            {(() => {
+                              const entries = Object.entries(explanation.weights);
+                              const maxAbs = Math.max(
+                                0.0001,
+                                ...entries.map(([, v]) => Math.abs(Number(v) || 0))
+                              );
+                              return entries
+                                .sort(
+                                  (a, b) =>
+                                    Math.abs(Number(b[1]) || 0) - Math.abs(Number(a[1]) || 0)
+                                )
+                                .slice(0, 14)
+                                .map(([k, v]) => {
+                                  const n = Number(v);
+                                  const ok = Number.isFinite(n);
+                                  const pct = ok
+                                    ? Math.min(100, Math.round((Math.abs(n) / maxAbs) * 100))
+                                    : 0;
+                                  return (
+                                    <div key={k} className="nc-feat-row">
+                                      <span>{k.replace(/_/g, " ")}</span>
+                                      <div className="nc-feat-bar">
+                                        <div
+                                          style={{
+                                            width: pct + "%",
+                                            background:
+                                              ok && n >= 0 ? "var(--up)" : "var(--down)",
+                                          }}
+                                        />
+                                      </div>
+                                      <span className="mono">
+                                        {ok
+                                          ? (n >= 0 ? "+" : "") +
+                                            (Math.abs(n) < 1 ? n.toFixed(3) : n.toFixed(2))
+                                          : String(v ?? "—")}
+                                      </span>
+                                    </div>
+                                  );
+                                });
+                            })()}
+                          </div>
+                        </>
+                      )}
+
+                      <div className="nc-pane-h" style={{ marginTop: 14 }}>
+                        <b>Recorded Reasoning Trace</b>
+                        <span className="muted mono">{explanation.events.length} notes</span>
+                      </div>
+                      {explanation.events.length > 0 ? (
+                        <div className="nc-reason-trace mono">
+                          {explanation.events.map((line, i) => (
+                            <div key={i} className="nc-trace-line">
+                              <span className="muted">{String(i + 1).padStart(2, "0")}</span>
+                              <span>{line}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="nc-empty">No reasoning notes were persisted with this decision.</div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeTab === "telemetry" && (
+                <div className="nc-pane nc-pane-full">
+                  <div className="nc-telemetry-grid">
+                    <div className="nc-tel-card">
+                      <span className="nc-tel-l">Events Loaded</span>
+                      <b className="nc-tel-v mono">{telemetry.totalEvents.toLocaleString()}</b>
+                      <span className="nc-tel-sub">
+                        {historyTotal > 0
+                          ? `${historyTotal} stored in durable history`
+                          : "Live + persisted buffer"}
+                      </span>
+                    </div>
+                    <div className="nc-tel-card">
+                      <span className="nc-tel-l">Event Rate</span>
+                      <b className="nc-tel-v mono">
+                        {telemetry.avgRate > 0 ? telemetry.avgRate.toFixed(1) + " /min" : "—"}
+                      </b>
+                      <span className="nc-tel-sub">{telemetry.lastMinute} in the last 60s</span>
+                    </div>
+                    <div className="nc-tel-card">
+                      <span className="nc-tel-l">Avg Cycle Latency</span>
+                      <b className="nc-tel-v mono">
+                        {telemetry.avgLatency != null ? fmtDurMs(telemetry.avgLatency) : "—"}
+                      </b>
+                      <span className="nc-tel-sub">
+                        {telemetry.latencySamples} completed cycles sampled
+                      </span>
+                    </div>
+                    <div className="nc-tel-card">
+                      <span className="nc-tel-l">P95 Cycle Latency</span>
+                      <b className="nc-tel-v mono">
+                        {telemetry.p95Latency != null ? fmtDurMs(telemetry.p95Latency) : "—"}
+                      </b>
+                      <span className="nc-tel-sub">
+                        {telemetry.slowest
+                          ? `Slowest stage: ${telemetry.slowest.label} (${fmtDurMs(telemetry.slowest.avg)} avg)`
+                          : "No stage timings yet"}
+                      </span>
                     </div>
                   </div>
-                )}
 
-                {activeTab === "telemetry" && (
-                  <div className="nc-pane nc-pane-full">
-                    <div className="nc-telemetry-grid">
-                      <div className="nc-tel-card">
-                        <span className="nc-tel-l">Tensor Throughput</span>
-                        <b className="nc-tel-v mono">1,428 tokens/s</b>
-                        <span className="nc-tel-sub">Active batch size 1 · 8 attention heads</span>
-                      </div>
-                      <div className="nc-tel-card">
-                        <span className="nc-tel-l">Memory Bandwidth</span>
-                        <b className="nc-tel-v mono">18.4 MB/s</b>
-                        <span className="nc-tel-sub">Zero-copy unified tensor buffer</span>
-                      </div>
-                      <div className="nc-tel-card">
-                        <span className="nc-tel-l">Pipeline Latency</span>
-                        <b className="nc-tel-v mono">{cycleMs != null ? `${cycleMs} ms` : "84 ms"}</b>
-                        <span className="nc-tel-sub">End-to-end inference &amp; validation</span>
-                      </div>
-                      <div className="nc-tel-card">
-                        <span className="nc-tel-l">Synapse Excitation</span>
-                        <b className="nc-tel-v mono">94.2%</b>
-                        <span className="nc-tel-sub">Multi-layer propagation active</span>
-                      </div>
-                    </div>
-                    <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                      <b>Layer-by-Layer Latency Waterfall</b>
-                      <span className="muted mono">Execution breakdown</span>
-                    </div>
-                    <div className="nc-waterfall">
-                      {NODES.map((n, i) => {
+                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
+                    <b>Stage Latency Waterfall</b>
+                    <span className="muted mono">From recorded event durations only</span>
+                  </div>
+                  <div className="nc-waterfall">
+                    {(() => {
+                      const activeMaxDur = Math.max(
+                        1,
+                        ...NODES.map((n) => activeSummary?.stages[n.stage]?.durationMs ?? 0)
+                      );
+                      const statByStage = new Map(telemetry.stageStats.map((s) => [s.stage, s]));
+                      return NODES.map((n) => {
                         const ev = activeSummary?.stages[n.stage];
-                        const dur = ev?.durationMs ?? Math.round(8 + i * 6);
-                        const pct = Math.min(100, Math.max(6, (dur / 120) * 100));
+                        const dur = ev?.durationMs ?? null;
+                        const stat = statByStage.get(n.stage);
+                        const pct = dur != null ? Math.min(100, Math.max(4, (dur / activeMaxDur) * 100)) : 0;
+                        const tone = statusTone(nodeStatuses[n.stage]);
                         return (
                           <div key={n.stage} className="nc-wf-row">
                             <span className="nc-wf-label mono">{n.label}</span>
                             <div className="nc-wf-track">
-                              <div className="nc-wf-bar" style={{ width: `${pct}%`, background: statusTone(nodeStatuses[n.stage]) === "ok" || statusTone(nodeStatuses[n.stage]) === "teal" ? "var(--accent-hi)" : "var(--info)" }} />
+                              <div
+                                className="nc-wf-bar"
+                                style={{
+                                  width: `${pct}%`,
+                                  background:
+                                    tone === "ok" || tone === "teal" ? "var(--accent-hi)" : "var(--info)",
+                                }}
+                              />
                             </div>
-                            <span className="nc-wf-dur mono">{dur}ms</span>
+                            <span className="nc-wf-dur mono">
+                              {dur != null ? fmtDurMs(dur) : "—"}
+                            </span>
+                            <span className="nc-wf-stat mono muted" title="Average / max recorded duration">
+                              {stat && stat.count > 0
+                                ? `avg ${fmtDurMs(stat.avg)} · max ${fmtDurMs(stat.max)} · n=${stat.count}`
+                                : "no samples"}
+                            </span>
                           </div>
                         );
-                      })}
-                    </div>
+                      });
+                    })()}
                   </div>
-                )}
 
-                {activeTab === "explain" && (
-                  <div className="nc-pane nc-pane-full">
-                    <div className="nc-explain-grid">
-                      <div className="nc-exp-card">
-                        <h4>Feature Attribution Weights</h4>
-                        <div className="nc-feat-list">
-                          <div className="nc-feat-row">
-                            <span>Orderbook Bid/Ask Imbalance</span>
-                            <div className="nc-feat-bar"><div style={{ width: "84%", background: "var(--up)" }} /></div>
-                            <span className="mono">+34%</span>
-                          </div>
-                          <div className="nc-feat-row">
-                            <span>Multi-TF Trend Coherence</span>
-                            <div className="nc-feat-bar"><div style={{ width: "68%", background: "var(--accent-hi)" }} /></div>
-                            <span className="mono">+24%</span>
-                          </div>
-                          <div className="nc-feat-row">
-                            <span>Funding Rate &amp; OI Delta</span>
-                            <div className="nc-feat-bar"><div style={{ width: "52%", background: "var(--info)" }} /></div>
-                            <span className="mono">+18%</span>
-                          </div>
-                          <div className="nc-feat-row">
-                            <span>Volatility Sigma Envelope</span>
-                            <div className="nc-feat-bar"><div style={{ width: "40%", background: "var(--warn)" }} /></div>
-                            <span className="mono">+14%</span>
-                          </div>
-                          <div className="nc-feat-row">
-                            <span>Macro Catalyst Sentiment</span>
-                            <div className="nc-feat-bar"><div style={{ width: "28%", background: "var(--faint)" }} /></div>
-                            <span className="mono">+10%</span>
-                          </div>
+                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
+                    <b>Provider Completions</b>
+                    <span className="muted mono">
+                      {Object.keys(telemetry.providerCounts).length === 0
+                        ? "none recorded"
+                        : Object.entries(telemetry.providerCounts)
+                            .map(([p, c]) => `${p}: ${c}`)
+                            .join(" · ")}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "cycles" && (
+                <div className="nc-pane nc-pane-full">
+                  <div className="nc-pane-h">
+                    <b>Decision Cycles · {activeSym ? short(activeSym) : "—"}</b>
+                    <span className="muted mono">
+                      {cycles.length} available ({recentDecisions.length} live · {historyCycles.length}{" "}
+                      persisted)
+                    </span>
+                  </div>
+                  <div className="nc-recent scroll">
+                    {cycles.length === 0 ? (
+                      <div className="nc-empty">
+                        Completed analysis cycles appear here, including persisted history from previous
+                        sessions.
+                      </div>
+                    ) : (
+                      cycles.map((d) => (
+                        <div
+                          key={d.decisionId}
+                          className={`nc-rec-row${selectedDecisionId === d.decisionId ? " sel" : ""}`}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() =>
+                            setSelectedDecisionId((prev) => (prev === d.decisionId ? null : d.decisionId))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedDecisionId((prev) =>
+                                prev === d.decisionId ? null : d.decisionId
+                              );
+                            }
+                          }}
+                        >
+                          <span className="mono muted">{hhmmss(d.startedAt / 1000)}</span>
+                          <span className={`mono nc-rec-act ${actionToneClass(d.finalAction)}`}>
+                            {d.finalAction || "RUN"}
+                          </span>
+                          <span className={`mono nc-tone-${statusTone(d.finalStatus)}`}>
+                            {stageStatusDisplay(d.finalStatus)}
+                          </span>
+                          <span className="mono muted">
+                            {d.netEvR != null
+                              ? `${d.netEvR >= 0 ? "+" : ""}${d.netEvR.toFixed(2)}R`
+                              : "—"}
+                          </span>
+                          <span className="mono muted nc-rec-dur">{fmtDurMs(d.durationMs)}</span>
+                          {d.persistedDecisionId != null && (
+                            <button
+                              type="button"
+                              className="nc-btn nc-ml"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openDecision(d.persistedDecisionId!);
+                              }}
+                            >
+                              Inspect
+                            </button>
+                          )}
                         </div>
-                      </div>
-
-                      <div className="nc-exp-card">
-                        <h4>Calibration &amp; Confidence Intervals</h4>
-                        <dl className="nc-exp-dl mono">
-                          <div><dt>Calibrated P(up)</dt><dd className="nc-txt-teal">86.4%</dd></div>
-                          <div><dt>Raw Model Prob</dt><dd>89.1%</dd></div>
-                          <div><dt>Brier Calibration Error</dt><dd className="up">0.042 (High accuracy)</dd></div>
-                          <div><dt>Confidence Interval (95% CI)</dt><dd>[81.4% — 93.6%]</dd></div>
-                          <div><dt>Opposing Scenario (Bearish)</dt><dd className="dn">Probability 0.13 · Drawdown risk -1.00R</dd></div>
-                          <div><dt>Expected Value (EV)</dt><dd className={finalNetEv != null && finalNetEv >= 0 ? "up" : "dn"}>{finalNetEv != null ? `${finalNetEv >= 0 ? "+" : ""}${finalNetEv.toFixed(2)}R` : "+1.84R"}</dd></div>
-                        </dl>
-                      </div>
-                    </div>
-
-                    <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                      <b>LLM Reasoning Trace &amp; Audit Rationale</b>
-                      <span className="muted mono">{activeSummary?.decisionId || "latest inference run"}</span>
-                    </div>
-                    <div className="nc-reason-box mono">
-                      {explainMeta.reason || latestActiveEv?.message || `Model executed robust multi-factor inference across ${activeSym || "market"}. Orderbook depth confirms aggressive buying pressure at bid cluster with negative funding reversion, clearing all forecast integrity checks and quant EV hurdles.`}
-                    </div>
+                      ))
+                    )}
                   </div>
-                )}
-
-                {activeTab === "recent" && (
-                  <div className="nc-pane nc-pane-full">
-                    <div className="nc-pane-h">
-                      <b>Recent Decision Cycles · {activeSym ? short(activeSym) : "—"}</b>
-                      <span className="muted mono">{recentDecisions.length} saved</span>
-                    </div>
-                    <div className="nc-recent scroll">
-                      {recentDecisions.length === 0 ? (
-                        <div className="nc-empty">Completed analysis cycles appear here.</div>
-                      ) : (
-                        recentDecisions.map((d) => (
-                          <div
-                            key={d.decisionId}
-                            className={`nc-rec-row${selectedDecisionId === d.decisionId ? " sel" : ""}`}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => setSelectedDecisionId((prev) => (prev === d.decisionId ? null : d.decisionId))}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                setSelectedDecisionId((prev) => (prev === d.decisionId ? null : d.decisionId));
-                              }
-                            }}
-                          >
-                            <span className="mono muted">{hhmmss(d.startedAt / 1000)}</span>
-                            <span className={`mono nc-rec-act ${actionToneClass(d.finalAction)}`}>
-                              {d.finalAction || "RUN"}
-                            </span>
-                            <span className={`mono nc-tone-${statusTone(d.finalStatus)}`}>{stageStatusDisplay(d.finalStatus)}</span>
-                            <span className="mono muted">
-                              {d.netEvR != null ? `${d.netEvR >= 0 ? "+" : ""}${d.netEvR.toFixed(2)}R` : "—"}
-                            </span>
-                            {d.persistedDecisionId != null && (
-                              <button
-                                type="button"
-                                className="nc-btn nc-ml"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openDecision(d.persistedDecisionId!);
-                                }}
-                              >
-                                Inspect
-                              </button>
-                            )}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
     </section>

@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import type { PersistedEngineState } from "./persistence.ts";
+import type { NeuralCoreEvent, NeuralCoreStage, NeuralCoreStatus, NeuralCoreEventType } from "./neuralCore.ts";
 
 interface SqliteDb {
   exec(sql: string): void;
@@ -17,12 +19,21 @@ let db: SqliteDb | null = null;
 let dbLastError: string | null = null;
 let dbPathResolved: string | null = null;
 
-export function getDataDir(): string {
+export function resolveDataDir(): string {
   const envDir = process.env.CALIBRAIN_DATA_DIR?.trim();
   if (envDir) return envDir;
-  const legacyDir = path.join(process.cwd(), "data");
-  if (fs.existsSync(path.join(legacyDir, "calibrain.db"))) return legacyDir;
-  return path.resolve(process.cwd(), ".data");
+  const cwd = process.cwd();
+  if (path.parse(cwd).root === cwd) return path.join(os.homedir(), ".ai-harness", "data");
+  return path.resolve(cwd, ".data");
+}
+
+export function getDataDir(): string {
+  const cwd = process.cwd();
+  if (!process.env.CALIBRAIN_DATA_DIR?.trim() && path.parse(cwd).root !== cwd) {
+    const legacyDir = path.join(cwd, "data");
+    if (fs.existsSync(path.join(legacyDir, "calibrain.db"))) return legacyDir;
+  }
+  return resolveDataDir();
 }
 
 export function getDbPath(): string {
@@ -125,6 +136,32 @@ const MIGRATIONS: Migration[] = [
         reasons_json TEXT NOT NULL
       )`,
       `CREATE INDEX IF NOT EXISTS idx_strategy_health_ts ON strategy_health_events(ts)`,
+    ],
+  },
+  {
+    version: 4,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS neural_core_events (
+        seq INTEGER NOT NULL,
+        event_id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        duration_ms INTEGER,
+        provider TEXT,
+        direction TEXT,
+        confidence REAL,
+        expected_value REAL,
+        integrity_state TEXT,
+        message TEXT NOT NULL,
+        metadata_json TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_neural_events_ts ON neural_core_events(ts DESC, seq DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_neural_events_symbol_ts ON neural_core_events(symbol, ts DESC, seq DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_neural_events_decision ON neural_core_events(decision_id)`,
     ],
   },
 ];
@@ -471,6 +508,227 @@ export function recordExecutionAuditDb(entry: {
       );
   } catch {
     // non-fatal best-effort audit write
+  }
+}
+
+
+// ------------------------------------------------------------------ Neural Core durable event history
+const NEURAL_CORE_EVENT_CAP = 20_000;
+let neuralEventWrites = 0;
+
+function serializeNeuralMetadata(metadata: unknown): string | null {
+  if (metadata == null) return null;
+  try {
+    return JSON.stringify(metadata);
+  } catch {
+    return null;
+  }
+}
+
+function rowToNeuralEvent(r: any): NeuralCoreEvent {
+  let metadata: Record<string, unknown> | undefined;
+  if (typeof r?.metadata_json === "string" && r.metadata_json) {
+    try {
+      const parsed = JSON.parse(r.metadata_json);
+      if (parsed && typeof parsed === "object") metadata = parsed as Record<string, unknown>;
+    } catch {
+      metadata = undefined;
+    }
+  }
+  const ev: NeuralCoreEvent = {
+    eventId: String(r.event_id),
+    seq: Number(r.seq),
+    decisionId: String(r.decision_id),
+    timestamp: Number(r.ts),
+    symbol: String(r.symbol),
+    stage: String(r.stage) as NeuralCoreStage,
+    eventType: String(r.event_type) as NeuralCoreEventType,
+    status: String(r.status) as NeuralCoreStatus,
+    durationMs: r.duration_ms == null ? null : Number(r.duration_ms),
+    provider: r.provider == null ? null : String(r.provider),
+    direction: (r.direction ?? null) as NeuralCoreEvent["direction"],
+    confidence: r.confidence == null ? null : Number(r.confidence),
+    expectedValue: r.expected_value == null ? null : Number(r.expected_value),
+    integrityState: (r.integrity_state ?? null) as NeuralCoreEvent["integrityState"],
+    message: String(r.message ?? ""),
+  };
+  if (metadata) ev.metadata = metadata;
+  return ev;
+}
+
+/** Write-through persistence for one live Neural Core event. Best-effort; never throws. */
+export function recordNeuralCoreEventDb(ev: NeuralCoreEvent): void {
+  const conn = initDb();
+  if (!conn || !ev || !ev.eventId) return;
+  try {
+    conn
+      .prepare(
+        `INSERT OR IGNORE INTO neural_core_events (
+          seq, event_id, decision_id, ts, symbol, stage, event_type, status,
+          duration_ms, provider, direction, confidence, expected_value,
+          integrity_state, message, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        ev.seq,
+        ev.eventId,
+        ev.decisionId,
+        ev.timestamp,
+        ev.symbol,
+        ev.stage,
+        ev.eventType,
+        ev.status,
+        ev.durationMs,
+        ev.provider,
+        ev.direction,
+        ev.confidence,
+        ev.expectedValue,
+        ev.integrityState,
+        ev.message,
+        serializeNeuralMetadata(ev.metadata)
+      );
+    neuralEventWrites++;
+    if (neuralEventWrites % 250 === 0) {
+      try {
+        conn
+          .prepare(
+            "DELETE FROM neural_core_events WHERE rowid IN (SELECT rowid FROM neural_core_events ORDER BY ts DESC, seq DESC LIMIT -1 OFFSET ?)"
+          )
+          .run(NEURAL_CORE_EVENT_CAP);
+      } catch {
+        // trimming is best-effort; never block the insert path
+      }
+    }
+  } catch {
+    // non-fatal best-effort persistence
+  }
+}
+
+export interface NeuralCoreHistoryQuery {
+  symbol?: string | null;
+  stage?: string | null;
+  status?: string | null;
+  decisionId?: string | null;
+  beforeTs?: number | null;
+  beforeSeq?: number | null;
+  limit?: number;
+}
+
+export interface NeuralCoreHistoryPage {
+  events: NeuralCoreEvent[];
+  hasMore: boolean;
+  nextCursor: { beforeTs: number; beforeSeq: number } | null;
+  total: number;
+  available: boolean;
+}
+
+/**
+ * Read persisted Neural Core events, newest-first internally, returned ascending
+ * within the page so clients can append/merge chronologically. Paging cursor is
+ * the (ts, seq) tuple of the oldest event returned.
+ */
+export function readNeuralCoreHistoryDb(query: NeuralCoreHistoryQuery): NeuralCoreHistoryPage {
+  const empty: NeuralCoreHistoryPage = { events: [], hasMore: false, nextCursor: null, total: 0, available: false };
+  const conn = initDb();
+  if (!conn) return empty;
+  try {
+    const limit = Math.max(1, Math.min(Math.trunc(Number(query.limit) || 100), 500));
+    const filters: string[] = [];
+    const filterParams: any[] = [];
+    if (query.symbol) {
+      filters.push("symbol = ?");
+      filterParams.push(String(query.symbol).toUpperCase());
+    }
+    if (query.stage) {
+      filters.push("stage = ?");
+      filterParams.push(String(query.stage));
+    }
+    if (query.status) {
+      filters.push("status = ?");
+      filterParams.push(String(query.status));
+    }
+    if (query.decisionId) {
+      filters.push("decision_id = ?");
+      filterParams.push(String(query.decisionId));
+    }
+    const baseWhere = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+    let total = 0;
+    try {
+      const countRow = conn.prepare(`SELECT COUNT(*) AS c FROM neural_core_events ${baseWhere}`).get(...filterParams) as any;
+      total = Number(countRow?.c || 0);
+    } catch {
+      total = 0;
+    }
+
+    const pageFilters = [...filters];
+    const pageParams = [...filterParams];
+    if (
+      query.beforeTs != null &&
+      Number.isFinite(Number(query.beforeTs)) &&
+      query.beforeSeq != null &&
+      Number.isFinite(Number(query.beforeSeq))
+    ) {
+      pageFilters.push("(ts < ? OR (ts = ? AND seq < ?))");
+      pageParams.push(Number(query.beforeTs), Number(query.beforeTs), Number(query.beforeSeq));
+    }
+    const where = pageFilters.length ? `WHERE ${pageFilters.join(" AND ")}` : "";
+    const rows = conn
+      .prepare(`SELECT * FROM neural_core_events ${where} ORDER BY ts DESC, seq DESC LIMIT ?`)
+      .all(...pageParams, limit + 1) as any[];
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const oldest = pageRows.length ? pageRows[pageRows.length - 1] : null;
+    const events = pageRows.map(rowToNeuralEvent).reverse();
+    return {
+      events,
+      hasMore,
+      nextCursor: oldest ? { beforeTs: Number(oldest.ts), beforeSeq: Number(oldest.seq) } : null,
+      total,
+      available: true,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** Highest persisted event sequence (used to keep new event ids collision-free). */
+export function readNeuralCoreMaxSeqDb(): number {
+  const conn = initDb();
+  if (!conn) return 0;
+  try {
+    const row = conn.prepare("SELECT MAX(seq) AS m FROM neural_core_events").get() as any;
+    const n = Number(row?.m);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Load the most recent events belonging to completed decisions (those with a
+ * FINAL_DECISION stage event) for in-memory hydration on startup, oldest first.
+ * Incomplete crash leftovers stay in the durable history but never masquerade
+ * as an in-flight pipeline run.
+ */
+export function readNeuralCoreHydrationDb(limit = 400): NeuralCoreEvent[] {
+  const conn = initDb();
+  if (!conn) return [];
+  try {
+    const cap = Math.max(1, Math.min(Math.trunc(Number(limit) || 400), 2000));
+    const rows = conn
+      .prepare(
+        `SELECT e.* FROM neural_core_events e
+         WHERE EXISTS (
+           SELECT 1 FROM neural_core_events f
+           WHERE f.decision_id = e.decision_id AND f.stage = 'FINAL_DECISION'
+         )
+         ORDER BY e.ts DESC, e.seq DESC
+         LIMIT ?`
+      )
+      .all(cap) as any[];
+    return rows.map(rowToNeuralEvent).reverse();
+  } catch {
+    return [];
   }
 }
 

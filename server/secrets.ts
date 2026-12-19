@@ -3,9 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { readVaultFromDb, writeVaultToDb } from "./db.ts";
-
-const SECRETS_DIR = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data");
+import { readVaultFromDb, writeVaultToDb, resolveDataDir } from "./db.ts";
 const LEGACY_MASTER_KEY_FILE = ".master.key";
 const SAFE_STORAGE_KEY_FILE = "master.key.bin";
 
@@ -297,7 +295,7 @@ export class SecretVault {
   private migrated = false;
   private onDiagnostic: (msg: string) => void;
 
-  constructor(baseDir = SECRETS_DIR, fileName = "secrets.enc.json", onDiagnostic?: (msg: string) => void) {
+  constructor(baseDir = resolveDataDir(), fileName = "secrets.enc.json", onDiagnostic?: (msg: string) => void) {
     this.dir = baseDir;
     this.vaultPath = path.join(baseDir, fileName);
     this.onDiagnostic = onDiagnostic || ((m) => console.warn(m));

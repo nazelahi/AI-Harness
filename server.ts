@@ -5,14 +5,14 @@ import { Settings } from "./server/config.ts";
 import { Engine } from "./server/engine.ts";
 import { closeDb } from "./server/db.ts";
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT) || 3000;
 const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.K_CONFIGURATION);
 const isProd = process.env.NODE_ENV === "production" || (isCloudRun && process.env.NODE_ENV !== "development");
 const rawHost = process.env.BIND_HOST?.trim();
 const HOST =
   (isCloudRun || isProd) && (!rawHost || rawHost === "127.0.0.1" || rawHost === "localhost" || rawHost === "::1")
     ? "0.0.0.0"
-    : rawHost || "0.0.0.0";
+    : rawHost || "127.0.0.1";
 
 async function main() {
   const settings = new Settings();

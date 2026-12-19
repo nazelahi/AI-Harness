@@ -2,7 +2,7 @@
 // Loaders (REST, for slow-changing data) and the live socket (/ws, for everything that moves).
 import { api, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
-import { applyNeuralCoreEvent, applyNeuralCoreSnapshot, type NeuralCoreSnapshot } from "./neuralCore";
+import { applyNeuralCoreEvent, applyNeuralCoreHistory, applyNeuralCoreSnapshot, type NeuralCoreHistoryResponse, type NeuralCoreSnapshot } from "./neuralCore";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
 
 const CHART_TFS = new Set(["1", "5", "15", "60", "240"]);
@@ -71,6 +71,47 @@ export async function loadNeuralCoreSnapshot(symbol?: string | null) {
   const snap = await api<NeuralCoreSnapshot>(`/api/neural-core/snapshot${qs}`);
   if (!snap || typeof snap !== "object" || !Array.isArray(snap.events)) return;
   setState((s) => ({ neuralCore: applyNeuralCoreSnapshot(s.neuralCore, snap) }));
+}
+
+export async function loadNeuralCoreHistory(
+  symbol?: string | null,
+  opts: {
+    beforeTs?: number | null;
+    beforeSeq?: number | null;
+    limit?: number;
+    stage?: string | null;
+    status?: string | null;
+    decisionId?: string | null;
+  } = {}
+) {
+  const sym = String(symbol ?? getState().symbol ?? "").toUpperCase();
+  const q = new URLSearchParams();
+  if (sym) q.set("symbol", sym);
+  if (opts.limit != null) q.set("limit", String(opts.limit));
+  if (opts.beforeTs != null && opts.beforeSeq != null) {
+    q.set("beforeTs", String(opts.beforeTs));
+    q.set("beforeSeq", String(opts.beforeSeq));
+  }
+  if (opts.stage) q.set("stage", opts.stage);
+  if (opts.status) q.set("status", opts.status);
+  if (opts.decisionId) q.set("decisionId", opts.decisionId);
+  const page = await api<NeuralCoreHistoryResponse>(`/api/neural-core/history?${q.toString()}`);
+  if (!page || typeof page !== "object" || !Array.isArray(page.events) || !sym) return page;
+  setState((s) => ({
+    neuralCore: applyNeuralCoreHistory(
+      s.neuralCore,
+      sym,
+      page.events,
+      Boolean(page.hasMore),
+      page.nextCursor ?? null,
+      Number.isFinite(Number(page.total)) ? Number(page.total) : undefined
+    ),
+  }));
+  return page;
+}
+
+export async function fetchDecisionDetail(id: number) {
+  return api<any>(`/api/decision/${id}`);
 }
 
 export function selectSymbol(symbol: string) {

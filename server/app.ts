@@ -19,7 +19,7 @@ import { redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
 import { computeCosts } from "./quant.ts";
 import { computeTradeFinancials } from "./accounting.ts";
-import { readRiskIncidentsDb } from "./db.ts";
+import { readNeuralCoreHistoryDb, readRiskIncidentsDb } from "./db.ts";
 import type { StrategyLifecycleState } from "./strategyRegistry.ts";
 import { buildSegmentedValidationReport } from "./validation.ts";
 import { appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
@@ -1282,6 +1282,39 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const rawSym = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
     const sym = rawSym && SYMBOL_RE.test(rawSym) ? rawSym : null;
     res.json(engine.getNeuralCoreSnapshot(sym));
+  });
+
+  app.get("/api/neural-core/history", (req, res) => {
+    const rawSym = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    if (rawSym && !SYMBOL_RE.test(rawSym)) return res.status(400).json({ error: "invalid symbol" });
+    const sym = rawSym || null;
+    const rawLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(Math.trunc(rawLimit), 500)) : 100;
+    const stageRaw = req.query.stage ? String(req.query.stage).trim().toUpperCase() : "";
+    const statusRaw = req.query.status ? String(req.query.status).trim().toLowerCase() : "";
+    const decisionIdRaw = req.query.decisionId ? String(req.query.decisionId).trim().slice(0, 160) : "";
+    const beforeTsRaw = req.query.beforeTs != null && req.query.beforeTs !== "" ? Number(req.query.beforeTs) : null;
+    const beforeSeqRaw = req.query.beforeSeq != null && req.query.beforeSeq !== "" ? Number(req.query.beforeSeq) : null;
+    const hasCursor =
+      beforeTsRaw != null && Number.isFinite(beforeTsRaw) && beforeSeqRaw != null && Number.isFinite(beforeSeqRaw);
+    const page = readNeuralCoreHistoryDb({
+      symbol: sym,
+      stage: stageRaw || null,
+      status: statusRaw || null,
+      decisionId: decisionIdRaw || null,
+      beforeTs: hasCursor ? beforeTsRaw : null,
+      beforeSeq: hasCursor ? beforeSeqRaw : null,
+      limit,
+    });
+    res.json({
+      serverTs: Date.now(),
+      symbol: sym,
+      events: page.events,
+      hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
+      total: page.total,
+      available: page.available,
+    });
   });
 
   app.use("/api", (_req, res) => {

@@ -1,21 +1,29 @@
 import { app, BrowserWindow, shell } from "electron";
 import http from "node:http";
 import path from "node:path";
-import { createApp, attachWebSocket } from "../server/app.ts";
-import { Settings } from "../server/config.ts";
-import { closeDb } from "../server/db.ts";
-import { Engine } from "../server/engine.ts";
-import { registerElectronSecrets } from "./secretsBackend.ts";
+import type { Engine as EngineType } from "../server/engine.ts";
 
 let mainWindow: BrowserWindow | null = null;
 let server: http.Server | null = null;
-let engine: Engine | null = null;
+let engine: EngineType | null = null;
+let closeDbFn: (() => void) | null = null;
 let serverUrl = "";
 
 app.setName("AI Harness");
+// Set the data dir before any server module loads, because some read it at import time.
+process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
 
 async function startBackend(): Promise<string> {
   process.env.CALIBRAIN_DATA_DIR = app.getPath("userData");
+  const [{ createApp, attachWebSocket }, { Settings }, { closeDb }, { Engine }, { registerElectronSecrets }] =
+    await Promise.all([
+      import("../server/app.ts"),
+      import("../server/config.ts"),
+      import("../server/db.ts"),
+      import("../server/engine.ts"),
+      import("./secretsBackend.ts"),
+    ]);
+  closeDbFn = closeDb;
   // Keychain-backed credential encryption must be registered before any vault access.
   registerElectronSecrets(process.env.CALIBRAIN_DATA_DIR);
   if (app.isPackaged) {
@@ -155,5 +163,5 @@ app.on("window-all-closed", () => {
 app.on("before-quit", () => {
   engine?.stop();
   server?.close();
-  closeDb();
+  closeDbFn?.();
 });

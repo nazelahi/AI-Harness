@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readKvFromDb, syncSnapshotToDb } from "./db.ts";
+import { readKvFromDb, syncSnapshotToDb, resolveDataDir } from "./db.ts";
 
 export interface PersistedIncomeRecord {
   id: string;
@@ -146,7 +146,7 @@ export class StatePersistence {
   };
 
   constructor(
-    baseDir = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data"),
+    baseDir = resolveDataDir(),
     fileName = "harness-state.json",
     onDiagnostic?: (msg: string, level: "warn" | "error") => void
   ) {

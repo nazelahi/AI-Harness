@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { NextFunction, Request, Response } from "express";
-import { readKvFromDb, writeKvToDb } from "./db.ts";
+import { readKvFromDb, writeKvToDb, resolveDataDir } from "./db.ts";
 import { redactSecrets } from "./secrets.ts";
 
 export type PasscodeKind = "pin4" | "passphrase";
@@ -161,7 +161,7 @@ export class AuthManager {
   private failByIp = new Map<string, { count: number; lockoutUntilMs: number }>();
 
   constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
-    const defaultDir = process.env.CALIBRAIN_DATA_DIR?.trim() || path.resolve(process.cwd(), ".data");
+    const defaultDir = resolveDataDir();
     this.authFilePath = opts.authFilePath || path.join(defaultDir, "auth.json");
     this.revokedPath = `${this.authFilePath}.revoked.json`;
     let secret = (opts.signingSecret || process.env.CALIBRAIN_SESSION_SECRET?.trim() || "").trim();
@@ -498,20 +498,18 @@ export class AuthManager {
   }
 }
 
-const DEFAULT_FRAME_CSP =
-  "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://*.corp.google.com";
-
 export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-XSS-Protection", "0");
   const isApiOrStream = req.path.startsWith("/api/") || req.path === "/stream";
-  if (isApiOrStream || process.env.CALIBRAIN_DENY_FRAME === "1") {
+  const envCsp = process.env.CSP_HEADER_VALUE?.trim();
+  if (envCsp) {
+    // Explicit opt-in for custom frame ancestors (e.g. embedding in a trusted host).
+    res.setHeader("Content-Security-Policy", envCsp);
+  } else {
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
-  } else {
-    const envCsp = process.env.CSP_HEADER_VALUE?.trim();
-    res.setHeader("Content-Security-Policy", envCsp || DEFAULT_FRAME_CSP);
   }
   if (isApiOrStream) {
     res.setHeader("Cache-Control", "no-store");
