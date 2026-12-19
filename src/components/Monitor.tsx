@@ -344,7 +344,8 @@ function Watchlist() {
           const t = ticks?.[r.symbol];
           const last = t?.last ?? r.last, pct = t?.pct24h ?? r.pct24h;
           const d = latest?.[r.symbol];
-          const tip = `${r.symbol}\nfunding ${sg(isNum(r.funding) ? r.funding * 100 : null, 4, "%")}\nmark ${px(t?.mark ?? r.mark)} · index ${px(r.index)}\n24h H ${px(r.high24h)} L ${px(r.low24h)}\nturnover $${usd(r.turnover24h)} · OI $${usd(r.oi_value)}\ntestnet ${px(t?.testnet_last ?? r.testnet_last)} (${sg(r.divergence_bp, 1)} bp)`;
+          const regimeTxt = r.regime ? `${r.regime}${isNum(r.regime_confidence) ? ` (${Math.round(r.regime_confidence * 100)}%)` : ""}` : "unknown";
+          const tip = `${r.symbol}\nregime ${regimeTxt}${r.strategy_name ? ` · ${r.strategy_name}` : ""}\nfunding ${sg(isNum(r.funding) ? r.funding * 100 : null, 4, "%")}\nmark ${px(t?.mark ?? r.mark)} · index ${px(r.index)}\n24h H ${px(r.high24h)} L ${px(r.low24h)}\nturnover $${usd(r.turnover24h)} · OI $${usd(r.oi_value)}\ntestnet ${px(t?.testnet_last ?? r.testnet_last)} (${sg(r.divergence_bp, 1)} bp)`;
           return (
             <tr key={r.symbol} className={`click ${r.symbol === symbol ? "sel" : ""}`} onClick={() => selectSymbol(r.symbol)} data-tip={tip}>
               <td className="sym"><Sym symbol={r.symbol} /></td>
@@ -397,11 +398,15 @@ function ChartHeader() {
   const mkt = useStore((s) => s.mkt);
   const symbol = useStore((s) => s.symbol);
   const tf = useStore((s) => s.tf);
+  const ov = useStore((s) => s.ov);
   const tick = useStore((s) => (symbol ? s.ticks[symbol] : undefined));
   const last = tick?.last ?? mkt?.ticker?.lastPrice;
   const pct = tick?.pct24h ?? (isNum(mkt?.ticker?.price24hPcnt) ? 100 * mkt.ticker.price24hPcnt : null);
   const tickerAge = mkt?.freshness?.ticker_age_s;
   const staleFeed = tickerAge != null && tickerAge > 45;
+  const regSnap = symbol ? ov?.regimes?.[symbol] : null;
+  const regLabel = regSnap?.regime ? String(regSnap.regime).replace("/", " · ").replace(/_/g, " ") : null;
+  const regTone = regSnap?.trend === "trend_up" ? "up" : regSnap?.trend === "trend_down" ? "dn" : regSnap?.trend === "chop_turbulent" ? "err" : "amb";
   return (
     <div className="ph chart-head">
       <span className="drag-handle" title="Drag header to swap panel">⠿</span>
@@ -409,6 +414,14 @@ function ChartHeader() {
       <span className="ph-title" style={{ display: "inline-flex", gap: 10, alignItems: "baseline" }}>
         <span className="px">{px(last)}</span>
         <span className={ud(pct)}>{sg(pct, 2, "%")}</span>
+        {regLabel && (
+          <span
+            className={`tag ${regTone}`}
+            data-tip={`Market regime: ${regSnap.regime}\nEfficiency: ${fx(regSnap.efficiency_ratio, 2)} · Vol %ile: ${Math.round((regSnap.vol_percentile || 0) * 100)}% · GARCH: ${fx(regSnap.garch_ratio, 2)}× · Confidence: ${Math.round((regSnap.confidence || 0) * 100)}%`}
+          >
+            {regLabel}
+          </span>
+        )}
         {staleFeed && <span className="tag err" data-tip={`Latest market ticker is ${Math.round(tickerAge)}s old`}>stale</span>}
       </span>
       <span className="seg" role="group" aria-label="Chart timeframe">
@@ -600,7 +613,8 @@ function KairosPanel() {
     ["Model weight", fx(typeof d.weights?.long_bracket === "object" ? d.weights.long_bracket.model : d.weights?.long_bracket, 2), "w in w × model + (1 − w) × base rates"],
     ...(d.events !== undefined ? [
       ["Events", d.events?.length ? d.events.join(", ").replace(/_/g, " ") : "none", "Market events on the decision bar. With trade trigger = events, trades happen only on these bars."],
-      ["Regime", d.regime ? String(d.regime).replace(/_/g, " ") : "—", "GARCH volatility state × trend (efficiency ratio)"],
+      ["Regime", d.regime ? `${String(d.regime).replace(/\//g, " · ").replace(/_/g, " ")}${d.regime_detail?.confidence != null ? ` (${Math.round(d.regime_detail.confidence * 100)}%)` : ""}` : "—", "Multi-factor market regime (Kaufman ER × GARCH volatility × EMA/ADX × microstructure stress)"],
+      ...(d.strategy_name || d.strategy_id ? [["Strategy", `${d.strategy_name || d.strategy_id}${d.strategy_risk_scale != null && d.strategy_risk_scale !== 1 ? ` (${fx(d.strategy_risk_scale, 2)}×)` : ""}`, "Adaptive strategy selected for the current market regime"] as [string, React.ReactNode, string?]] : []),
       ["Order flow", <>{sg(d.flow_score, 2)} <span className="muted">side from {d.side_source || "model"}{d.symmetrized ? ", mirrored" : ""}</span></>, "Order-flow direction score in [−1, 1]"],
     ] as [string, React.ReactNode, string?][] : []),
     ...(d.costs ? [
@@ -901,6 +915,10 @@ function Account() {
     ["Risk per trade", <span key="r">{riskPct}% <button type="button" className="mini" onClick={() => setState({ modal: { kind: "config" } })} data-tip="Open Risk & Venue settings">Edit</button></span>, `entry cap ${st.max_entry_slip_bp} bp · ${st.max_leverage}× max`],
   ];
 
+  const pr = ov?.portfolio_risk;
+  const divRiskPct = isNum(pr?.diversified_risk_pct) ? Number(pr.diversified_risk_pct) : openRiskPct;
+  const corrRiskCap = Number(st.max_portfolio_corr_risk_pct ?? 0);
+
   const guards: { label: string; valTxt: string; pct: number; tip: string }[] = [
     {
       label: "Daily loss",
@@ -919,6 +937,14 @@ function Account() {
       valTxt: `${fx(openRiskPct, 2)}% / ${fx(st.max_open_risk_pct, 1)}%`,
       pct: st.max_open_risk_pct > 0 ? Math.min(100, (openRiskPct / st.max_open_risk_pct) * 100) : 0,
       tip: `Combined stop-loss risk across open positions (max ${st.max_open_risk_pct}%)`,
+    },
+    {
+      label: "Corr risk",
+      valTxt: corrRiskCap > 0 ? `${fx(divRiskPct, 2)}% / ${fx(corrRiskCap, 1)}%` : `${fx(divRiskPct, 2)}%`,
+      pct: corrRiskCap > 0 ? Math.min(100, (divRiskPct / corrRiskCap) * 100) : 0,
+      tip: pr
+        ? `Diversified portfolio stop risk √(rᵀCr): $${fx(pr.diversified_risk_usd, 2)} vs undiversified $${fx(pr.undiversified_risk_usd, 2)} · 95% VaR $${fx(pr.var_95_usd, 2)} · Net BTC β $${fx(pr.net_btc_beta_usd, 0)}`
+        : "Correlation-adjusted portfolio stop-loss risk",
     },
     {
       label: "Loss streak",
@@ -960,6 +986,19 @@ function Account() {
             );
           })}
         </div>
+
+        {pr && pr.positions_count > 0 && (
+          <div
+            className="muted mono"
+            style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 8, padding: "4px 12px 6px", fontSize: 11 }}
+            data-tip="Portfolio correlated risk metrics computed from empirical log-return covariance"
+          >
+            <span>VaR 95%: <b>${fx(pr.var_95_usd, 2)}</b></span>
+            <span>ES 95%: <b>${fx(pr.expected_shortfall_95_usd, 2)}</b></span>
+            <span>Net BTC β: <b className={ud(pr.net_btc_beta_usd)}>${sg(pr.net_btc_beta_usd, 0)}</b></span>
+            <span>Pair ρ: <b>{pr.max_pairwise_corr_active != null ? fx(pr.max_pairwise_corr_active, 2) : "—"}</b></span>
+          </div>
+        )}
 
         {a.halted_reason && (
           <div className="acct-halt" role="alert">

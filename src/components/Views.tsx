@@ -299,8 +299,26 @@ export function useRuns(rev: number) {
   return data;
 }
 
-function TradesSummaryStrip({ trades, posBySym }: { trades: any[]; posBySym: Map<string, any> }) {
-  if (!trades.length) return null;
+function tradeNetPnl(t: any): number {
+  if (isNum(t.net_pnl_usdt)) return Number(t.net_pnl_usdt);
+  const gross = isNum(t.gross_pnl_usdt) ? Number(t.gross_pnl_usdt) : Number(t.realized_pnl ?? t.pnl_usdt ?? 0);
+  const comm = isNum(t.commissions_usdt) ? Number(t.commissions_usdt) : Number(t.fees ?? 0);
+  const fund = Number(t.funding_usdt ?? 0);
+  return gross - comm + fund;
+}
+
+function tradeGrossPnl(t: any): number {
+  if (isNum(t.gross_pnl_usdt)) return Number(t.gross_pnl_usdt);
+  return Number(t.realized_pnl ?? t.pnl_usdt ?? 0);
+}
+
+function tradeCommissions(t: any): number {
+  if (isNum(t.commissions_usdt)) return Number(t.commissions_usdt);
+  return Number(t.fees ?? 0);
+}
+
+function TradesSummaryStrip({ trades, posBySym, ledger }: { trades: any[]; posBySym: Map<string, any>; ledger?: any }) {
+  if (!trades.length && !ledger) return null;
   const closed = trades.filter((t) => t.status === "closed");
   const open = trades.filter((t) => t.status === "open" || t.status === "opening");
   const unfilled = trades.filter((t) => t.status === "unfilled");
@@ -309,19 +327,22 @@ function TradesSummaryStrip({ trades, posBySym }: { trades: any[]; posBySym: Map
   const sortedClosed = [...closed].sort((a, b) => (a.closed_ts || a.opened_ts || 0) - (b.closed_ts || b.opened_ts || 0));
   let cum = 0;
   const pts = sortedClosed.map((t, i) => {
-    const pnl = Number(t.realized_pnl || 0);
+    const pnl = tradeNetPnl(t);
     cum += pnl;
     return { i: i + 1, cum, pnl, symbol: t.symbol };
   });
-  const totalRealized = cum;
-  const wins = closed.filter((t) => Number(t.realized_pnl || 0) > 0).length;
+  const totalNet = cum;
+  const totalGross = closed.reduce((s, t) => s + tradeGrossPnl(t), 0);
+  const totalComm = closed.reduce((s, t) => s + tradeCommissions(t), 0);
+  const totalFund = closed.reduce((s, t) => s + Number(t.funding_usdt || 0), 0);
+  const wins = closed.filter((t) => tradeNetPnl(t) > 0).length;
   const winRate = closed.length ? wins / closed.length : null;
   const openUpnl = open.reduce((s, t) => s + Number(posBySym.get(t.symbol)?.upnl || 0), 0);
 
   const longClosed = closed.filter((t) => t.side === "long");
   const shortClosed = closed.filter((t) => t.side === "short");
-  const longPnl = longClosed.reduce((s, t) => s + Number(t.realized_pnl || 0), 0);
-  const shortPnl = shortClosed.reduce((s, t) => s + Number(t.realized_pnl || 0), 0);
+  const longPnl = longClosed.reduce((s, t) => s + tradeNetPnl(t), 0);
+  const shortPnl = shortClosed.reduce((s, t) => s + tradeNetPnl(t), 0);
   const maxSide = Math.max(1, Math.abs(longPnl), Math.abs(shortPnl));
 
   const W = 210, H = 44, PAD = 4;
@@ -342,53 +363,78 @@ function TradesSummaryStrip({ trades, posBySym }: { trades: any[]; posBySym: Map
           {open.length > 0 && <span className="seg-warn" style={{ width: `${(open.length / denom) * 100}%` }} />}
           {unfilled.length > 0 && <span className="seg-dn" style={{ width: `${(unfilled.length / denom) * 100}%` }} />}
         </div>
-        <div className="ev-hfoot"><span>Open uPnL</span><span className={`mono ${ud(openUpnl)}`}>{open.length ? `${sg(openUpnl)} USDT` : "—"}</span></div>
+        <div className="ev-hfoot">
+          <span>Open uPnL</span>
+          <span className={`mono ${ud(openUpnl)}`}>{open.length ? `${sg(openUpnl)} USDT` : "—"}</span>
+        </div>
       </div>
 
       <div className="eval-hcard">
-        <div className="ev-ht"><span>Filtered PnL &amp; win rate</span><span className="ev-hsub">{closed.length ? `${wins}/${closed.length} wins` : "no closed"}</span></div>
+        <div className="ev-ht"><span>True Net Realized &amp; win</span><span className="ev-hsub">{closed.length ? `${wins}/${closed.length} wins` : "no closed"}</span></div>
         <div className="ev-hbig">
-          <span className={ud(totalRealized)}>{closed.length ? sg(totalRealized) : "—"}</span>
+          <span className={ud(totalNet)}>{closed.length ? sg(totalNet) : "—"}</span>
           <span className="ev-hunit">{closed.length ? `USDT · ${winRate !== null ? `${Math.round(winRate * 100)}% win` : ""}` : ""}</span>
         </div>
         <div className="ev-meter-track">
           {winRate !== null && <span style={{ width: `${winRate * 100}%`, background: winRate >= 0.5 ? "var(--up)" : "var(--warn)" }} />}
         </div>
         <div className="ev-hfoot">
-          <span>Fees {fx(closed.reduce((s, t) => s + Number(t.fees || 0), 0))} USDT</span>
-          <span className="mono">{closed.length ? `avg ${sg(totalRealized / closed.length)}/t` : "—"}</span>
+          <span>Gross {sg(totalGross, 2)} · Fee −{fx(totalComm, 2)}</span>
+          <span className={`mono ${ud(totalFund)}`}>Fund {sg(totalFund, 2)}</span>
         </div>
       </div>
 
       <div className="eval-hcard">
-        <div className="ev-ht"><span>Filtered equity curve</span><span className="ev-hsub">{pts.length} closed</span></div>
+        <div className="ev-ht"><span>Net equity curve</span><span className="ev-hsub">{pts.length} closed</span></div>
         {pts.length >= 1 ? (
           <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg" style={{ height: 46 }}>
             <line x1={PAD} x2={W - PAD} y1={sy(0)} y2={sy(0)} stroke="#586e75" strokeDasharray="3 3" />
-            <polyline points={linePts} fill="none" stroke={totalRealized >= 0 ? "var(--up)" : "var(--down)"} strokeWidth={1.8} />
-            <circle cx={sx(pts.length)} cy={sy(totalRealized)} r={3} fill={totalRealized >= 0 ? "var(--up)" : "var(--down)"} />
+            <polyline points={linePts} fill="none" stroke={totalNet >= 0 ? "var(--up)" : "var(--down)"} strokeWidth={1.8} />
+            <circle cx={sx(pts.length)} cy={sy(totalNet)} r={3} fill={totalNet >= 0 ? "var(--up)" : "var(--down)"} />
           </svg>
         ) : <div className="muted" style={{ fontSize: 11.5, padding: "10px 0" }}>No closed trades in filter</div>}
       </div>
 
       <div className="eval-hcard">
-        <div className="ev-ht"><span>Long vs short PnL</span><span className="ev-hsub">{longClosed.length}L / {shortClosed.length}S</span></div>
-        <div className="ev-dual-rows compact" style={{ marginTop: 4 }}>
-          <div className="ev-dual-r">
-            <span className="ev-lbl up">Long</span>
-            <div className="ev-meter-track">
-              <span style={{ width: `${(Math.abs(longPnl) / maxSide) * 100}%`, background: longPnl >= 0 ? "var(--up)" : "var(--down)" }} />
-            </div>
-            <span className={`ev-val ${ud(longPnl)}`}>{longClosed.length ? sg(longPnl) : "—"}</span>
-          </div>
-          <div className="ev-dual-r">
-            <span className="ev-lbl dn">Short</span>
-            <div className="ev-meter-track">
-              <span style={{ width: `${(Math.abs(shortPnl) / maxSide) * 100}%`, background: shortPnl >= 0 ? "var(--up)" : "var(--down)" }} />
-            </div>
-            <span className={`ev-val ${ud(shortPnl)}`}>{shortClosed.length ? sg(shortPnl) : "—"}</span>
-          </div>
+        <div className="ev-ht">
+          <span>{ledger ? "Exchange ledger reconciliation" : "Long vs short Net PnL"}</span>
+          <span className="ev-hsub">{ledger ? (ledger.income_complete ? "SYNCED" : "PARTIAL") : `${longClosed.length}L / ${shortClosed.length}S`}</span>
         </div>
+        {ledger ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, marginTop: 4 }} className="mono">
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span className="muted">Exchange Net</span>
+              <span className={ud(ledger.exchange_net_realized_pnl_usdt)}>{sg(ledger.exchange_net_realized_pnl_usdt, 2)} USDT</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span className="muted">Bot + Manual</span>
+              <span>{sg(ledger.bot_net_realized_pnl_usdt, 2)} / {sg(ledger.manual_net_realized_pnl_usdt, 2)}</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span className="muted">Ledger Gap</span>
+              <span className={Math.abs(ledger.reconciliation_gap_usdt || 0) > 1 ? "dn" : "up"}>
+                {sg(ledger.reconciliation_gap_usdt, 2)} · {ledger.unreconciled_trades_count || 0} unrec
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="ev-dual-rows compact" style={{ marginTop: 4 }}>
+            <div className="ev-dual-r">
+              <span className="ev-lbl up">Long</span>
+              <div className="ev-meter-track">
+                <span style={{ width: `${(Math.abs(longPnl) / maxSide) * 100}%`, background: longPnl >= 0 ? "var(--up)" : "var(--down)" }} />
+              </div>
+              <span className={`ev-val ${ud(longPnl)}`}>{longClosed.length ? sg(longPnl) : "—"}</span>
+            </div>
+            <div className="ev-dual-r">
+              <span className="ev-lbl dn">Short</span>
+              <div className="ev-meter-track">
+                <span style={{ width: `${(Math.abs(shortPnl) / maxSide) * 100}%`, background: shortPnl >= 0 ? "var(--up)" : "var(--down)" }} />
+              </div>
+              <span className={`ev-val ${ud(shortPnl)}`}>{shortClosed.length ? sg(shortPnl) : "—"}</span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -402,12 +448,22 @@ export function TradesView() {
   const [statusF, setStatusF] = useState<string>("");
   const [symF, setSymF] = useState<string>("");
   const [ts, setTs] = useState<any[] | null>(null);
+  const [ledger, setLedger] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const runs = useRuns(rev);
   useEffect(() => {
     let cancel = false;
-    api<any[]>(run ? `/api/trades?run=${run}` : "/api/trades")
-      .then((r) => { if (!cancel) { setTs(r); setErr(null); } })
+    Promise.all([
+      api<any[]>(run ? `/api/trades?run=${run}` : "/api/trades"),
+      api<any>(run ? `/api/accounting?run=${run}` : "/api/accounting?scope=all").catch(() => null),
+    ])
+      .then(([r, acctRes]) => {
+        if (!cancel) {
+          setTs(r);
+          setLedger(acctRes?.ledger || null);
+          setErr(null);
+        }
+      })
       .catch((e) => { if (!cancel) setErr(String(e?.message || e)); });
     return () => { cancel = true; };
   }, [rev, run]);
@@ -419,10 +475,10 @@ export function TradesView() {
   return (
     <main className="view on">
       <section className="pnl mb-2_5" style={{ overflow: "visible" }}>
-        <div className="ph"><PhIcon code="RUNS" />Test run<span className="ph-r">PnL from Binance closed-PnL · signals and skill from market labels</span></div>
+        <div className="ph"><PhIcon code="RUNS" />Test run<span className="ph-r">Net PnL after commissions &amp; attributed funding · signals and skill from market labels</span></div>
         {runs ? <RunPicker runs={runs.runs} overall={runs.overall} sel={run} onSel={setRun} /> : <div className="empty">Loading runs…</div>}
       </section>
-      {ts && filtered.length > 0 && <TradesSummaryStrip trades={filtered} posBySym={posBySym} />}
+      {((ts && filtered.length > 0) || ledger) && <TradesSummaryStrip trades={filtered} posBySym={posBySym} ledger={ledger} />}
       <section className="pnl">
         <div className="ph">
           <PhIcon code="TRD" />
@@ -448,25 +504,40 @@ export function TradesView() {
           {err && !ts ? <div className="empty dn">{err}</div> : !ts ? <div className="empty">Loading…</div> : !filtered.length ? <div className="empty">{ts.length ? "No trades match the active filters." : "No trades yet. They appear once a model key is set and auto-trade is on."}</div> : (
             <div className="table-scroll">
               <table className="t">
-                <thead><tr><th>Run</th><th>Opened</th><th>Market</th><th>Side</th><th>Mode</th><th className="r">Qty (req)</th><th className="r">Ref</th><th className="r">Entry</th><th className="r">Slip bp</th><th className="r">TP</th><th className="r">SL</th>
-                  <th>Status</th><th>Exit</th><th className="r">Exit px</th><th className="r">Exit slip</th><th className="r">Fills</th><th className="r">PnL</th><th className="r">Fees</th><th className="r">R</th><th className="r">EV R</th><th>Dec</th></tr></thead>
+                <thead><tr><th>Run</th><th>Opened</th><th>Market</th><th>Side</th><th>Strategy</th><th>Mode</th><th className="r">Qty (req)</th><th className="r">Ref</th><th className="r">Entry</th><th className="r">Slip bp</th><th className="r">TP</th><th className="r">SL</th>
+                  <th>Status</th><th>Exit</th><th className="r">Exit px</th><th className="r">Fills</th><th className="r">Gross</th><th className="r">Comm</th><th className="r">Fund</th><th className="r">Net PnL</th><th className="r">Net R</th><th className="r">EV R</th><th>Dec</th></tr></thead>
                 <tbody>
                   {filtered.map((t) => {
                     const live = (t.status === "open" || t.status === "opening") ? posBySym.get(t.symbol) : null;
-                    const pnl = isNum(t.realized_pnl) ? t.realized_pnl : live ? live.upnl : null;
-                    const r = isNum(t.r_mult) ? Number(t.r_mult) : isNum(pnl) && t.risk_usd ? Number(pnl) / Number(t.risk_usd) : null;
+                    const grossPnl = t.status === "closed" ? tradeGrossPnl(t) : (isNum(t.partial_realized_pnl_usdt) && Number(t.partial_realized_pnl_usdt) !== 0 ? Number(t.partial_realized_pnl_usdt) : null);
+                    const comm = tradeCommissions(t);
+                    const fund = Number(t.funding_usdt ?? 0);
+                    const netPnl = t.status === "closed" ? tradeNetPnl(t) : live ? live.upnl : (isNum(t.net_pnl_usdt) && Number(t.net_pnl_usdt) !== 0 ? Number(t.net_pnl_usdt) : null);
+                    const initRisk = Number(t.initial_risk_usd || t.risk_usd || 0);
+                    const r = isNum(t.r_mult) ? Number(t.r_mult) : isNum(netPnl) && initRisk > 0 ? Number(netPnl) / initRisk : null;
                     const mode = t.mode || t.notes;
                     const partial = t.requested_qty && t.qty < t.requested_qty * (1 - 1e-9);
+                    const partialCount = Array.isArray(t.partial_closes) ? t.partial_closes.length : 0;
+                    const stratShort = t.strategy_name || t.strategy_id || "trend-momentum";
                     return (
                       <tr key={t.id}>
                         <td className="amb">{t.run_id ?? "—"}</td><td className="muted">{dt(t.opened_ts)}</td><td className="sym"><Sym symbol={t.symbol} size={14} /></td><td><span className={`tag ${t.side}`}>{t.side}</span></td>
+                        <td className="muted" style={{ fontSize: 11 }}>{stratShort}</td>
                         <td>{mode === "exploration" ? <span className="tag xp">explore</span> : mode === "strict" ? <span className="tag amb">strict</span> : ""}</td>
-                        <td className="r">{t.qty}{partial && <span className="tag part" data-tip={`IOC filled ${t.qty} of ${t.requested_qty}`}> partial</span>}</td>
+                        <td className="r">
+                          {t.qty}
+                          {partial && <span className="tag part" data-tip={`Filled/remaining ${t.qty} of ${t.requested_qty}`}> part</span>}
+                          {partialCount > 0 && <span className="tag amb" data-tip={`${partialCount} partial close(s) booked: gross ${sg(t.partial_realized_pnl_usdt, 2)}`}> ×{partialCount}</span>}
+                        </td>
                         <td className="r muted">{t.ref_price ?? "—"}</td><td className="r">{t.entry_price ?? "—"}</td><td className={`r ${ud(-(t.entry_slip_bp ?? 0))}`}>{isNum(t.entry_slip_bp) ? sg(t.entry_slip_bp, 1) : "—"}</td>
                         <td className="r">{t.tp_price}</td><td className="r">{t.sl_price}</td>
                         <td>{t.status}</td><td>{t.close_reason || (live ? "live" : "")}</td><td className="r">{isNum(t.exit_price) ? Number(t.exit_price).toPrecision(8) : live?.mark ? Number(live.mark).toPrecision(8) : "—"}</td>
-                        <td className={`r ${ud(-(t.exit_slip_bp ?? 0))}`}>{isNum(t.exit_slip_bp) ? sg(t.exit_slip_bp, 1) : "—"}</td><td className="r">{t.exit_fills ?? "—"}</td>
-                        <td className={`r ${ud(pnl)}`}>{isNum(pnl) ? <>{sg(pnl)}{live && <span className="muted"> u</span>}</> : "—"}</td><td className="r">{fx(t.fees, 3)}</td><td className={`r ${ud(r)}`}>{sg(r)}</td><td className="r">{sg(t.ev_r, 3)}</td>
+                        <td className="r">{t.exit_fills ?? "—"}</td>
+                        <td className={`r ${ud(grossPnl)}`}>{isNum(grossPnl) ? sg(grossPnl, 2) : "—"}</td>
+                        <td className="r muted">{fx(comm, 3)}</td>
+                        <td className={`r ${ud(fund)}`}>{fund !== 0 ? sg(fund, 3) : "0"}</td>
+                        <td className={`r ${ud(netPnl)}`}>{isNum(netPnl) ? <>{sg(netPnl, 2)}{live && <span className="muted"> u</span>}</> : "—"}</td>
+                        <td className={`r ${ud(r)}`}>{sg(r)}</td><td className="r">{sg(t.ev_r, 3)}</td>
                         <td>{t.decision_id > 0 && <a href="#" onClick={(e) => { e.preventDefault(); openDecision(t.decision_id); }}>#{t.decision_id}</a>}</td>
                       </tr>
                     );

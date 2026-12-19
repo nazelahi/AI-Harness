@@ -1,4 +1,5 @@
 import type { Settings } from "./config.ts";
+import { detectMarketRegime } from "./regime.ts";
 import type { Bar, MarketStore, SymbolState } from "./store.ts";
 
 export const TF_LABEL: Record<string, string> = {
@@ -11,7 +12,16 @@ export const TF_LABEL: Record<string, string> = {
 
 export const BRACKET_IDS = ["target_first", "stop_first", "neither"];
 export const RETURN_BIN_IDS = ["huge_down", "big_down", "small_down", "flat", "small_up", "big_up", "huge_up"];
-export const REGIME_IDS = ["trend_up/normal_vol", "trend_down/normal_vol", "range/low_vol"];
+export const REGIME_IDS = [
+  "trend_up/normal_vol",
+  "trend_down/normal_vol",
+  "trend_up/high_vol",
+  "trend_down/high_vol",
+  "range/low_vol",
+  "range/normal_vol",
+  "squeeze/low_vol",
+  "chop_turbulent/extreme_vol",
+];
 
 export function normalizeProbs<T extends string>(raw: Record<string, number>, keys: readonly T[]): Record<T, number> {
   const out = {} as Record<T, number>;
@@ -649,7 +659,8 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
   const btc1h = btcBars5.length >= 13 ? btcBars5[btcBars5.length - 13].c : null;
   const btc4h = btcBars5.length >= 49 ? btcBars5[btcBars5.length - 49].c : null;
 
-  const regime = classifyRegime(trend[TF_LABEL[s.decision_tf] || "5m"], trend["1h"]);
+  const regimeDetail = detectMarketRegime(st, s, { spreadBp });
+  const regime = regimeDetail.regime;
   const hourUtc = new Date().getUTCHours();
   const session = sessionOf(hourUtc);
   const events = detectEvents(st, brk, flow15, oiChg1hPct);
@@ -703,6 +714,14 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
     },
     market_regime: {
       regime,
+      trend_state: regimeDetail.trend_state,
+      vol_state: regimeDetail.vol_state,
+      confidence: regimeDetail.confidence,
+      efficiency_ratio: regimeDetail.efficiency_ratio,
+      vol_percentile: regimeDetail.vol_percentile,
+      compression_ratio: regimeDetail.compression_ratio,
+      micro_stress_score: regimeDetail.micro_stress_score,
+      summary: regimeDetail.summary,
       session,
       events,
     },
@@ -769,6 +788,7 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       },
       base_rates: base,
       regime,
+      regime_detail: regimeDetail,
       session,
       hour_utc: hourUtc,
       events,

@@ -116,6 +116,7 @@ export const STRATEGY_CHOICES: Record<string, string[]> = {
   trade_trigger: ["events", "every_bar"],
   direction_source: ["model", "flow", "agree"],
   drift_action: ["base", "pause", "alert"],
+  adaptive_strategy_mode: ["auto", "pinned"],
 };
 
 export const STRATEGY_ENV_MAP: Record<string, string> = {
@@ -139,6 +140,8 @@ export const STRATEGY_ENV_MAP: Record<string, string> = {
   allowed_regimes: "CTB_ALLOWED_REGIMES",
   prefilter_quiet_bars: "CTB_PREFILTER_QUIET_BARS",
   maker_fallback_taker: "CTB_MAKER_FALLBACK_TAKER",
+  adaptive_strategy_mode: "CTB_ADAPTIVE_STRATEGY_MODE",
+  pinned_strategy_id: "CTB_PINNED_STRATEGY_ID",
 };
 
 export interface EditableFieldMeta {
@@ -175,6 +178,9 @@ export const EDITABLE_LIST: EditableFieldMeta[] = [
   { k: "max_positions", env: "CTB_MAX_POSITIONS", kind: "int", min: 1, max: 50, group: G_RISK, label: "Max positions", help: "Open positions across all symbols", choices: null, restart: false },
   { k: "max_same_side", env: "CTB_MAX_SAME_SIDE", kind: "int", min: 1, max: 50, group: G_RISK, label: "Max same side", help: "Open positions in one direction", choices: null, restart: false },
   { k: "max_open_risk_pct", env: "CTB_MAX_OPEN_RISK_PCT", kind: "float", min: 0.1, max: 20, group: G_RISK, label: "Max open risk %", help: "Sum of open stop-risk, % of equity", choices: null, restart: false },
+  { k: "max_portfolio_corr_risk_pct", env: "CTB_MAX_PORTFOLIO_CORR_RISK_PCT", kind: "float", min: 0, max: 25, group: G_RISK, label: "Max corr risk %", help: "Correlation-adjusted portfolio stop-risk cap sqrt(r^T C r) % of equity (0 = disabled)", choices: null, restart: false },
+  { k: "max_pairwise_corr", env: "CTB_MAX_PAIRWISE_CORR", kind: "float", min: 0, max: 1, group: G_RISK, label: "Max pairwise corr", help: "Block stacking same-direction positions when empirical correlation exceeds this (1 = off)", choices: null, restart: false },
+  { k: "corr_lookback_bars", env: "CTB_CORR_LOOKBACK_BARS", kind: "int", min: 24, max: 500, group: G_RISK, label: "Corr lookback bars", help: "Closed bars used for rolling return correlation matrix & BTC beta", choices: null, restart: false },
   { k: "max_notional_usdt", env: "CTB_MAX_NOTIONAL_USDT", kind: "float", min: 10, max: 1_000_000, group: G_RISK, label: "Max notional USDT", help: "Per position", choices: null, restart: false },
   { k: "max_symbol_exposure_usdt", env: "CTB_MAX_SYMBOL_EXPOSURE_USDT", kind: "float", min: 0, max: 5_000_000, group: G_RISK, label: "Max symbol exposure USDT", help: "Gross notional cap per symbol across legs (0 = disabled)", choices: null, restart: false },
   { k: "daily_loss_limit_pct", env: "CTB_DAILY_LOSS_LIMIT_PCT", kind: "float", min: 0.1, max: 50, group: G_RISK, label: "Daily loss limit %", help: "Trading halts for the UTC day", choices: null, restart: false },
@@ -210,25 +216,27 @@ export const EDITABLE_LIST: EditableFieldMeta[] = [
 
 export const EDITABLE_MAP = new Map(EDITABLE_LIST.map((e) => [e.k, e]));
 
-function envNum(name: string, def: number): number {
-  const raw = process.env[name];
+type EnvSrc = Record<string, string | undefined>;
+
+function envNum(name: string, def: number, src: EnvSrc = process.env): number {
+  const raw = src[name];
   if (raw == null || raw === "") return def;
   const n = Number(raw);
   return Number.isFinite(n) ? n : def;
 }
 
-function envInt(name: string, def: number): number {
-  return Math.trunc(envNum(name, def));
+function envInt(name: string, def: number, src: EnvSrc = process.env): number {
+  return Math.trunc(envNum(name, def, src));
 }
 
-function envBool(name: string, def: boolean): boolean {
-  const raw = process.env[name];
+function envBool(name: string, def: boolean, src: EnvSrc = process.env): boolean {
+  const raw = src[name];
   if (raw == null) return def;
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
 }
 
-function envList(name: string, def: string): string[] {
-  return (process.env[name] ?? def)
+function envList(name: string, def: string, src: EnvSrc = process.env): string[] {
+  return (src[name] ?? def)
     .split(",")
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean);
@@ -401,133 +409,149 @@ export class Settings {
   max_venue_divergence_bp: number;
   venue: VenueName;
   cost_realism: boolean;
+  adaptive_strategy_mode: "auto" | "pinned";
+  pinned_strategy_id: string;
+  max_portfolio_corr_risk_pct: number;
+  max_pairwise_corr: number;
+  corr_lookback_bars: number;
   binance_keys: Record<VenueName, [string, string]>;
+  private envOverlay: Record<string, string | undefined>;
 
   constructor() {
+    const src: Record<string, string | undefined> = { ...process.env };
     try {
       const savedRaw = readKvFromDb("settings_env");
       if (savedRaw) {
         const saved = JSON.parse(savedRaw) as Record<string, string>;
         for (const [k, v] of Object.entries(saved)) {
-          if (typeof v === "string") process.env[k] = v;
+          if (typeof v === "string") src[k] = v;
         }
       }
     } catch {
       // ignore db read errors
     }
-    this.symbols = envList("CTB_SYMBOLS", "BTCUSDT,ETHUSDT,HYPEUSDT,XRPUSDT,SOLUSDT,DOGEUSDT,XAUUSDT");
-    this.decision_tf = process.env.CTB_DECISION_TF || "5";
-    this.horizon_bars = envInt("CTB_HORIZON_BARS", 24);
-    this.atr_tf = process.env.CTB_ATR_TF || "15";
-    const requestedProvider = (process.env.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
-    this.model_provider = Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
-    this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120);
-    this.kairos_max_requests_per_hour = envInt("CTB_KAIROS_MAX_RPH", 100);
-    this.kairos_concurrency = envInt("CTB_KAIROS_CONCURRENCY", 2);
-    this.kairos_news_max_per_hour = envInt("CTB_KAIROS_NEWS_MAX_RPH", 15);
-    this.sl_atr = envNum("CTB_SL_ATR", 1.5);
-    this.tp_atr = envNum("CTB_TP_ATR", 2.5);
-    this.min_sl_bp = envNum("CTB_MIN_SL_BP", 40);
-    this.max_sl_bp = envNum("CTB_MAX_SL_BP", 300);
-    this.min_edge_r = envNum("CTB_MIN_EDGE_R", 0.15);
-    this.min_setup_quality = envNum("CTB_MIN_SETUP_QUALITY", 1.5);
-    this.min_direction_margin = envNum("CTB_MIN_DIRECTION_MARGIN", 0.03);
-    this.taker_fee_bp = envNum("CTB_TAKER_FEE_BP", 5.5);
-    this.slippage_bp = envNum("CTB_SLIPPAGE_BP", 2.0);
-    this.allow_short = envBool("CTB_ALLOW_SHORT", true);
-    this.max_entry_slip_bp = envNum("CTB_MAX_ENTRY_SLIP_BP", 10);
-    this.exit_mode = process.env.CTB_EXIT_MODE || "managed";
-    this.backstop_mult = envNum("CTB_BACKSTOP_MULT", 2.0);
-    this.exit_chase_step_bp = envNum("CTB_EXIT_CHASE_STEP_BP", 10);
-    this.exit_chase_max_bp = envNum("CTB_EXIT_CHASE_MAX_BP", 150);
-    this.tpsl_trigger = process.env.CTB_TPSL_TRIGGER === "MarkPrice" ? "MarkPrice" : "LastPrice";
-    this.trading_enabled = envBool("CTB_TRADING_ENABLED", false);
-    this.exploration_mode = envBool("CTB_EXPLORATION", false);
-    this.explore_min_lean_r = envNum("CTB_EXPLORE_MIN_LEAN_R", 0.05);
-    this.explore_risk_pct = envNum("CTB_EXPLORE_RISK_PCT", 0.1);
-    this.bracket_mode = (process.env.CTB_BRACKET_MODE || "vol").trim().toLowerCase();
-    this.sl_sigma = envNum("CTB_SL_SIGMA", 1.0);
-    this.reward_risk = envNum("CTB_REWARD_RISK", 1.5);
-    this.max_cost_r = envNum("CTB_MAX_COST_R", 0.2);
-    this.min_sl_bp_vol = envNum("CTB_MIN_SL_BP_VOL", 10);
-    this.auto_horizon = envBool("CTB_AUTO_HORIZON", true);
-    this.max_horizon_mult = envNum("CTB_MAX_HORIZON_MULT", 6);
-    this.entry_mode = (process.env.CTB_ENTRY_MODE || "maker").trim().toLowerCase();
-    this.maker_wait_s = envNum("CTB_MAKER_WAIT_S", 20);
-    this.maker_fee_bp = envNum("CTB_MAKER_FEE_BP", 2.0);
-    this.stop_slip_bp = envNum("CTB_STOP_SLIP_BP", 5.0);
-    this.time_exit_slip_bp = envNum("CTB_TIME_EXIT_SLIP_BP", 2.0);
-    this.symmetrize = envBool("CTB_SYMMETRIZE", true);
-    this.trade_trigger = (process.env.CTB_TRADE_TRIGGER || "events").trim().toLowerCase();
-    this.direction_source = (process.env.CTB_DIRECTION_SOURCE || "model").trim().toLowerCase();
-    this.require_big_move = envBool("CTB_REQUIRE_BIG_MOVE", true);
-    this.require_validated = envBool("CTB_REQUIRE_VALIDATED", false);
-    this.drift_action = (process.env.CTB_DRIFT_ACTION || "base").trim().toLowerCase();
-    this.dynamic_sizing = envBool("CTB_DYNAMIC_SIZING", true);
-    this.be_trigger_r = envNum("CTB_BE_TRIGGER_R", 1.0);
-    this.be_offset_bp = envNum("CTB_BE_OFFSET_BP", 2.0);
-    this.dd_throttle_pct = envNum("CTB_DD_THROTTLE_PCT", 5.0);
-    this.max_spread_bp = envNum("CTB_MAX_SPREAD_BP", 15);
-    this.min_depth_mult = envNum("CTB_MIN_DEPTH_MULT", 3);
-    this.ensemble = (process.env.CTB_ENSEMBLE || "")
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    this.allowed_regimes = (process.env.CTB_ALLOWED_REGIMES || "")
-      .split(",")
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    this.prefilter_quiet_bars = envBool("CTB_PREFILTER_QUIET_BARS", true);
-    this.maker_fallback_taker = envBool("CTB_MAKER_FALLBACK_TAKER", false);
-    this.maker_allow_market_fallback = envBool("CTB_MAKER_ALLOW_MARKET_FALLBACK", false);
-    this.maker_max_book_age_s = envNum("CTB_MAKER_MAX_BOOK_AGE_S", 15);
-    const rawTargetExit = (process.env.CTB_TARGET_EXIT_MODE || "market").trim().toLowerCase();
-    this.target_exit_mode = rawTargetExit === "limit_maker" ? "limit_maker" : "market";
-    this.target_slip_bp = envNum("CTB_TARGET_SLIP_BP", this.slippage_bp);
-    this.spread_crossing_bp = envNum("CTB_SPREAD_CROSSING_BP", 0);
-    this.futures_funding_rate_bp = envNum("CTB_FUTURES_FUNDING_RATE_BP", 0);
-    const rawMarketType = (process.env.CTB_MARKET_TYPE || "futures").trim().toLowerCase();
-    this.market_type = rawMarketType === "spot" ? "spot" : "futures";
-    this.spot_maker_fee_bp = envNum("CTB_SPOT_MAKER_FEE_BP", 10.0);
-    this.spot_taker_fee_bp = envNum("CTB_SPOT_TAKER_FEE_BP", 10.0);
-    this.risk_budget_tolerance_pct = envNum("CTB_RISK_BUDGET_TOLERANCE_PCT", 5.0);
-    this.exploration_live_authorized = envBool("CTB_EXPLORATION_LIVE_AUTHORIZED", false);
-    this.require_all_seven_questions = envBool("CTB_REQUIRE_ALL_SEVEN_QUESTIONS", false);
-    this.integrity_caution_ev_mult = envNum("CTB_INTEGRITY_CAUTION_EV_MULT", 1.25);
-    this.integrity_caution_threshold = envNum("CTB_INTEGRITY_CAUTION_THRESHOLD", 0.85);
-    this.integrity_restricted_threshold = envNum("CTB_INTEGRITY_RESTRICTED_THRESHOLD", 0.65);
-    this.integrity_invalid_threshold = envNum("CTB_INTEGRITY_INVALID_THRESHOLD", 0.45);
-    this.risk_per_trade_pct = envNum("CTB_RISK_PER_TRADE_PCT", 0.5);
-    this.max_leverage = envInt("CTB_MAX_LEVERAGE", 3);
-    this.max_positions = envInt("CTB_MAX_POSITIONS", 10);
-    this.max_open_risk_pct = envNum("CTB_MAX_OPEN_RISK_PCT", 2.0);
-    this.max_same_side = envInt("CTB_MAX_SAME_SIDE", 4);
-    this.max_notional_usdt = envNum("CTB_MAX_NOTIONAL_USDT", 5000);
-    this.max_symbol_exposure_usdt = envNum("CTB_MAX_SYMBOL_EXPOSURE_USDT", 15000);
-    this.daily_loss_limit_pct = envNum("CTB_DAILY_LOSS_LIMIT_PCT", 3.0);
-    this.max_drawdown_pct = envNum("CTB_MAX_DRAWDOWN_PCT", 15.0);
-    this.max_consec_losses = envInt("CTB_MAX_CONSEC_LOSSES", 5);
-    this.signal_max_age_s = envNum("CTB_SIGNAL_MAX_AGE_S", 60);
-    this.max_signal_drift_bp = envNum("CTB_MAX_SIGNAL_DRIFT_BP", 50);
-    this.max_testnet_spread_bp = envNum("CTB_MAX_TESTNET_SPREAD_BP", 25);
-    this.max_venue_divergence_bp = envNum("CTB_MAX_VENUE_DIVERGENCE_BP", 150);
-    const rawVenue = (process.env.CTB_VENUE || "binance-testnet").trim().toLowerCase();
-    this.venue = rawVenue === "binance" ? "binance" : "binance-testnet";
-    this.cost_realism = envBool("CTB_COST_REALISM", true);
     try {
       const stored = defaultVault.getAll();
       for (const [k, v] of Object.entries(stored)) {
-        if (v && !(process.env[k] || "").trim()) process.env[k] = v;
+        if (v && !(src[k] || "").trim()) src[k] = v;
       }
     } catch {
       // ignore vault load errors
     }
+    this.envOverlay = src;
+
+    this.symbols = envList("CTB_SYMBOLS", "BTCUSDT,ETHUSDT,HYPEUSDT,XRPUSDT,SOLUSDT,DOGEUSDT,XAUUSDT", src);
+    this.decision_tf = src.CTB_DECISION_TF || "5";
+    this.horizon_bars = envInt("CTB_HORIZON_BARS", 24, src);
+    this.atr_tf = src.CTB_ATR_TF || "15";
+    const requestedProvider = (src.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
+    this.model_provider = Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
+    this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120, src);
+    this.kairos_max_requests_per_hour = envInt("CTB_KAIROS_MAX_RPH", 100, src);
+    this.kairos_concurrency = envInt("CTB_KAIROS_CONCURRENCY", 2, src);
+    this.kairos_news_max_per_hour = envInt("CTB_KAIROS_NEWS_MAX_RPH", 15, src);
+    this.sl_atr = envNum("CTB_SL_ATR", 1.5, src);
+    this.tp_atr = envNum("CTB_TP_ATR", 2.5, src);
+    this.min_sl_bp = envNum("CTB_MIN_SL_BP", 40, src);
+    this.max_sl_bp = envNum("CTB_MAX_SL_BP", 300, src);
+    this.min_edge_r = envNum("CTB_MIN_EDGE_R", 0.15, src);
+    this.min_setup_quality = envNum("CTB_MIN_SETUP_QUALITY", 1.5, src);
+    this.min_direction_margin = envNum("CTB_MIN_DIRECTION_MARGIN", 0.03, src);
+    this.taker_fee_bp = envNum("CTB_TAKER_FEE_BP", 5.5, src);
+    this.slippage_bp = envNum("CTB_SLIPPAGE_BP", 2.0, src);
+    this.allow_short = envBool("CTB_ALLOW_SHORT", true, src);
+    this.max_entry_slip_bp = envNum("CTB_MAX_ENTRY_SLIP_BP", 10, src);
+    this.exit_mode = src.CTB_EXIT_MODE || "managed";
+    this.backstop_mult = envNum("CTB_BACKSTOP_MULT", 2.0, src);
+    this.exit_chase_step_bp = envNum("CTB_EXIT_CHASE_STEP_BP", 10, src);
+    this.exit_chase_max_bp = envNum("CTB_EXIT_CHASE_MAX_BP", 150, src);
+    this.tpsl_trigger = src.CTB_TPSL_TRIGGER === "MarkPrice" ? "MarkPrice" : "LastPrice";
+    this.trading_enabled = envBool("CTB_TRADING_ENABLED", false, src);
+    this.exploration_mode = envBool("CTB_EXPLORATION", false, src);
+    this.explore_min_lean_r = envNum("CTB_EXPLORE_MIN_LEAN_R", 0.05, src);
+    this.explore_risk_pct = envNum("CTB_EXPLORE_RISK_PCT", 0.1, src);
+    this.bracket_mode = (src.CTB_BRACKET_MODE || "vol").trim().toLowerCase();
+    this.sl_sigma = envNum("CTB_SL_SIGMA", 1.0, src);
+    this.reward_risk = envNum("CTB_REWARD_RISK", 1.5, src);
+    this.max_cost_r = envNum("CTB_MAX_COST_R", 0.2, src);
+    this.min_sl_bp_vol = envNum("CTB_MIN_SL_BP_VOL", 10, src);
+    this.auto_horizon = envBool("CTB_AUTO_HORIZON", true, src);
+    this.max_horizon_mult = envNum("CTB_MAX_HORIZON_MULT", 6, src);
+    this.entry_mode = (src.CTB_ENTRY_MODE || "maker").trim().toLowerCase();
+    this.maker_wait_s = envNum("CTB_MAKER_WAIT_S", 20, src);
+    this.maker_fee_bp = envNum("CTB_MAKER_FEE_BP", 2.0, src);
+    this.stop_slip_bp = envNum("CTB_STOP_SLIP_BP", 5.0, src);
+    this.time_exit_slip_bp = envNum("CTB_TIME_EXIT_SLIP_BP", 2.0, src);
+    this.symmetrize = envBool("CTB_SYMMETRIZE", true, src);
+    this.trade_trigger = (src.CTB_TRADE_TRIGGER || "events").trim().toLowerCase();
+    this.direction_source = (src.CTB_DIRECTION_SOURCE || "model").trim().toLowerCase();
+    this.require_big_move = envBool("CTB_REQUIRE_BIG_MOVE", true, src);
+    this.require_validated = envBool("CTB_REQUIRE_VALIDATED", false, src);
+    this.drift_action = (src.CTB_DRIFT_ACTION || "base").trim().toLowerCase();
+    this.dynamic_sizing = envBool("CTB_DYNAMIC_SIZING", true, src);
+    this.be_trigger_r = envNum("CTB_BE_TRIGGER_R", 1.0, src);
+    this.be_offset_bp = envNum("CTB_BE_OFFSET_BP", 2.0, src);
+    this.dd_throttle_pct = envNum("CTB_DD_THROTTLE_PCT", 5.0, src);
+    this.max_spread_bp = envNum("CTB_MAX_SPREAD_BP", 15, src);
+    this.min_depth_mult = envNum("CTB_MIN_DEPTH_MULT", 3, src);
+    this.ensemble = (src.CTB_ENSEMBLE || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    this.allowed_regimes = (src.CTB_ALLOWED_REGIMES || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    this.prefilter_quiet_bars = envBool("CTB_PREFILTER_QUIET_BARS", true, src);
+    this.maker_fallback_taker = envBool("CTB_MAKER_FALLBACK_TAKER", false, src);
+    this.maker_allow_market_fallback = envBool("CTB_MAKER_ALLOW_MARKET_FALLBACK", false, src);
+    this.maker_max_book_age_s = envNum("CTB_MAKER_MAX_BOOK_AGE_S", 15, src);
+    const rawTargetExit = (src.CTB_TARGET_EXIT_MODE || "market").trim().toLowerCase();
+    this.target_exit_mode = rawTargetExit === "limit_maker" ? "limit_maker" : "market";
+    this.target_slip_bp = envNum("CTB_TARGET_SLIP_BP", this.slippage_bp, src);
+    this.spread_crossing_bp = envNum("CTB_SPREAD_CROSSING_BP", 0, src);
+    this.futures_funding_rate_bp = envNum("CTB_FUTURES_FUNDING_RATE_BP", 0, src);
+    const rawMarketType = (src.CTB_MARKET_TYPE || "futures").trim().toLowerCase();
+    this.market_type = rawMarketType === "spot" ? "spot" : "futures";
+    this.spot_maker_fee_bp = envNum("CTB_SPOT_MAKER_FEE_BP", 10.0, src);
+    this.spot_taker_fee_bp = envNum("CTB_SPOT_TAKER_FEE_BP", 10.0, src);
+    this.risk_budget_tolerance_pct = envNum("CTB_RISK_BUDGET_TOLERANCE_PCT", 5.0, src);
+    this.exploration_live_authorized = envBool("CTB_EXPLORATION_LIVE_AUTHORIZED", false, src);
+    this.require_all_seven_questions = envBool("CTB_REQUIRE_ALL_SEVEN_QUESTIONS", false, src);
+    this.integrity_caution_ev_mult = envNum("CTB_INTEGRITY_CAUTION_EV_MULT", 1.25, src);
+    this.integrity_caution_threshold = envNum("CTB_INTEGRITY_CAUTION_THRESHOLD", 0.85, src);
+    this.integrity_restricted_threshold = envNum("CTB_INTEGRITY_RESTRICTED_THRESHOLD", 0.65, src);
+    this.integrity_invalid_threshold = envNum("CTB_INTEGRITY_INVALID_THRESHOLD", 0.45, src);
+    this.risk_per_trade_pct = envNum("CTB_RISK_PER_TRADE_PCT", 0.5, src);
+    this.max_leverage = envInt("CTB_MAX_LEVERAGE", 3, src);
+    this.max_positions = envInt("CTB_MAX_POSITIONS", 10, src);
+    this.max_open_risk_pct = envNum("CTB_MAX_OPEN_RISK_PCT", 2.0, src);
+    this.max_portfolio_corr_risk_pct = envNum("CTB_MAX_PORTFOLIO_CORR_RISK_PCT", 2.0, src);
+    this.max_pairwise_corr = envNum("CTB_MAX_PAIRWISE_CORR", 0.92, src);
+    this.corr_lookback_bars = envInt("CTB_CORR_LOOKBACK_BARS", 96, src);
+    this.max_same_side = envInt("CTB_MAX_SAME_SIDE", 4, src);
+    this.max_notional_usdt = envNum("CTB_MAX_NOTIONAL_USDT", 5000, src);
+    this.max_symbol_exposure_usdt = envNum("CTB_MAX_SYMBOL_EXPOSURE_USDT", 15000, src);
+    this.daily_loss_limit_pct = envNum("CTB_DAILY_LOSS_LIMIT_PCT", 3.0, src);
+    this.max_drawdown_pct = envNum("CTB_MAX_DRAWDOWN_PCT", 15.0, src);
+    this.max_consec_losses = envInt("CTB_MAX_CONSEC_LOSSES", 5, src);
+    this.signal_max_age_s = envNum("CTB_SIGNAL_MAX_AGE_S", 60, src);
+    this.max_signal_drift_bp = envNum("CTB_MAX_SIGNAL_DRIFT_BP", 50, src);
+    this.max_testnet_spread_bp = envNum("CTB_MAX_TESTNET_SPREAD_BP", 25, src);
+    this.max_venue_divergence_bp = envNum("CTB_MAX_VENUE_DIVERGENCE_BP", 150, src);
+    const rawVenue = (src.CTB_VENUE || "binance-testnet").trim().toLowerCase();
+    this.venue = rawVenue === "binance" ? "binance" : "binance-testnet";
+    this.cost_realism = envBool("CTB_COST_REALISM", true, src);
+    const rawAdapt = (src.CTB_ADAPTIVE_STRATEGY_MODE || "auto").trim().toLowerCase();
+    this.adaptive_strategy_mode = rawAdapt === "pinned" ? "pinned" : "auto";
+    this.pinned_strategy_id = (src.CTB_PINNED_STRATEGY_ID || "").trim();
+
     const readKeys = (venue: VenueName): [string, string] => {
       const names = binanceKeyEnvNames(venue);
       const legacy = LEGACY_BINANCE_ENV[venue];
       return [
-        (process.env[names.key] || process.env[legacy.key] || "").trim(),
-        (process.env[names.secret] || process.env[legacy.secret] || "").trim(),
+        (process.env[names.key] || src[names.key] || process.env[legacy.key] || src[legacy.key] || "").trim(),
+        (process.env[names.secret] || src[names.secret] || process.env[legacy.secret] || src[legacy.secret] || "").trim(),
       ];
     };
     this.binance_keys = { binance: readKeys("binance"), "binance-testnet": readKeys("binance-testnet") };
@@ -549,7 +573,7 @@ export class Settings {
     const spec = MODELS[provider];
     if (!spec) return "";
     if (provider === "apple") return appleIntelligenceAvailable() ? "local" : "";
-    const val = (process.env[spec.keyEnv] || "").trim();
+    const val = (process.env[spec.keyEnv] || this.envOverlay[spec.keyEnv] || "").trim();
     if (provider === "gemini" && val === "MY_GEMINI_API_KEY") return "";
     return val;
   }
@@ -557,14 +581,14 @@ export class Settings {
   getModelBaseUrl(provider: string = this.model_provider): string {
     const spec = MODELS[provider];
     if (!spec) return "";
-    const raw = spec.baseUrlEnv ? (process.env[spec.baseUrlEnv] || "").trim() : "";
+    const raw = spec.baseUrlEnv ? (process.env[spec.baseUrlEnv] || this.envOverlay[spec.baseUrlEnv] || "").trim() : "";
     return (raw || spec.defaultBaseUrl).replace(/\/+$/, "");
   }
 
   getModelId(provider: string = this.model_provider): string {
     const spec = MODELS[provider];
     if (!spec) return "";
-    const raw = spec.modelEnv ? (process.env[spec.modelEnv] || "").trim() : "";
+    const raw = spec.modelEnv ? (process.env[spec.modelEnv] || this.envOverlay[spec.modelEnv] || "").trim() : "";
     return raw || spec.defaultModel;
   }
 
@@ -671,6 +695,9 @@ export class Settings {
       max_leverage: this.max_leverage,
       max_positions: this.max_positions,
       max_open_risk_pct: this.max_open_risk_pct,
+      max_portfolio_corr_risk_pct: this.max_portfolio_corr_risk_pct,
+      max_pairwise_corr: this.max_pairwise_corr,
+      corr_lookback_bars: this.corr_lookback_bars,
       max_same_side: this.max_same_side,
       min_direction_margin: this.min_direction_margin,
       max_notional_usdt: this.max_notional_usdt,
@@ -728,6 +755,8 @@ export class Settings {
       integrity_caution_threshold: this.integrity_caution_threshold,
       integrity_restricted_threshold: this.integrity_restricted_threshold,
       integrity_invalid_threshold: this.integrity_invalid_threshold,
+      adaptive_strategy_mode: this.adaptive_strategy_mode,
+      pinned_strategy_id: this.pinned_strategy_id,
     };
   }
 
@@ -754,6 +783,8 @@ export class Settings {
       allowed_regimes: this.allowed_regimes,
       prefilter_quiet_bars: this.prefilter_quiet_bars,
       maker_fallback_taker: this.maker_fallback_taker,
+      adaptive_strategy_mode: this.adaptive_strategy_mode,
+      pinned_strategy_id: this.pinned_strategy_id,
     };
   }
 

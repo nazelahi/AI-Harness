@@ -1,0 +1,620 @@
+import { computeTradeFinancials, type TradeAccountingLike } from "./accounting.ts";
+import type { Settings } from "./config.ts";
+import type { RegimeDetectionResult } from "./regime.ts";
+import {
+  StrategyRegistry,
+  type PromotionEvidence,
+  type StrategyHealthSnapshot,
+  type StrategyLifecycleState,
+  type StrategyRecord,
+  evaluateStrategyHealth,
+} from "./strategyRegistry.ts";
+import {
+  type EdgeExpirationStatus,
+  type ValidationObservation,
+  buildSegmentedValidationReport,
+  evaluateEdgeExpiration,
+} from "./validation.ts";
+
+export interface StrategyParameters {
+  preferred_regimes: string[];
+  avoid_regimes: string[];
+  direction_source_pref: "model" | "agree" | "flow";
+  sl_sigma_mult: number;
+  reward_risk: number;
+  min_edge_r: number;
+  risk_scale: number;
+  require_big_move: boolean;
+  description: string;
+}
+
+export interface AdaptiveStrategyCandidate {
+  strategy_id: string;
+  name: string;
+  lifecycle_state: StrategyLifecycleState;
+  score: number;
+  regime_match: "exact" | "prefix" | "neutral" | "mismatch";
+  risk_scale: number;
+  oos_sharpe: number | null;
+  expectancy_r: number | null;
+  closed_trades: number;
+  eligible: boolean;
+  reason: string;
+}
+
+export interface AdaptiveSelectionResult {
+  mode: "auto" | "pinned";
+  strategy_id: string;
+  strategy_name: string;
+  lifecycle_state: StrategyLifecycleState;
+  regime: string;
+  risk_scale: number;
+  effective_min_edge_r: number | null;
+  effective_reward_risk: number | null;
+  effective_sl_sigma_mult: number;
+  reason: string;
+  blocked: boolean;
+  candidates: AdaptiveStrategyCandidate[];
+}
+
+export const DEFAULT_STRATEGY_PROFILES: Array<{
+  strategy_id: string;
+  version: string;
+  name: string;
+  lifecycle_state: StrategyLifecycleState;
+  params: StrategyParameters;
+}> = [
+  {
+    strategy_id: "trend-momentum-v1",
+    version: "1.0.0",
+    name: "Trend Momentum",
+    lifecycle_state: "ACTIVE",
+    params: {
+      preferred_regimes: [
+        "trend_up/normal_vol",
+        "trend_down/normal_vol",
+        "trend_up/high_vol",
+        "trend_down/high_vol",
+        "trend_up/*",
+        "trend_down/*",
+      ],
+      avoid_regimes: ["chop_turbulent/*"],
+      direction_source_pref: "model",
+      sl_sigma_mult: 1.0,
+      reward_risk: 1.5,
+      min_edge_r: 0.15,
+      risk_scale: 1.0,
+      require_big_move: true,
+      description: "Primary directional continuation profile calibrated for persistent trend regimes.",
+    },
+  },
+  {
+    strategy_id: "mean-reversion-v1",
+    version: "1.0.0",
+    name: "Range Mean Reversion",
+    lifecycle_state: "APPROVED",
+    params: {
+      preferred_regimes: ["range/low_vol", "range/normal_vol", "range/*", "squeeze/low_vol"],
+      avoid_regimes: ["trend_up/high_vol", "trend_down/high_vol", "chop_turbulent/*"],
+      direction_source_pref: "model",
+      sl_sigma_mult: 0.9,
+      reward_risk: 1.25,
+      min_edge_r: 0.14,
+      risk_scale: 0.85,
+      require_big_move: false,
+      description: "Mean-reversion bracket tuning for range-bound low-efficiency markets.",
+    },
+  },
+  {
+    strategy_id: "vol-breakout-v1",
+    version: "1.0.0",
+    name: "Volatility Expansion Breakout",
+    lifecycle_state: "APPROVED",
+    params: {
+      preferred_regimes: [
+        "squeeze/*",
+        "trend_up/high_vol",
+        "trend_down/high_vol",
+        "trend_up/extreme_vol",
+        "trend_down/extreme_vol",
+      ],
+      avoid_regimes: ["range/low_vol", "chop_turbulent/extreme_vol"],
+      direction_source_pref: "model",
+      sl_sigma_mult: 1.15,
+      reward_risk: 1.8,
+      min_edge_r: 0.18,
+      risk_scale: 0.8,
+      require_big_move: true,
+      description: "Wider stop + expanded target ratio built for compression breakouts and fast tape.",
+    },
+  },
+  {
+    strategy_id: "defensive-carry-v1",
+    version: "1.0.0",
+    name: "Defensive Regime Guard",
+    lifecycle_state: "APPROVED",
+    params: {
+      preferred_regimes: ["chop_turbulent/*", "*/extreme_vol"],
+      avoid_regimes: [],
+      direction_source_pref: "agree",
+      sl_sigma_mult: 1.25,
+      reward_risk: 1.35,
+      min_edge_r: 0.25,
+      risk_scale: 0.5,
+      require_big_move: true,
+      description: "Half-size defensive profile requiring stronger EV edge during turbulent or extreme-vol regimes.",
+    },
+  },
+];
+
+function matchRegimePattern(regime: string, patterns: string[]): "exact" | "prefix" | "none" {
+  const clean = regime.toLowerCase();
+  const trendPrefix = `${clean.split("/")[0]}/*`;
+  const volSuffix = clean.includes("/") ? `*/${clean.split("/")[1]}` : "";
+  for (const p of patterns) {
+    if (p.toLowerCase() === clean) return "exact";
+  }
+  for (const p of patterns) {
+    const low = p.toLowerCase();
+    if (low === trendPrefix || (volSuffix && low === volSuffix)) return "prefix";
+  }
+  return "none";
+}
+
+export class AdaptiveStrategyManager {
+  readonly registry: StrategyRegistry;
+  private memoryFallback = new Map<string, StrategyRecord>();
+
+  constructor(registry = new StrategyRegistry()) {
+    this.registry = registry;
+    this.ensureDefaultStrategies();
+  }
+
+  private readAllRaw(): StrategyRecord[] {
+    const rows = this.registry.list();
+    if (rows.length > 0) {
+      for (const r of rows) this.memoryFallback.set(r.strategy_id, r);
+      return rows;
+    }
+    return [...this.memoryFallback.values()];
+  }
+
+  private saveRecord(rec: StrategyRecord): void {
+    this.memoryFallback.set(rec.strategy_id, rec);
+    this.registry.upsert(rec);
+  }
+
+  private getRecord(strategyId: string): StrategyRecord | null {
+    return this.registry.get(strategyId) || this.memoryFallback.get(strategyId) || null;
+  }
+
+  ensureDefaultStrategies(): StrategyRecord[] {
+    const existing = new Map(this.readAllRaw().map((d) => [d.strategy_id, d]));
+    const now = Date.now() / 1000;
+    for (const seed of DEFAULT_STRATEGY_PROFILES) {
+      if (!existing.has(seed.strategy_id)) {
+        const rec: StrategyRecord = {
+          strategy_id: seed.strategy_id,
+          version: seed.version,
+          name: seed.name,
+          lifecycle_state: seed.lifecycle_state,
+          config_json: seed.params as unknown as Record<string, any>,
+          symbols: [],
+          markets: ["binance-futures"],
+          timeframes: ["5", "15", "60"],
+          risk_profile: {
+            sl_sigma_mult: seed.params.sl_sigma_mult,
+            reward_risk: seed.params.reward_risk,
+            risk_scale: seed.params.risk_scale,
+          },
+          validation_history: [],
+          performance_summary: {
+            total_trades: 0,
+            win_rate: 0,
+            expectancy_r: 0,
+            sharpe: 0,
+            net_pnl_usdt: 0,
+            max_drawdown_pct: 0,
+          },
+          suspended_reason: null,
+          updated_at: now,
+        };
+        this.saveRecord(rec);
+      }
+    }
+    return this.readAllRaw();
+  }
+
+  listStrategies(): StrategyRecord[] {
+    return this.ensureDefaultStrategies();
+  }
+
+  promoteStrategy(
+    strategyId: string,
+    target: StrategyLifecycleState,
+    evidence: PromotionEvidence = {}
+  ): { ok: boolean; reason: string; record: StrategyRecord | null } {
+    this.ensureDefaultStrategies();
+    const res = this.registry.promote(strategyId, target, evidence);
+    if (res.ok && res.record) {
+      this.memoryFallback.set(res.record.strategy_id, res.record);
+      return res;
+    }
+    const mem = this.memoryFallback.get(strategyId);
+    if (!this.registry.get(strategyId) && mem) {
+      // Headless memory fallback when DB unavailable
+      mem.lifecycle_state = target;
+      mem.suspended_reason = target === "SUSPENDED" || target === "DEGRADED" ? (evidence.notes || target) : null;
+      mem.updated_at = Date.now() / 1000;
+      return { ok: true, reason: evidence.notes || `transitioned to ${target}`, record: mem };
+    }
+    return res;
+  }
+
+  selectForContext(
+    regimeInfo: RegimeDetectionResult | string,
+    s: Settings
+  ): AdaptiveSelectionResult {
+    const defs = this.listStrategies();
+    const regime = typeof regimeInfo === "string" ? regimeInfo : regimeInfo.regime;
+    const confidence = typeof regimeInfo === "string" ? 0.6 : regimeInfo.confidence;
+    const mode: "auto" | "pinned" = s.adaptive_strategy_mode === "pinned" ? "pinned" : "auto";
+    const pinnedId = (s.pinned_strategy_id || "").trim();
+
+    if (mode === "pinned" && pinnedId) {
+      const def = defs.find((d) => d.strategy_id === pinnedId);
+      if (!def) {
+        return {
+          mode,
+          strategy_id: pinnedId,
+          strategy_name: pinnedId,
+          lifecycle_state: "SUSPENDED",
+          regime,
+          risk_scale: 0,
+          effective_min_edge_r: null,
+          effective_reward_risk: null,
+          effective_sl_sigma_mult: 1.0,
+          reason: `Pinned strategy ${pinnedId} not found in registry`,
+          blocked: true,
+          candidates: [],
+        };
+      }
+      if (
+        def.lifecycle_state === "SUSPENDED" ||
+        def.lifecycle_state === "RETIRED" ||
+        def.lifecycle_state === "EXPERIMENTAL"
+      ) {
+        return {
+          mode,
+          strategy_id: def.strategy_id,
+          strategy_name: def.name,
+          lifecycle_state: def.lifecycle_state,
+          regime,
+          risk_scale: 0,
+          effective_min_edge_r: null,
+          effective_reward_risk: null,
+          effective_sl_sigma_mult: 1.0,
+          reason: `Pinned strategy ${def.name} is ${def.lifecycle_state} (${def.suspended_reason || "requires re-approval"})`,
+          blocked: true,
+          candidates: [],
+        };
+      }
+      const p = (def.config_json || {}) as Partial<StrategyParameters>;
+      const healthScale = def.lifecycle_state === "DEGRADED" ? 0.5 : 1.0;
+      const riskScale = Math.round(Math.max(0.1, Number(p.risk_scale ?? 1.0) * healthScale) * 1000) / 1000;
+      return {
+        mode,
+        strategy_id: def.strategy_id,
+        strategy_name: def.name,
+        lifecycle_state: def.lifecycle_state,
+        regime,
+        risk_scale: riskScale,
+        effective_min_edge_r: p.min_edge_r ?? null,
+        effective_reward_risk: p.reward_risk ?? null,
+        effective_sl_sigma_mult: Number(p.sl_sigma_mult ?? 1.0) || 1.0,
+        reason: `Pinned to ${def.name} (${def.lifecycle_state}) in regime ${regime}`,
+        blocked: false,
+        candidates: [
+          {
+            strategy_id: def.strategy_id,
+            name: def.name,
+            lifecycle_state: def.lifecycle_state,
+            score: 1,
+            regime_match: matchRegimePattern(regime, p.preferred_regimes || []) !== "none" ? "exact" : "neutral",
+            risk_scale: riskScale,
+            oos_sharpe: def.performance_summary?.sharpe ?? null,
+            expectancy_r: def.performance_summary?.expectancy_r ?? null,
+            closed_trades: Number(def.performance_summary?.total_trades ?? 0),
+            eligible: true,
+            reason: "Manually pinned",
+          },
+        ],
+      };
+    }
+
+    const candidates: AdaptiveStrategyCandidate[] = defs.map((def) => {
+      const p = (def.config_json || {}) as Partial<StrategyParameters>;
+      const eligible =
+        def.lifecycle_state === "ACTIVE" ||
+        def.lifecycle_state === "APPROVED" ||
+        def.lifecycle_state === "DEGRADED";
+
+      const prefMatch = matchRegimePattern(regime, p.preferred_regimes || []);
+      const avoidMatch = matchRegimePattern(regime, p.avoid_regimes || []);
+
+      const regimeMatch: AdaptiveStrategyCandidate["regime_match"] =
+        avoidMatch !== "none"
+          ? "mismatch"
+          : prefMatch === "exact"
+            ? "exact"
+            : prefMatch === "prefix"
+              ? "prefix"
+              : "neutral";
+
+      let score = 0;
+      if (!eligible) {
+        score = -999;
+      } else {
+        if (regimeMatch === "exact") score += 2.0 * confidence;
+        else if (regimeMatch === "prefix") score += 1.2 * confidence;
+        else if (regimeMatch === "mismatch") score -= 1.5;
+
+        if (def.lifecycle_state === "ACTIVE") score += 0.45;
+        else if (def.lifecycle_state === "APPROVED") score += 0.25;
+        else if (def.lifecycle_state === "DEGRADED") score -= 0.75;
+
+        const nTrades = Number(def.performance_summary?.total_trades ?? 0);
+        const expR = Number(def.performance_summary?.expectancy_r ?? 0);
+        const sharpe = Number(def.performance_summary?.sharpe ?? 0);
+        if (nTrades >= 5) {
+          score += Math.max(-1.0, Math.min(1.5, expR * 2.0));
+          score += Math.max(-0.8, Math.min(1.0, sharpe * 0.3));
+        }
+      }
+
+      const healthScale = def.lifecycle_state === "DEGRADED" ? 0.5 : 1.0;
+      const riskScale = Math.round(Math.max(0.1, Number(p.risk_scale ?? 1.0) * healthScale) * 1000) / 1000;
+
+      return {
+        strategy_id: def.strategy_id,
+        name: def.name,
+        lifecycle_state: def.lifecycle_state,
+        score: Math.round(score * 1000) / 1000,
+        regime_match: regimeMatch,
+        risk_scale: eligible ? riskScale : 0,
+        oos_sharpe: def.performance_summary?.sharpe ?? null,
+        expectancy_r: def.performance_summary?.expectancy_r ?? null,
+        closed_trades: Number(def.performance_summary?.total_trades ?? 0),
+        eligible,
+        reason: !eligible
+          ? `${def.lifecycle_state}: ${def.suspended_reason || "ineligible"}`
+          : `${regimeMatch} regime fit · ${def.lifecycle_state}`,
+      };
+    });
+
+    candidates.sort((a, b) => b.score - a.score);
+    const best = candidates.find((c) => c.eligible);
+    if (!best) {
+      return {
+        mode,
+        strategy_id: "none",
+        strategy_name: "None (All Suspended)",
+        lifecycle_state: "SUSPENDED",
+        regime,
+        risk_scale: 0,
+        effective_min_edge_r: null,
+        effective_reward_risk: null,
+        effective_sl_sigma_mult: 1.0,
+        reason: "No non-suspended strategies remain in registry",
+        blocked: true,
+        candidates,
+      };
+    }
+
+    const bestDef = defs.find((d) => d.strategy_id === best.strategy_id)!;
+    const p = (bestDef.config_json || {}) as Partial<StrategyParameters>;
+
+    return {
+      mode,
+      strategy_id: bestDef.strategy_id,
+      strategy_name: bestDef.name,
+      lifecycle_state: bestDef.lifecycle_state,
+      regime,
+      risk_scale: best.risk_scale,
+      effective_min_edge_r: p.min_edge_r ?? null,
+      effective_reward_risk: p.reward_risk ?? null,
+      effective_sl_sigma_mult: Number(p.sl_sigma_mult ?? 1.0) || 1.0,
+      reason: `Selected ${bestDef.name} (${best.regime_match} fit for ${regime}, score ${best.score.toFixed(2)})`,
+      blocked: false,
+      candidates,
+    };
+  }
+
+  /**
+   * Re-evaluate health & OOS stats for strategies given realized closed trades & labelled decisions.
+   * Preserves sticky SUSPENDED freezes (only explicit promotion resets SUSPENDED).
+   */
+  evaluateStrategies(
+    allTrades: TradeAccountingLike[],
+    allDecisions: any[],
+    opts: { persist?: boolean; recentDecisionsForExpiration?: any[] } = {}
+  ): Array<{
+    strategy: StrategyRecord;
+    health: ReturnType<typeof evaluateStrategyHealth> & { persistedState?: StrategyLifecycleState | null };
+    edge_expiration: EdgeExpirationStatus;
+  }> {
+    const defs = this.listStrategies();
+    const out: Array<{
+      strategy: StrategyRecord;
+      health: ReturnType<typeof evaluateStrategyHealth> & { persistedState?: StrategyLifecycleState | null };
+      edge_expiration: EdgeExpirationStatus;
+    }> = [];
+
+    const now = Date.now() / 1000;
+    const closedAll = allTrades.filter((t) => t.status === "closed");
+    const tradeByDecisionId = new Map<number, TradeAccountingLike>();
+    for (const t of closedAll) {
+      const decId = (t as any).decision_id;
+      if (decId != null && !tradeByDecisionId.has(decId)) {
+        tradeByDecisionId.set(decId, t);
+      }
+    }
+
+    for (const def of defs) {
+      const stratTrades = closedAll.filter(
+        (t) => (t.strategy_id || "trend-momentum-v1") === def.strategy_id
+      );
+
+      let wins = 0;
+      let sumR = 0;
+      let countR = 0;
+      let netPnl = 0;
+      const rSeries: number[] = [];
+
+      for (const t of stratTrades) {
+        const fin = computeTradeFinancials(t);
+        netPnl += fin.net_pnl_usdt;
+        if (fin.net_pnl_usdt > 0) wins++;
+        if (fin.net_r_multiple != null && Number.isFinite(fin.net_r_multiple)) {
+          rSeries.push(fin.net_r_multiple);
+          sumR += fin.net_r_multiple;
+          countR++;
+        }
+      }
+
+      const expR = countR > 0 ? Math.round((sumR / countR) * 1000) / 1000 : null;
+      let sharpe = 0;
+      if (rSeries.length >= 3 && expR != null) {
+        const sd = Math.sqrt(
+          rSeries.reduce((a, b) => a + (b - expR) * (b - expR), 0) / (rSeries.length - 1)
+        );
+        sharpe = sd > 1e-6 ? (expR / sd) * Math.sqrt(Math.min(252, rSeries.length)) : 0;
+      }
+
+      let peak = 0;
+      let cum = 0;
+      let maxDdAbs = 0;
+      for (const t of stratTrades) {
+        const fin = computeTradeFinancials(t);
+        cum += fin.net_pnl_usdt;
+        if (cum > peak) peak = cum;
+        const dd = peak - cum;
+        if (dd > maxDdAbs) maxDdAbs = dd;
+      }
+      const maxDdPct = peak > 0 ? Math.min(100, (maxDdAbs / Math.max(100, peak)) * 100) : 0;
+
+      const stratDecs = allDecisions.filter(
+        (d) => ((d.decision_json?.strategy_id as string | undefined) || "trend-momentum-v1") === def.strategy_id
+      );
+
+      let brierScore: number | null = null;
+      const scored = stratDecs.filter((d) => d.label_json?.direction != null && d.parsed_json?.direction?.p != null);
+      if (scored.length >= 5) {
+        const bSum = scored.reduce((acc, d) => {
+          const p = Number(d.decision_json?.p_up ?? d.parsed_json.direction.p);
+          const y = d.label_json.direction ? 1 : 0;
+          return acc + (p - y) * (p - y);
+        }, 0);
+        brierScore = Math.round((bSum / scored.length) * 10000) / 10000;
+      }
+
+      const healthSnap: StrategyHealthSnapshot = {
+        netExpectancyR: expR,
+        sampleSize: stratTrades.length,
+        drawdownPct: Math.round(maxDdPct * 100) / 100,
+        brierScore,
+        ece: null,
+        slippageDeviationBp: null,
+        feeDeviationBp: null,
+        dataQualityScore: 1.0,
+        coveragePct: 100,
+        reconciliationFailures: 0,
+      };
+
+      const persistedEval =
+        opts.persist !== false
+          ? this.registry.evaluateAndPersistHealth(def.strategy_id, healthSnap)
+          : evaluateStrategyHealth(healthSnap);
+
+      const obsSrc = opts.recentDecisionsForExpiration ?? stratDecs;
+      const obs: ValidationObservation[] = obsSrc
+        .filter((d) => !d.probe && d.label_json && (d.decision_json?.p_up != null || d.parsed_json?.direction?.p != null))
+        .slice(-200)
+        .map((d) => {
+          const tr = tradeByDecisionId.get(d.id);
+          const fin = tr ? computeTradeFinancials(tr) : null;
+          return {
+            id: d.id,
+            ts: d.ts,
+            endTs: d.ts + (d.horizon_min || 30) * 60,
+            symbol: d.symbol,
+            timeframe: d.decision_tf,
+            regime: d.decision_json?.regime || "unknown",
+            strategyId: d.decision_json?.strategy_id || def.strategy_id,
+            provider: d.model_provider,
+            side: d.action || "flat",
+            predictedPUp: Number(d.decision_json?.p_up ?? d.parsed_json?.direction?.p ?? 0.5),
+            actualUp: d.label_json?.direction ? 1 : 0,
+            basePUp: 0.5,
+            netR: fin?.net_r_multiple ?? null,
+            executed: Boolean(tr),
+          };
+        });
+
+      const edgeExp = evaluateEdgeExpiration(obs);
+
+      const refreshed = this.getRecord(def.strategy_id) || { ...def };
+      // If headless without SQLite, still enforce sticky suspension in memoryFallback
+      if (!this.registry.get(def.strategy_id) && opts.persist !== false) {
+        if (refreshed.lifecycle_state !== "SUSPENDED" && refreshed.lifecycle_state !== "RETIRED") {
+          if (persistedEval.status === "SUSPENDED") {
+            refreshed.lifecycle_state = "SUSPENDED";
+            refreshed.suspended_reason = persistedEval.reasons.join("; ");
+          } else if (persistedEval.status === "DEGRADED" && refreshed.lifecycle_state === "ACTIVE") {
+            refreshed.lifecycle_state = "DEGRADED";
+            refreshed.suspended_reason = persistedEval.reasons.join("; ");
+          }
+        }
+      }
+
+      if (opts.persist !== false) {
+        refreshed.performance_summary = {
+          total_trades: stratTrades.length,
+          win_rate: stratTrades.length > 0 ? Math.round((wins / stratTrades.length) * 1000) / 1000 : 0,
+          expectancy_r: expR ?? 0,
+          sharpe: Math.round(sharpe * 100) / 100,
+          net_pnl_usdt: Math.round(netPnl * 100) / 100,
+          max_drawdown_pct: Math.round(maxDdPct * 100) / 100,
+        };
+        if (obs.length >= 10) {
+          const segReport = buildSegmentedValidationReport(obs, { nTrials: defs.length, minSamples: 10 });
+          refreshed.validation_history = [
+            ...refreshed.validation_history.slice(-9),
+            {
+              ts: now,
+              stage: refreshed.lifecycle_state,
+              summary: `n=${stratTrades.length} exp=${expR ?? 0}R sharpe=${refreshed.performance_summary.sharpe} OOS_PF=${segReport.portfolio.profitFactor ?? "n/a"}`,
+            },
+          ];
+        }
+        refreshed.updated_at = now;
+        this.saveRecord(refreshed);
+      }
+
+      const finalDef = this.getRecord(def.strategy_id) || refreshed;
+      out.push({
+        strategy: finalDef,
+        health: {
+          status: persistedEval.status === "SUSPENDED" ? "SUSPENDED" : persistedEval.status === "DEGRADED" ? "DEGRADED" : "HEALTHY",
+          suspendNewEntries: persistedEval.suspendNewEntries,
+          preserveProtectiveExits: true,
+          reasons: persistedEval.reasons,
+          persistedState: finalDef.lifecycle_state,
+        },
+        edge_expiration: edgeExp,
+      });
+    }
+
+    return out;
+  }
+}

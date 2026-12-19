@@ -68,6 +68,22 @@ import {
   tfBlock,
 } from "./quant.ts";
 import { MarketStore, type Bar } from "./store.ts";
+import {
+  attributeFundingFeesToTrades,
+  computeAccountingLedger,
+  computeTradeFinancials,
+  recordPartialClose,
+  syncTradeFinancialFields,
+  type AccountingLedgerSummary,
+  type PartialCloseRecord,
+} from "./accounting.ts";
+import {
+  evaluatePortfolioRisk,
+  evaluatePreTradePortfolioRisk,
+  type PortfolioRiskSnapshot,
+} from "./portfolioRisk.ts";
+import { AdaptiveStrategyManager } from "./adaptiveStrategy.ts";
+import { detectMarketRegime, type RegimeDetectionResult } from "./regime.ts";
 
 export interface RunRecord {
   id: number;
@@ -179,6 +195,18 @@ export interface TradeRecord {
   authorized_risk_usd?: number;
   authorized_notional?: number;
   risk_breach?: boolean;
+  /** Actual accounting & strategy attribution fields */
+  initial_risk_usd?: number | null;
+  gross_pnl_usdt?: number | null;
+  commissions_usdt?: number | null;
+  funding_usdt?: number | null;
+  net_pnl_usdt?: number | null;
+  partial_realized_pnl_usdt?: number | null;
+  partial_commissions_usdt?: number | null;
+  partial_closes?: PartialCloseRecord[] | null;
+  strategy_id?: string | null;
+  strategy_name?: string | null;
+  strategy_risk_scale?: number | null;
 }
 
 export interface MakerBboValidation {
@@ -552,6 +580,7 @@ export class Engine {
   privateStreamConnected = false;
   privateStreamHealth: PrivateStreamHealth | null = null;
   persistence: StatePersistence;
+  adaptiveStrategy!: AdaptiveStrategyManager;
   diagnostics: DiagnosticRecord[] = [];
 
   private nextId = { run: 1, dec: 1, trade: 1, event: 1, reading: 1, diag: 1 };
@@ -594,6 +623,7 @@ export class Engine {
     this.s = settings;
     this.riskState = this.createEmptyRiskState(Date.now());
     this.persistence = new StatePersistence(opts.persistenceDir);
+    this.adaptiveStrategy = new AdaptiveStrategyManager();
     this.store = new MarketStore(settings.symbols);
     this.feed = new BinancePublicFeed(this.store, settings.venue_spec.public_rest, {
       onDiagnostic: (source, msg, level = "error") => {
@@ -850,6 +880,12 @@ export class Engine {
         }
       } else {
         this.riskState = this.createEmptyRiskState(nowMs);
+      }
+      const fundingByTrade = attributeFundingFeesToTrades(this.trades, this.riskState.income_ledger || [], nowMs / 1000);
+      for (const t of this.trades) {
+        if (t.status === "closed" || t.status === "open") {
+          syncTradeFinancialFields(t, fundingByTrade.has(t.id) ? fundingByTrade.get(t.id)! : null);
+        }
       }
       if (snap.halted_reason) {
         const isSameDay = snap.day_key === todayKey;
@@ -1531,19 +1567,29 @@ export class Engine {
     t.status = "closed";
     t.closed_ts = row?.updated_ms ? row.updated_ms / 1000 : nowSec;
     t.exit_price = row?.exit_price || lastPx;
-    t.fees = row ? roundTo((t.entry_fee ?? t.fees ?? 0) + (row.close_fee || 0), 4) : t.fees;
-    t.exit_fills = row?.fill_count || t.exit_fills || 1;
+    const partialGross = Number(t.partial_realized_pnl_usdt ?? 0) || 0;
+    const partialComm = Number(t.partial_commissions_usdt ?? 0) || 0;
     if (row) {
-      t.pnl_usdt = roundTo(row.closed_pnl, 4);
+      const totalFees = roundTo((t.entry_fee ?? t.fees ?? 0) + partialComm + (row.close_fee || 0), 4);
+      t.fees = totalFees;
+      t.commissions_usdt = totalFees;
+      t.gross_pnl_usdt = roundTo(Number(row.closed_pnl || 0) + partialGross, 4);
+      t.pnl_usdt = t.gross_pnl_usdt;
       t.close_error = null;
     } else {
-      // Refuse to book a zero PnL and leave reconciled to the caller's decision.
       t.pnl_usdt = t.pnl_usdt ?? null;
       t.close_error = t.close_error || "No closed PnL row; accounting incomplete";
     }
+    t.exit_fills = row?.fill_count || t.exit_fills || 1;
     t.realized_pnl = t.pnl_usdt;
-    t.r_multiple = t.risk_usd > 0 && t.pnl_usdt != null ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
-    t.r_mult = t.r_multiple;
+    const fundingMap = attributeFundingFeesToTrades([t], this.riskState?.income_ledger || [], t.closed_ts || nowSec);
+    if (fundingMap.has(t.id) || row) {
+      syncTradeFinancialFields(t, fundingMap.has(t.id) ? fundingMap.get(t.id)! : null);
+    } else {
+      const riskDenom = t.initial_risk_usd || t.risk_usd;
+      t.r_multiple = riskDenom > 0 && t.pnl_usdt != null ? roundTo((t.pnl_usdt - (t.fees || 0) + (t.funding_usdt || 0)) / riskDenom, 3) : null;
+      t.r_mult = t.r_multiple;
+    }
     t.reconciled = Boolean(row);
     if (row && row.order_id && this.orderIdMatches(row.order_id, t.tp_order_id, t.tp_spawned_order_id)) {
       t.close_reason = "target";
@@ -1556,6 +1602,7 @@ export class Engine {
     } else {
       t.close_reason = reasonFallback;
     }
+    this.refreshStrategyEvaluations(true);
   }
 
   async reconcileWithExchange(
@@ -1828,16 +1875,58 @@ export class Engine {
 
       // Live position exists matching (t.symbol, t.side): sync partial fill / partial close qty, entry price, and protective orders
       if (t.qty <= 0 || Math.abs(livePos.size - t.qty) / Math.max(1e-9, t.qty) > 0.001) {
-        this.recordDiagnostic(
-          "reconciliation",
-          "warn",
-          `${t.symbol} (${t.side}) size adjusted from ${t.qty} to live exchange qty ${livePos.size}`,
-          t.symbol
-        );
-        t.qty = livePos.size;
-        t.entry_price = livePos.entry_price || t.entry_price;
-        t.notional = t.qty * (t.entry_price || t.decision_price);
-        t.risk_usd = t.sl_price && t.entry_price ? roundTo(t.qty * Math.abs(t.entry_price - t.sl_price), 4) : t.risk_usd;
+        const prevQty = t.qty;
+        if (prevQty > 0 && livePos.size < prevQty) {
+          const closedQty = prevQty - livePos.size;
+          const recordedIds = new Set((t.partial_closes || []).map((p) => p.order_id).filter(Boolean));
+          const partialRow = closedRows.find(
+            (r: any) =>
+              String(r.symbol || "").toUpperCase() === t.symbol &&
+              this.positionSideCompatible(t, r) &&
+              Number(r.updated_ms || 0) >= t.opened_ts * 1000 &&
+              (!r.order_id || !recordedIds.has(String(r.order_id)))
+          );
+          const refPx = Number(partialRow?.exit_price || livePos.mark_price || t.entry_price || t.decision_price || 0);
+          const entryPx = Number(t.entry_price || livePos.entry_price || refPx);
+          const sideSign = t.side === "long" ? 1 : -1;
+          const estGross = partialRow
+            ? Number(partialRow.closed_pnl || 0)
+            : closedQty * (refPx - entryPx) * sideSign;
+          const estComm = partialRow
+            ? Number(partialRow.close_fee || 0)
+            : closedQty * refPx * (this.s.taker_fee_bp / 10000);
+          recordPartialClose(t, {
+            closedQty,
+            remainingQty: livePos.size,
+            exitPrice: refPx > 0 ? refPx : null,
+            grossPnlUsdt: estGross,
+            commissionUsdt: estComm,
+            ts: partialRow?.updated_ms ? Number(partialRow.updated_ms) / 1000 : now,
+            source: partialRow ? "exchange" : "reconcile",
+            orderId: partialRow?.order_id ? String(partialRow.order_id) : null,
+          });
+          t.entry_price = livePos.entry_price || t.entry_price;
+          this.recordDiagnostic(
+            "reconciliation",
+            "info",
+            `${t.symbol} (${t.side}) partial close booked (${prevQty} -> ${livePos.size}, net partial ${roundTo(estGross - estComm, 2)} USDT)`,
+            t.symbol
+          );
+        } else {
+          this.recordDiagnostic(
+            "reconciliation",
+            "warn",
+            `${t.symbol} (${t.side}) size adjusted from ${t.qty} to live exchange qty ${livePos.size}`,
+            t.symbol
+          );
+          t.qty = livePos.size;
+          t.entry_price = livePos.entry_price || t.entry_price;
+          t.notional = t.qty * (t.entry_price || t.decision_price);
+          t.risk_usd = t.sl_price && t.entry_price ? roundTo(t.qty * Math.abs(t.entry_price - t.sl_price), 4) : t.risk_usd;
+          if (t.initial_risk_usd == null || livePos.size > prevQty) {
+            t.initial_risk_usd = t.risk_usd;
+          }
+        }
         reconciledAny = true;
       }
 
@@ -2286,6 +2375,14 @@ export class Engine {
         "info",
         `Reconciled ${manualEventsAdded} external/manual exchange realized PnL record(s) (day manual PnL: ${roundTo(this.riskState.day_manual_pnl, 2)} USDT)`
       );
+    }
+
+    // Attribute accumulated FUNDING_FEE rows in the exchange income ledger to overlapping trades
+    const fundingByTrade = attributeFundingFeesToTrades(this.trades, this.riskState.income_ledger || [], nowMs / 1000);
+    for (const t of this.trades) {
+      if (t.status === "open" || t.status === "closed") {
+        syncTradeFinancialFields(t, fundingByTrade.has(t.id) ? fundingByTrade.get(t.id)! : null);
+      }
     }
 
     const unrealizedPnl = Number(wallet.unrealized_pnl || 0);
@@ -3056,6 +3153,11 @@ export class Engine {
       const safetyReasons: string[] = [];
       const alphaReasons: string[] = [];
 
+      const stratSel = this.adaptiveStrategy.selectForContext(meta.regime_detail || meta.regime || "unknown", this.s);
+      if (stratSel.blocked) {
+        safetyReasons.push(stratSel.reason);
+      }
+
       // Integrity state machine gates live entries BEFORE alpha/exploration authorization!
       if (integrity.state === "INVALID") {
         safetyReasons.push(`forecast INVALID (${integrity.reasons.join("; ") || "integrity failure"})`);
@@ -3211,6 +3313,11 @@ export class Engine {
           weights: this.calibrator.weights,
           events: meta.events,
           regime: meta.regime,
+          regime_detail: meta.regime_detail ?? null,
+          strategy_id: stratSel.strategy_id,
+          strategy_name: stratSel.strategy_name,
+          strategy_risk_scale: stratSel.risk_scale,
+          strategy_selection_reason: stratSel.reason,
           side_source: this.s.direction_source,
           flow_score: meta.flow_score,
           model_side: modelPreferred,
@@ -3851,22 +3958,29 @@ export class Engine {
       tr.qty = closeRes.prevPosition.size;
       tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
     }
+    const partialGross = Number(tr.partial_realized_pnl_usdt ?? 0) || 0;
+    const partialComm = Number(tr.partial_commissions_usdt ?? 0) || 0;
     tr.status = "closed";
     tr.closed_ts = Date.now() / 1000;
     tr.close_reason = "unverified_protection";
     tr.emergency_closed = true;
     tr.close_error = null;
     tr.exit_price = exitPx;
-    tr.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(closeRes?.prevPosition?.unrealised_pnl || 0, 4);
-    tr.realized_pnl = tr.pnl_usdt;
-    tr.fees = row
-      ? roundTo((tr.entry_fee ?? tr.fees ?? 0) + (row.close_fee || 0), 4)
-      : roundTo((tr.entry_fee ?? tr.fees ?? 0) + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
-    tr.r_multiple = tr.risk_usd > 0 ? roundTo((tr.pnl_usdt - tr.fees) / tr.risk_usd, 3) : null;
-    tr.r_mult = tr.r_multiple;
+    const finalGross = row ? Number(row.closed_pnl || 0) : Number(closeRes?.prevPosition?.unrealised_pnl || 0);
+    tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
+    tr.pnl_usdt = tr.gross_pnl_usdt;
+    tr.realized_pnl = tr.gross_pnl_usdt;
+    const totalFees = row
+      ? roundTo((tr.entry_fee ?? tr.fees ?? 0) + partialComm + (row.close_fee || 0), 4)
+      : roundTo((tr.entry_fee ?? tr.fees ?? 0) + partialComm + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
+    tr.fees = totalFees;
+    tr.commissions_usdt = totalFees;
+    const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
+    syncTradeFinancialFields(tr, fMap.has(tr.id) ? fMap.get(tr.id)! : null);
     tr.exit_fills = row?.fill_count || 1;
     tr.reconciled = true;
     this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
+    this.refreshStrategyEvaluations(true);
     this.validationEpoch++;
     this.emit("trade", tr);
     this.emit("event", this.recordEvent("warn", "emergency_close", `Emergency closed ${tr.symbol} (${tr.side}) after protection failure`, tr.symbol));
@@ -4161,12 +4275,55 @@ export class Engine {
       const symbolCap = this.s.max_symbol_exposure_usdt > 0 ? this.s.max_symbol_exposure_usdt : Infinity;
       const remainingSymbolRoom = Math.max(0, symbolCap - currentSymNotional);
 
-      // Position sizing (+ optional dynamic risk scaling & drawdown throttle)
-      let riskPct = dec.decision_json.exploration ? this.s.explore_risk_pct : this.s.risk_per_trade_pct;
+      // Verify assigned strategy is not SUSPENDED or RETIRED
+      const assignedStrategyId = String(dec.decision_json?.strategy_id || "trend-momentum-v1");
+      if (!dec.decision_json.exploration) {
+        const stratRec = this.adaptiveStrategy.listStrategies().find((r) => r.strategy_id === assignedStrategyId);
+        if (stratRec && (stratRec.lifecycle_state === "SUSPENDED" || stratRec.lifecycle_state === "RETIRED" || stratRec.lifecycle_state === "EXPERIMENTAL")) {
+          rejectSignal("gate_skip", `strategy ${stratRec.name} is ${stratRec.lifecycle_state} (${stratRec.suspended_reason || "approval required"})`);
+          return;
+        }
+      }
+
+      const strategyRiskScale = !dec.decision_json.exploration
+        ? clamp(Number(dec.decision_json?.strategy_risk_scale ?? 1), 0.1, 1.5)
+        : 1;
+
+      // Position sizing (+ empirical correlation risk evaluation & drawdown throttle)
+      let riskPct = dec.decision_json.exploration ? this.s.explore_risk_pct : this.s.risk_per_trade_pct * strategyRiskScale;
+      const slFracPrelim = Math.max(0.0005, (dec.sl_bp || 40) / 10000);
+      const prelimRiskUsd = (wallet.equity * riskPct) / 100;
+      const prelimNotional = Math.min(this.s.max_notional_usdt, remainingSymbolRoom, prelimRiskUsd / slFracPrelim);
+      const activeTradeExposures = this.trades
+        .filter((t) => t.status === "open" || t.status === "opening")
+        .map((t) => ({
+          symbol: t.symbol,
+          side: t.side,
+          notional: Number(t.notional || (t.requested_qty || 0) * (t.entry_price || t.decision_price || 0)),
+          risk_usd: Number(t.risk_usd || 0),
+        }));
+      const preRisk = evaluatePreTradePortfolioRisk(
+        {
+          symbol: dec.symbol,
+          side: dec.action,
+          notional_usdt: prelimNotional,
+          risk_usd: prelimRiskUsd,
+        },
+        activeTradeExposures,
+        positions,
+        this.store,
+        this.s,
+        wallet.equity
+      );
+      if (!preRisk.allowed && !dec.decision_json.exploration) {
+        rejectSignal("gate_skip", preRisk.reason || "correlated portfolio risk limit reached");
+        return;
+      }
+
       if (this.s.dynamic_sizing && !dec.decision_json.exploration) {
         const chosenEv = dec.action === "long" ? (dec.decision_json.ev_long_r ?? 0.15) : (dec.decision_json.ev_short_r ?? 0.15);
         const evScale = clamp(chosenEv / Math.max(0.05, this.s.min_edge_r), 0.75, 1.35);
-        const corrScale = sameSide > 0 ? 1 / (1 + sameSide * 0.25) : 1;
+        const corrScale = preRisk.corr_scale;
         riskPct *= evScale * corrScale;
 
         // Drawdown throttle: halve risk when reconciled drawdown OR run drawdown exceeds dd_throttle_pct
@@ -4176,7 +4333,7 @@ export class Engine {
             .filter((t) => t.run_id === dec.run_id && t.status === "closed")
             .sort((a, b) => (a.closed_ts || 0) - (b.closed_ts || 0));
           for (const t of runClosed) {
-            cum += t.pnl_usdt || 0;
+            cum += computeTradeFinancials(t).net_pnl_usdt;
             peak = Math.max(peak, cum);
             curDd = peak - cum;
           }
@@ -4434,6 +4591,7 @@ export class Engine {
         qty: 0,
         notional: 0,
         risk_usd: roundTo(qty * Math.abs((limitPrice ?? dec.price) - slPrice), 4),
+        initial_risk_usd: roundTo(qty * Math.abs((limitPrice ?? dec.price) - slPrice), 4),
         ev_r: evR ?? null,
         sl_price: slPrice,
         tp_price: tpPrice,
@@ -4443,6 +4601,16 @@ export class Engine {
         fees: 0,
         pnl_usdt: null,
         realized_pnl: null,
+        gross_pnl_usdt: 0,
+        commissions_usdt: 0,
+        funding_usdt: 0,
+        net_pnl_usdt: 0,
+        partial_realized_pnl_usdt: 0,
+        partial_commissions_usdt: 0,
+        partial_closes: [],
+        strategy_id: assignedStrategyId,
+        strategy_name: dec.decision_json?.strategy_name ?? "Trend Momentum",
+        strategy_risk_scale: strategyRiskScale,
         r_multiple: null,
         r_mult: null,
         close_reason: null,
@@ -5204,6 +5372,8 @@ export class Engine {
 
       const exitPx = row?.exit_price || Number(this.store.state[tr.symbol]?.ticker?.lastPrice || pos.mark_price);
       const refExit = reason === "stop" && tr.sl_price ? tr.sl_price : pos.mark_price || exitPx;
+      const partialGross = Number(tr.partial_realized_pnl_usdt ?? 0) || 0;
+      const partialComm = Number(tr.partial_commissions_usdt ?? 0) || 0;
       tr.status = "closed";
       tr.closed_ts = Date.now() / 1000;
       tr.close_reason = reason;
@@ -5215,18 +5385,23 @@ export class Engine {
       if (refExit > 0) {
         tr.exit_slip_bp = roundTo(((tr.side === "long" ? refExit - exitPx : exitPx - refExit) / refExit) * 10000, 2);
       }
-      tr.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
-      tr.realized_pnl = tr.pnl_usdt;
-      tr.fees = row
-        ? roundTo((tr.entry_fee ?? 0) + (row.close_fee || 0), 4)
-        : roundTo((tr.entry_fee ?? tr.fees) + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-      tr.r_multiple = tr.risk_usd > 0 ? roundTo((tr.pnl_usdt - tr.fees) / tr.risk_usd, 3) : null;
-      tr.r_mult = tr.r_multiple;
+      const finalGross = row ? Number(row.closed_pnl || 0) : Number(pos.unrealised_pnl || 0);
+      tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
+      tr.pnl_usdt = tr.gross_pnl_usdt;
+      tr.realized_pnl = tr.gross_pnl_usdt;
+      const totalFees = row
+        ? roundTo((tr.entry_fee ?? 0) + partialComm + (row.close_fee || 0), 4)
+        : roundTo((tr.entry_fee ?? tr.fees) + partialComm + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+      tr.fees = totalFees;
+      tr.commissions_usdt = totalFees;
+      const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
+      syncTradeFinancialFields(tr, fMap.has(tr.id) ? fMap.get(tr.id)! : null);
       this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
+      this.refreshStrategyEvaluations(true);
 
       this.validationEpoch++;
       this.emit("trade", tr);
-      this.emit("event", this.recordEvent("trade", "trade_close", `Managed exit ${tr.symbol} (${reason}, ${tr.exit_fills ?? 1} fill${(tr.exit_fills ?? 1) > 1 ? "s" : ""}) PnL ${tr.pnl_usdt} USDT`, tr.symbol));
+      this.emit("event", this.recordEvent("trade", "trade_close", `Managed exit ${tr.symbol} (${reason}, ${tr.exit_fills ?? 1} fill${(tr.exit_fills ?? 1) > 1 ? "s" : ""}) Net ${tr.net_pnl_usdt ?? tr.pnl_usdt} USDT`, tr.symbol));
       this.managedCloseFailureCounts.delete(tr.id);
       this.scheduleSave(true);
       await this.syncAccount();
@@ -5366,18 +5541,24 @@ export class Engine {
             clearTimeout(timer);
             this.makerTimers.delete(t.id);
           }
+          const partialGross = Number(t.partial_realized_pnl_usdt ?? 0) || 0;
+          const partialComm = Number(t.partial_commissions_usdt ?? 0) || 0;
           t.status = "closed";
           t.closed_ts = Date.now() / 1000;
           t.close_reason = reason;
           t.close_error = null;
           t.exit_price = exitPx;
-          t.pnl_usdt = row ? roundTo(row.closed_pnl, 4) : roundTo(pos.unrealised_pnl, 4);
-          t.realized_pnl = t.pnl_usdt;
-          t.fees = row
-            ? roundTo((t.entry_fee ?? 0) + (row.close_fee || 0), 4)
-            : roundTo((t.entry_fee ?? t.fees) + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-          t.r_multiple = t.risk_usd > 0 ? roundTo((t.pnl_usdt - t.fees) / t.risk_usd, 3) : null;
-          t.r_mult = t.r_multiple;
+          const finalGross = row ? Number(row.closed_pnl || 0) : Number(pos.unrealised_pnl || 0);
+          t.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
+          t.pnl_usdt = t.gross_pnl_usdt;
+          t.realized_pnl = t.gross_pnl_usdt;
+          const totalFees = row
+            ? roundTo((t.entry_fee ?? 0) + partialComm + (row.close_fee || 0), 4)
+            : roundTo((t.entry_fee ?? t.fees) + partialComm + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+          t.fees = totalFees;
+          t.commissions_usdt = totalFees;
+          const fMap = attributeFundingFeesToTrades([t], this.riskState?.income_ledger || [], t.closed_ts);
+          syncTradeFinancialFields(t, fMap.has(t.id) ? fMap.get(t.id)! : null);
           t.exit_fills = row?.fill_count || 1;
           t.reconciled = true;
         }
@@ -5385,6 +5566,7 @@ export class Engine {
       if (closedSide) {
         this.resolveEmergencyFailuresForSide(upper, closedSide);
       }
+      this.refreshStrategyEvaluations(true);
       this.validationEpoch++;
       this.emit("trade", { symbol: upper, side: closedSide, reason });
       this.emit("event", this.recordEvent("trade", "trade_close", `Closed ${upper}${closedSide ? ` (${closedSide})` : ""} (${reason})`, upper));
@@ -5709,6 +5891,7 @@ export class Engine {
     if (labelledAny) {
       this.validationEpoch++;
       this.fitCalibrator();
+      this.refreshStrategyEvaluations(true);
       this.scheduleSave();
       this.emit("labels", {});
     }
@@ -5923,6 +6106,10 @@ export class Engine {
       qset: d.qset_version,
       events: dj.events || [],
       regime: dj.regime,
+      regime_detail: dj.regime_detail ?? null,
+      strategy_id: dj.strategy_id ?? null,
+      strategy_name: dj.strategy_name ?? null,
+      strategy_risk_scale: dj.strategy_risk_scale ?? null,
       side_source: dj.side_source,
       flow_score: dj.flow_score,
       model_side: dj.model_side,
@@ -6193,20 +6380,23 @@ export class Engine {
         (!filters.sinceTs || t.opened_ts >= filters.sinceTs)
     );
     const closed = trades.filter((t) => t.status === "closed");
-    const pnls = closed.map((t) => t.pnl_usdt || 0);
-    const rs = closed.map((t) => t.r_multiple).filter((x): x is number => typeof x === "number");
-    const pnlsNet = closed.map((t) => (t.pnl_usdt || 0) - (t.fees || 0));
+    const closedFins = closed.map((t) => ({ t, f: computeTradeFinancials(t) }));
+    const rs = closedFins.map(({ f }) => f.net_r_multiple).filter((x): x is number => typeof x === "number");
+    const pnlsNet = closedFins.map(({ f }) => f.net_pnl_usdt);
     const wins = pnlsNet.filter((p) => p > 0);
     const losses = pnlsNet.filter((p) => p < 0);
-    const grossPnl = pnls.reduce((a, b) => a + b, 0);
-    const fees = closed.reduce((a, t) => a + (t.fees || 0), 0);
-    const netPnl = grossPnl - fees;
+    const grossPnl = closedFins.reduce((a, { f }) => a + f.gross_pnl_usdt, 0);
+    const commissions = closedFins.reduce((a, { f }) => a + f.commissions_usdt, 0);
+    const funding = closedFins.reduce((a, { f }) => a + f.funding_usdt, 0);
+    const fees = commissions;
+    const netPnl = grossPnl - commissions + funding;
 
     // Max drawdown + chronological equity curve
     let cum = 0, peak = 0, maxDd = 0;
     const sortedClosed = [...closed].sort((a, b) => (a.closed_ts || a.opened_ts || 0) - (b.closed_ts || b.opened_ts || 0));
     const equityCurve = sortedClosed.map((t) => {
-      const pnl = (t.pnl_usdt || 0) - (t.fees || 0);
+      const f = computeTradeFinancials(t);
+      const pnl = f.net_pnl_usdt;
       cum += pnl;
       peak = Math.max(peak, cum);
       const dd = peak - cum;
@@ -6216,10 +6406,11 @@ export class Engine {
         symbol: t.symbol,
         side: t.side,
         mode: t.mode || "strict",
+        strategy_id: t.strategy_id || "trend-momentum-v1",
         pnl: roundTo(pnl, 2),
         cum_pnl: roundTo(cum, 2),
         dd: roundTo(dd, 2),
-        r: typeof t.r_multiple === "number" ? roundTo(t.r_multiple, 2) : null,
+        r: typeof f.net_r_multiple === "number" ? roundTo(f.net_r_multiple, 2) : null,
         reason: t.close_reason || null,
       };
     });
@@ -6227,15 +6418,17 @@ export class Engine {
     const byReason: Record<string, number> = {};
     const byMode: Record<string, { n: number; pnl: number; wins: number; win_rate: number }> = {};
     const bySide: Record<string, { n: number; pnl: number; wins: number }> = {};
+    const byStrategy: Record<string, { n: number; pnl: number; gross: number; commissions: number; funding: number; wins: number; win_rate: number; avg_r: number | null }> = {};
+    const stratRs = new Map<string, number[]>();
     const attemptsByStatus: Record<string, number> = {};
     for (const t of trades) attemptsByStatus[t.status] = (attemptsByStatus[t.status] || 0) + 1;
-    for (const t of closed) {
+    for (const { t, f } of closedFins) {
       const rsn = t.close_reason || "unknown";
       byReason[rsn] = (byReason[rsn] || 0) + 1;
       const m = t.mode || "strict";
       if (!byMode[m]) byMode[m] = { n: 0, pnl: 0, wins: 0, win_rate: 0 };
       byMode[m].n++;
-      const tNet = (t.pnl_usdt || 0) - (t.fees || 0);
+      const tNet = f.net_pnl_usdt;
       byMode[m].pnl = roundTo(byMode[m].pnl + tNet, 2);
       if (tNet > 0) byMode[m].wins++;
       byMode[m].win_rate = roundTo(byMode[m].wins / byMode[m].n, 3);
@@ -6243,6 +6436,21 @@ export class Engine {
       bySide[t.side].n++;
       bySide[t.side].pnl = roundTo(bySide[t.side].pnl + tNet, 2);
       if (tNet > 0) bySide[t.side].wins++;
+      const sid = t.strategy_id || "trend-momentum-v1";
+      if (!byStrategy[sid]) byStrategy[sid] = { n: 0, pnl: 0, gross: 0, commissions: 0, funding: 0, wins: 0, win_rate: 0, avg_r: null };
+      byStrategy[sid].n++;
+      byStrategy[sid].pnl = roundTo(byStrategy[sid].pnl + tNet, 2);
+      byStrategy[sid].gross = roundTo(byStrategy[sid].gross + f.gross_pnl_usdt, 2);
+      byStrategy[sid].commissions = roundTo(byStrategy[sid].commissions + f.commissions_usdt, 2);
+      byStrategy[sid].funding = roundTo(byStrategy[sid].funding + f.funding_usdt, 2);
+      if (tNet > 0) byStrategy[sid].wins++;
+      byStrategy[sid].win_rate = roundTo(byStrategy[sid].wins / byStrategy[sid].n, 3);
+      if (f.net_r_multiple != null) {
+        const arr = stratRs.get(sid) || [];
+        arr.push(f.net_r_multiple);
+        stratRs.set(sid, arr);
+        byStrategy[sid].avg_r = roundTo(arr.reduce((a, b) => a + b, 0) / arr.length, 3);
+      }
     }
 
     const entrySlips = trades.map((t) => t.entry_slip_bp).filter((x): x is number => typeof x === "number");
@@ -6461,10 +6669,12 @@ export class Engine {
     const perSymbolSummary = symKeys.map((sym) => {
       const sDecs = okDecs.filter((d) => d.symbol === sym);
       const sLab = lab.filter((d) => d.symbol === sym);
-      const sClosed = closed.filter((t) => t.symbol === sym);
-      const sGross = sClosed.reduce((a, t) => a + (t.pnl_usdt || 0), 0);
-      const sFees = sClosed.reduce((a, t) => a + (t.fees || 0), 0);
-      const sWins = sClosed.filter((t) => (t.pnl_usdt || 0) - (t.fees || 0) > 0).length;
+      const sClosed = closedFins.filter(({ t }) => t.symbol === sym);
+      const sGross = sClosed.reduce((a, { f }) => a + f.gross_pnl_usdt, 0);
+      const sComm = sClosed.reduce((a, { f }) => a + f.commissions_usdt, 0);
+      const sFund = sClosed.reduce((a, { f }) => a + f.funding_usdt, 0);
+      const sNet = sClosed.reduce((a, { f }) => a + f.net_pnl_usdt, 0);
+      const sWins = sClosed.filter(({ f }) => f.net_pnl_usdt > 0).length;
       const calcSymSkill = (q: "long_bracket" | "short_bracket") => {
         let bm = 0, bb = 0, cnt = 0;
         for (const d of sLab) {
@@ -6493,7 +6703,9 @@ export class Engine {
         trades: sClosed.length,
         win_rate: sClosed.length ? roundTo(sWins / sClosed.length, 3) : null,
         gross_pnl_usdt: roundTo(sGross, 2),
-        net_pnl_usdt: roundTo(sGross - sFees, 2),
+        commissions_usdt: roundTo(sComm, 2),
+        funding_usdt: roundTo(sFund, 2),
+        net_pnl_usdt: roundTo(sNet, 2),
       };
     });
 
@@ -6557,6 +6769,8 @@ export class Engine {
         gross_pnl_usdt: roundTo(grossPnl, 2),
         net_pnl_usdt: roundTo(netPnl, 2),
         fees_usdt: roundTo(fees, 2),
+        commissions_usdt: roundTo(commissions, 2),
+        funding_usdt: roundTo(funding, 2),
         win_rate: closed.length ? roundTo(wins.length / closed.length, 3) : null,
         avg_r: rs.length ? roundTo(rs.reduce((a, b) => a + b, 0) / rs.length, 3) : null,
         avg_predicted_ev_r: avgPredEv.length ? roundTo(avgPredEv.reduce((a, b) => a + b, 0) / avgPredEv.length, 3) : null,
@@ -6565,6 +6779,7 @@ export class Engine {
         by_mode: byMode,
         by_reason: byReason,
         by_side: bySide,
+        by_strategy: byStrategy,
         attempts_by_status: attemptsByStatus,
         equity_curve: equityCurve,
         execution: {
@@ -6577,6 +6792,8 @@ export class Engine {
           worst_r: rs.length ? roundTo(Math.min(...rs), 2) : null,
         },
       },
+      accounting: this.getAccountingLedger(filters.runId ?? null),
+      portfolio_risk: this.getPortfolioRiskSnapshot(),
       edge: {
         n: predEvs.length,
         spearman_ev_vs_realised_r: spEv != null ? roundTo(spEv, 3) : null,
@@ -6771,8 +6988,9 @@ export class Engine {
       return Array.from(map.entries()).map(([key, grp]) => {
         const sb = skillBlock(grp.decs, "bracket");
         const sideRs = grp.decs.map((d) => this.scoreDecisionSideR(d).r).filter((x): x is number => typeof x === "number");
-        const tPnls = grp.trades.map((t) => t.pnl_usdt || 0);
-        const tRs = grp.trades.map((t) => t.r_multiple).filter((x): x is number => typeof x === "number");
+        const fins = grp.trades.map((t) => computeTradeFinancials(t));
+        const tPnls = fins.map((f) => f.net_pnl_usdt);
+        const tRs = fins.map((f) => f.net_r_multiple).filter((x): x is number => typeof x === "number");
         const tWins = tPnls.filter((p) => p > 0).length;
         return {
           key,
@@ -6806,6 +7024,11 @@ export class Engine {
       [],
       (d) => (d.decision_json?.events?.length ? d.decision_json.events : ["none"]),
       (_t, d) => (d?.decision_json?.events?.length ? d.decision_json.events : [])
+    );
+    const byStrategy = buildGroups(
+      [],
+      (d) => [d.decision_json?.strategy_id || "trend-momentum-v1"],
+      (t, d) => [t.strategy_id || d?.decision_json?.strategy_id || "trend-momentum-v1"]
     );
 
     // Drift tracking (Page-Hinkley + rolling 30-window skill)
@@ -6955,6 +7178,7 @@ export class Engine {
       by_session: bySession,
       by_regime: byRegime,
       by_event: byEvent,
+      by_strategy: byStrategy,
       drift: {
         alarm: alarmQuestions.length > 0,
         questions: alarmQuestions,
@@ -7022,10 +7246,84 @@ export class Engine {
           },
         },
       },
+      strategies: this.adaptiveStrategy.listStrategies(),
+      portfolio_risk: this.getPortfolioRiskSnapshot(),
     };
     if (this.validationCache.size > 24) this.validationCache.clear();
     this.validationCache.set(cacheKey, { epoch: this.validationEpoch, result: validationResult });
     return validationResult;
+  }
+
+  getAccountingLedger(runId: number | null = null) {
+    const runRec = runId != null ? this.runs.find((r) => r.id === runId) : null;
+    const livePositions = Array.isArray(this.accountState?.positions) ? this.accountState.positions : [];
+    return computeAccountingLedger(
+      this.trades,
+      this.riskState?.income_ledger || [],
+      livePositions,
+      {
+        runId,
+        runStartedTs: runRec?.started_ts ?? null,
+        incomeComplete: this.riskState?.income_complete ?? false,
+      }
+    );
+  }
+
+  getPortfolioRiskSnapshot() {
+    const openTrades = this.trades
+      .filter((t) => t.status === "open" || t.status === "opening")
+      .map((t) => ({
+        symbol: t.symbol,
+        side: t.side,
+        notional: Number(t.notional || (t.requested_qty || 0) * (t.entry_price || t.decision_price || 0)),
+        risk_usd: Number(t.risk_usd || 0),
+      }));
+    const livePositions = Array.isArray(this.accountState?.positions) ? this.accountState.positions : [];
+    const equity = Number(this.accountState?.wallet?.equity || 1000);
+    return evaluatePortfolioRisk(openTrades, livePositions, this.store, this.s, equity);
+  }
+
+  getRegimeSnapshots() {
+    const out: Record<string, RegimeDetectionResult> = {};
+    for (const sym of this.s.symbols) {
+      const st = this.store.state[sym];
+      if (!st) continue;
+      const spreadBp =
+        st.bids.length && st.asks.length && st.bids[0][0] > 0 && st.asks[0][0] > 0
+          ? ((st.asks[0][0] - st.bids[0][0]) / ((st.asks[0][0] + st.bids[0][0]) / 2)) * 10000
+          : null;
+      out[sym] = detectMarketRegime(st, this.s, { spreadBp });
+    }
+    return out;
+  }
+
+  refreshStrategyEvaluations(persist = true) {
+    return this.adaptiveStrategy.evaluateStrategies(this.trades, this.decisions, { persist });
+  }
+
+  setAdaptiveStrategyMode(mode: "auto" | "pinned", pinnedStrategyId?: string | null) {
+    const cleanMode = mode === "pinned" ? "pinned" : "auto";
+    const strategies = this.adaptiveStrategy.listStrategies();
+    const cleanPin = (pinnedStrategyId || "").trim();
+    if (cleanMode === "pinned") {
+      if (!cleanPin) throw new Error("pinned_strategy_id is required when mode is pinned");
+      const found = strategies.find((r) => r.strategy_id === cleanPin);
+      if (!found) throw new Error(`Unknown strategy_id: ${cleanPin}`);
+    }
+    this.s.adaptive_strategy_mode = cleanMode;
+    this.s.pinned_strategy_id = cleanPin;
+    saveEnv({
+      CTB_ADAPTIVE_STRATEGY_MODE: cleanMode,
+      CTB_PINNED_STRATEGY_ID: cleanPin,
+    });
+    this.validationEpoch++;
+    this.emit("event", this.recordEvent("info", "strategy", `Adaptive strategy mode: ${cleanMode}${cleanPin ? ` (${cleanPin})` : ""}`));
+    this.emit("settings", { adaptive_strategy_mode: cleanMode, pinned_strategy_id: cleanPin });
+    return {
+      adaptive_strategy_mode: cleanMode,
+      pinned_strategy_id: cleanPin,
+      strategies: this.adaptiveStrategy.listStrategies(),
+    };
   }
 
   runsList() {
@@ -7041,6 +7339,9 @@ export class Engine {
         labelled: m.labelled,
         latency_p50_ms: m.ops.latency_ms_p50,
         closed: m.trading.closed,
+        gross_pnl: m.trading.gross_pnl_usdt,
+        commissions: m.trading.commissions_usdt,
+        funding: m.trading.funding_usdt,
         net_pnl: m.trading.net_pnl_usdt,
         fees: m.trading.fees_usdt,
         win_rate: m.trading.win_rate,
@@ -7071,6 +7372,9 @@ export class Engine {
       labelled: om.labelled,
       latency_p50_ms: om.ops.latency_ms_p50,
       closed: om.trading.closed,
+      gross_pnl: om.trading.gross_pnl_usdt,
+      commissions: om.trading.commissions_usdt,
+      funding: om.trading.funding_usdt,
       net_pnl: om.trading.net_pnl_usdt,
       fees: om.trading.fees_usdt,
       win_rate: om.trading.win_rate,

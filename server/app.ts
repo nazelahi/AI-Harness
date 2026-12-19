@@ -18,8 +18,9 @@ import { Engine } from "./engine.ts";
 import { redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
 import { computeCosts } from "./quant.ts";
+import { computeTradeFinancials } from "./accounting.ts";
 import { readRiskIncidentsDb } from "./db.ts";
-import { StrategyRegistry } from "./strategyRegistry.ts";
+import type { StrategyLifecycleState } from "./strategyRegistry.ts";
 import { buildSegmentedValidationReport } from "./validation.ts";
 import { appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
 
@@ -220,6 +221,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         inflight: Array.from(engine.inflight).sort(),
       },
       account: engine.accountState,
+      accounting: engine.getAccountingLedger(engine.run?.id ?? null),
+      portfolio_risk: engine.getPortfolioRiskSnapshot(),
+      regimes: engine.getRegimeSnapshots(),
+      adaptive_strategy: {
+        mode: s.adaptive_strategy_mode,
+        pinned_strategy_id: s.pinned_strategy_id,
+        strategies: engine.adaptiveStrategy.listStrategies(),
+      },
       executor_error: engine.syncError || (engine.accountState ? null : `no Binance ${s.venue} keys configured`),
       diagnostics: engine.diagnostics.slice(0, 30),
       persistence: engine.persistence.diagnostics,
@@ -294,6 +303,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       const d = latestBySym.get(sym);
       const fresh = st.freshnessSummary(now);
       const totalGaps = Object.values(st.missing_candle_gaps).reduce((a, b) => a + b, 0);
+      const regimeSnap = engine.getRegimeSnapshots()[sym];
+      const stratSel = regimeSnap ? engine.adaptiveStrategy.selectForContext(regimeSnap, s) : null;
       rows.push({
         symbol: sym,
         last,
@@ -316,6 +327,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         derivs_fresh: fresh.derivs_fresh,
         derivs_age_s: fresh.derivs_age_s,
         gaps: totalGaps,
+        regime: regimeSnap?.regime ?? null,
+        regime_confidence: regimeSnap?.confidence ?? null,
+        strategy_id: stratSel?.strategy_id ?? null,
+        strategy_name: stratSel?.strategy_name ?? null,
         decision: d
           ? {
               ts: d.ts,
@@ -323,6 +338,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
               error: d.error_kind,
               ev_long: d.decision_json?.ev_long_r ?? null,
               ev_short: d.decision_json?.ev_short_r ?? null,
+              strategy_id: d.decision_json?.strategy_id ?? null,
+              regime: d.decision_json?.regime ?? null,
             }
           : null,
       });
@@ -1087,34 +1104,139 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/strategies", (_req, res) => {
-    const reg = new StrategyRegistry();
+    const regimes = engine.getRegimeSnapshots();
+    const selectionBySymbol: Record<string, any> = {};
+    for (const [sym, reg] of Object.entries(regimes)) {
+      selectionBySymbol[sym] = engine.adaptiveStrategy.selectForContext(reg, engine.s);
+    }
     res.json({
-      strategies: reg.list(),
+      mode: engine.s.adaptive_strategy_mode,
+      pinned_strategy_id: engine.s.pinned_strategy_id,
+      strategies: engine.adaptiveStrategy.listStrategies(),
+      selection_by_symbol: selectionBySymbol,
+      evaluations: engine.refreshStrategyEvaluations(false),
+    });
+  });
+
+  app.post("/api/strategies/evaluate", requireRateLimit(controlLimiter, "strategies_eval"), (_req, res) => {
+    const evaluations = engine.refreshStrategyEvaluations(true);
+    engine.emit("settings", {});
+    res.json({
+      ok: true,
+      strategies: engine.adaptiveStrategy.listStrategies(),
+      evaluations,
+    });
+  });
+
+  app.post("/api/strategies/mode", requireRateLimit(controlLimiter, "strategies_mode"), (req, res) => {
+    try {
+      const mode = req.body?.mode === "pinned" ? "pinned" : "auto";
+      const pinnedId = req.body?.pinned_strategy_id != null ? String(req.body.pinned_strategy_id) : undefined;
+      const out = engine.setAdaptiveStrategyMode(mode, pinnedId);
+      auditSecurity(req, "info", `Adaptive strategy mode set to ${out.adaptive_strategy_mode} (${out.pinned_strategy_id || "auto"})`);
+      return res.json({ ok: true, ...out });
+    } catch (err: any) {
+      return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/strategies/:id/promote", requireRateLimit(controlLimiter, "strategies_promote"), (req, res) => {
+    const strategyId = String(req.params.id || "").trim();
+    const rawTarget = String(req.body?.target || "").trim().toUpperCase();
+    const allowedTargets: StrategyLifecycleState[] = ["EXPERIMENTAL", "APPROVED", "ACTIVE", "DEGRADED", "SUSPENDED", "RETIRED"];
+    if (!allowedTargets.includes(rawTarget as StrategyLifecycleState)) {
+      return res.status(400).json({ error: `target must be one of ${allowedTargets.join(", ")}` });
+    }
+    const result = engine.adaptiveStrategy.promoteStrategy(strategyId, rawTarget as StrategyLifecycleState, {
+      notes: req.body?.notes ? String(req.body.notes).slice(0, 300) : "Dashboard lifecycle update",
+      oosExpectancyR: req.body?.expectancy_r != null ? Number(req.body.expectancy_r) : undefined,
+      oosSamples: req.body?.sample_size != null ? Number(req.body.sample_size) : undefined,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.reason });
+    }
+    auditSecurity(req, "warn", `Strategy ${strategyId} -> ${rawTarget}`);
+    engine.emit("event", engine.recordEvent("warn", "strategy", `Strategy ${strategyId} transitioned to ${rawTarget}`));
+    engine.emit("settings", {});
+    return res.json({
+      ok: true,
+      reason: result.reason,
+      strategy: result.record,
+      strategies: engine.adaptiveStrategy.listStrategies(),
+    });
+  });
+
+  app.get("/api/accounting", (req, res) => {
+    const scopeAll = String(req.query.scope || "") === "all";
+    const runId = scopeAll ? null : (req.query.run ? Number(req.query.run) : (engine.run?.id ?? null));
+    const ledger = engine.getAccountingLedger(runId);
+    const partialCloses = engine.trades
+      .filter((t) => (!runId || t.run_id === runId) && Array.isArray(t.partial_closes) && t.partial_closes.length > 0)
+      .flatMap((t) =>
+        (t.partial_closes || []).map((pc) => ({
+          trade_id: t.id,
+          symbol: t.symbol,
+          side: t.side,
+          ...pc,
+        }))
+      )
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, 100);
+    const recentIncome = (engine.riskState?.income_ledger || [])
+      .slice()
+      .sort((a, b) => Number(b.time) - Number(a.time))
+      .slice(0, 120);
+    res.json({
+      ledger,
+      partial_closes: partialCloses,
+      income_ledger: recentIncome,
+    });
+  });
+
+  app.get("/api/portfolio-risk", (_req, res) => {
+    res.json(engine.getPortfolioRiskSnapshot());
+  });
+
+  app.get("/api/regime", (_req, res) => {
+    res.json({
+      tf: engine.s.decision_tf,
+      regimes: engine.getRegimeSnapshots(),
     });
   });
 
   app.get("/api/system-intelligence", (_req, res) => {
     const s = engine.s;
     const costModel = computeCosts(s);
-    const reg = new StrategyRegistry();
+    const tradeByDecisionId = new Map<number, (typeof engine.trades)[number]>();
+    for (const tr of engine.trades) {
+      if (tr.decision_id != null && tr.status === "closed" && !tradeByDecisionId.has(tr.decision_id)) {
+        tradeByDecisionId.set(tr.decision_id, tr);
+      }
+    }
     const obs = engine.decisions
-      .filter((d) => d.label_json && d.decision_json?.p_up != null)
-      .map((d) => ({
-        id: d.id,
-        ts: d.ts,
-        endTs: d.ts + (d.horizon_min || 30) * 60,
-        symbol: d.symbol,
-        timeframe: d.decision_tf,
-        regime: d.decision_json?.regime,
-        provider: d.model_provider,
-        side: d.action,
-        predictedPUp: Number(d.decision_json.p_up),
-        actualUp: (d.label_json?.dir_up ? 1 : 0) as 0 | 1,
-        basePUp: 0.5,
-        netR: null as number | null,
-        executed: false,
-      }));
-    const valReport = buildSegmentedValidationReport(obs, { nTrials: 1, minSamples: 20 });
+      .filter((d) => !d.probe && d.label_json && d.decision_json?.p_up != null)
+      .map((d) => {
+        const linkedTrade = tradeByDecisionId.get(d.id);
+        const fin = linkedTrade ? computeTradeFinancials(linkedTrade) : null;
+        return {
+          id: d.id,
+          ts: d.ts,
+          endTs: d.ts + (d.horizon_min || 30) * 60,
+          symbol: d.symbol,
+          timeframe: d.decision_tf,
+          regime: d.decision_json?.regime,
+          strategyId: d.decision_json?.strategy_id || linkedTrade?.strategy_id || "trend-momentum-v1",
+          provider: d.model_provider,
+          side: d.action,
+          predictedPUp: Number(d.decision_json.p_up),
+          actualUp: (d.label_json?.direction ? 1 : 0) as 0 | 1,
+          basePUp: 0.5,
+          netR: fin?.net_r_multiple ?? null,
+          executed: Boolean(linkedTrade),
+        };
+      });
+    const strategies = engine.adaptiveStrategy.listStrategies();
+    const valReport = buildSegmentedValidationReport(obs, { nTrials: Math.max(1, strategies.length), minSamples: 10 });
     const latestDecs = engine.decisions.slice(0, 50);
     const integrityCounts: Record<string, number> = { VALID: 0, CAUTION: 0, RESTRICTED: 0, INVALID: 0 };
     for (const d of latestDecs) {
@@ -1141,11 +1263,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         risk_breach_trades: breachTrades,
         costs: costModel,
       },
+      accounting: engine.getAccountingLedger(engine.run?.id ?? null),
+      portfolio_risk: engine.getPortfolioRiskSnapshot(),
+      regimes: engine.getRegimeSnapshots(),
       validation: valReport,
       health: {
         halted_reason: engine.haltedReason,
         reconciliation_pending: engine.reconciliationPending,
-        strategies: reg.list(),
+        adaptive_mode: s.adaptive_strategy_mode,
+        pinned_strategy_id: s.pinned_strategy_id,
+        strategies,
         recent_incidents: readRiskIncidentsDb(20),
       },
     });
