@@ -13,9 +13,9 @@ import {
 } from "./auth.ts";
 import { BinanceError, BinancePrivateClient, BinanceValidationError } from "./binancePrivate.ts";
 import { MAX_SYMBOLS, universeCandidates, validateSymbols } from "./binancePublic.ts";
-import { Settings, TF_PROFILES, VENUES, keyHint, saveEnv } from "./config.ts";
+import { Settings, STRATEGY_CHOICES, TF_PROFILES, VENUES, keyHint, normalizeProviderId, saveEnv } from "./config.ts";
 import { Engine } from "./engine.ts";
-import { redactSecrets } from "./secrets.ts";
+import { defaultVault, redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
 import { computeCosts } from "./quant.ts";
 import { computeTradeFinancials } from "./accounting.ts";
@@ -452,9 +452,12 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/runs/start", requireRateLimit(controlLimiter, "runs_start"), (req, res) => {
-    const open = engine.trades.some((t) => t.status === "open" || t.status === "opening");
+    const open = engine.trades.some((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain");
     if (open) {
-      return res.status(409).json({ error: "close the open bot trades first (KILL, or wait for their exits) so each run's P&L stays its own" });
+      return res.status(409).json({ error: "close or resolve open/uncertain bot trades first (KILL, or wait for their exits) so each run's P&L stays its own" });
+    }
+    if (engine.emergencyFailures.some((f) => !f.resolved)) {
+      return res.status(409).json({ error: "resolve pending emergency protection/exit failures first before starting a new run" });
     }
     const name = String(req.body?.name || "").trim().slice(0, 80) || `Run ${engine.runs.length + 1}`;
     const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 500) : null;
@@ -748,7 +751,21 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       }
       const parsed = s.parseConfig(cfgSubset);
       for (const [k, v] of Object.entries(parsed)) (s as any)[k] = v;
-      if ("exploration_mode" in body) s.exploration_mode = Boolean(body.exploration_mode);
+      if ("exploration_mode" in body) {
+        const rawExp = body.exploration_mode;
+        if (typeof rawExp === "boolean") {
+          s.exploration_mode = rawExp;
+        } else if (typeof rawExp === "number" && (rawExp === 0 || rawExp === 1)) {
+          s.exploration_mode = rawExp === 1;
+        } else if (typeof rawExp === "string") {
+          const low = rawExp.trim().toLowerCase();
+          if (["1", "true", "yes", "on"].includes(low)) s.exploration_mode = true;
+          else if (["0", "false", "no", "off"].includes(low)) s.exploration_mode = false;
+          else throw new Error("exploration_mode must be true/false");
+        } else {
+          throw new Error("exploration_mode must be true/false");
+        }
+      }
       if ("probe_rate" in body) engine.probe_rate = Math.max(0, Math.min(Number(body.probe_rate) || 0, 0.5));
       saveEnv({
         ...s.configEnv(parsed),
@@ -766,11 +783,11 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.get("/api/strategy", (_req, res) => {
     const s = engine.s;
     const costModel = computeCosts(s);
-    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain").length;
     const measuredStopN = engine.trades.filter((t) => t.status === "closed" && (t.close_reason === "stop" || t.close_reason === "stop_loss")).length;
     res.json({
       strategy: s.strategyView(),
-      choices: {},
+      choices: STRATEGY_CHOICES,
       open_trades: openTrades,
       bounds: {
         decision_tf: s.decision_tf,
@@ -843,8 +860,11 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       if (!Object.keys(ch).length) return res.json({ ...s.configView(), unchanged: true });
       if ("venue" in ch) {
         const target = ch.venue as "binance" | "binance-testnet";
-        if (engine.trades.some((t) => t.status === "open" || t.status === "opening")) {
-          return res.status(409).json({ error: `the bot has open trades on ${s.venue}; close them before switching venue` });
+        if (engine.trades.some((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain")) {
+          return res.status(409).json({ error: `the bot has open or uncertain trades on ${s.venue}; resolve them before switching venue` });
+        }
+        if (engine.emergencyFailures.some((f) => !f.resolved)) {
+          return res.status(409).json({ error: `resolve pending emergency failures on ${s.venue} before switching venue` });
         }
         const [k, sec] = s.binance_keys[target];
         if (!k || !sec) {
@@ -908,7 +928,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         api_secret: keyHint(pair[1]),
       };
     }
-    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain").length;
     const activeInfo = {
       api_key: keyHint(s.binance_api_key),
       api_secret: keyHint(s.binance_api_secret),
@@ -918,16 +938,25 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       equity: engine.accountState?.wallet?.equity ?? null,
       available: engine.accountState?.wallet?.available ?? null,
     };
+    let inVaultGemini = false;
+    try {
+      inVaultGemini = Boolean(defaultVault.getAll()["GEMINI_API_KEY"]);
+    } catch {
+      inVaultGemini = false;
+    }
+    const envGemini = (process.env.GEMINI_API_KEY || "").trim();
+    const geminiManagedByEnv = !inVaultGemini && Boolean(envGemini) && envGemini !== "MY_GEMINI_API_KEY";
     const appleSt = appleIntelligenceStatus();
     res.json({
       storage: "vault",
+      vault_error: s.vaultError,
       open_trades: openTrades,
       gemini: {
         ...keyHint(s.getModelApiKey("gemini")),
         model_id: s.getModelId("gemini"),
         requests_last_hour: engine.budget.used(),
         budget_per_hour: engine.budget.perHour,
-        managed_by_env: true,
+        managed_by_env: geminiManagedByEnv,
       },
       apple: {
         ...appleSt,
@@ -1039,9 +1068,15 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const errs = await validateSymbols(syms, s.venue_spec.public_rest);
     if (errs.length) return res.status(400).json({ error: errs.join("; ") });
     const dropped = s.symbols.filter((x) => !syms.includes(x));
-    const openSym = dropped.find((sym) => engine.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening")));
+    const openSym = dropped.find((sym) =>
+      engine.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening" || t.order_state === "uncertain"))
+    );
     if (openSym) {
-      return res.status(409).json({ error: `${openSym} has an open bot trade; close it before removing it from the universe` });
+      return res.status(409).json({ error: `${openSym} has an open or uncertain bot trade; resolve it before removing it from the universe` });
+    }
+    const emergencySym = dropped.find((sym) => engine.emergencyFailures.some((f) => !f.resolved && f.symbol === sym));
+    if (emergencySym) {
+      return res.status(409).json({ error: `${emergencySym} has an unresolved emergency failure; resolve it before removing it from the universe` });
     }
     const perDec = s.symmetrize ? 2 : 1;
     const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (perDec + 3 * engine.probe_rate));
@@ -1105,17 +1140,180 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/strategies", (_req, res) => {
     const regimes = engine.getRegimeSnapshots();
+    const liveSelections = engine.getStrategySelectionSnapshots();
+    const records = engine.adaptiveStrategy.listStrategies();
     const selectionBySymbol: Record<string, any> = {};
     for (const [sym, reg] of Object.entries(regimes)) {
-      selectionBySymbol[sym] = engine.adaptiveStrategy.selectForContext(reg, engine.s);
+      selectionBySymbol[sym] =
+        liveSelections[sym] ||
+        (engine.s.strategy_selection_enabled
+          ? engine.strategySelector.select({
+              symbol: sym,
+              marketType: engine.s.market_type || "futures",
+              timeframe: engine.s.decision_tf,
+              regime: reg,
+              marketState: null,
+              executionMode: engine.s.venue === "binance-testnet" ? "testnet" : "live",
+              allowDegradedEntries: engine.s.allow_degraded_strategy_entries,
+              records,
+              pinnedStrategyId: engine.s.adaptive_strategy_mode === "pinned" ? engine.s.pinned_strategy_id : null,
+              operationalBlockReason: engine.haltedReason || (engine.reconciliationPending ? "reconciliation pending" : null),
+            })
+          : engine.adaptiveStrategy.selectForContext(reg, engine.s));
     }
     res.json({
       mode: engine.s.adaptive_strategy_mode,
+      strategy_selection_enabled: engine.s.strategy_selection_enabled,
       pinned_strategy_id: engine.s.pinned_strategy_id,
-      strategies: engine.adaptiveStrategy.listStrategies(),
+      strategies: records,
       selection_by_symbol: selectionBySymbol,
       evaluations: engine.refreshStrategyEvaluations(false),
     });
+  });
+
+  app.get("/api/strategies/:id", (req, res) => {
+    const strategyId = String(req.params.id || "").trim();
+    const rec = engine.adaptiveStrategy.listStrategies().find((r) => r.strategy_id === strategyId);
+    if (!rec) return res.status(404).json({ error: `strategy ${strategyId} not found` });
+    const evalEntry = engine.refreshStrategyEvaluations(false).find((e) => e.strategy.strategy_id === strategyId) || null;
+    const perf = engine.getStrategyPerformanceSnapshots().strategies.find((p: any) => p.strategy_id === strategyId) || null;
+    return res.json({
+      strategy: rec,
+      health: evalEntry?.health ?? null,
+      edge_expiration: evalEntry?.edge_expiration ?? null,
+      performance: perf,
+    });
+  });
+
+  app.get("/api/strategy-selection", (req, res) => {
+    const rawSym = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    if (rawSym && !SYMBOL_RE.test(rawSym)) return res.status(400).json({ error: "invalid symbol" });
+    const selections = engine.getStrategySelectionSnapshots();
+    const regimes = engine.getRegimeSnapshots();
+    const selectedSymbol = rawSym || engine.s.symbols[0] || null;
+    return res.json({
+      strategy_selection_enabled: engine.s.strategy_selection_enabled,
+      mode: engine.s.adaptive_strategy_mode,
+      pinned_strategy_id: engine.s.pinned_strategy_id,
+      selection: selectedSymbol ? (selections[selectedSymbol] ?? null) : null,
+      selections_by_symbol: rawSym ? (selections[rawSym] ? { [rawSym]: selections[rawSym] } : {}) : selections,
+      regimes: rawSym ? (regimes[rawSym] ? { [rawSym]: regimes[rawSym] } : {}) : regimes,
+    });
+  });
+
+  app.get("/api/strategy-health", (_req, res) => {
+    return res.json({
+      evaluated_at: Date.now(),
+      strategies: engine.getStrategyHealthSnapshots(),
+    });
+  });
+
+  app.get("/api/strategy-performance", (_req, res) => {
+    return res.json(engine.getStrategyPerformanceSnapshots());
+  });
+
+  app.get("/api/consensus", (req, res) => {
+    const rawLimit = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.trunc(rawLimit))) : 50;
+    const rawSym = typeof req.query.symbol === "string" && req.query.symbol.trim()
+      ? req.query.symbol.trim().toUpperCase()
+      : undefined;
+    return res.json(engine.getConsensusSummary(rawSym, limit));
+  });
+
+  app.get("/api/consensus/:symbol", (req, res) => {
+    const symbol = String(req.params.symbol || "").trim().toUpperCase();
+    if (!symbol) return res.status(400).json({ error: "symbol required" });
+    const summary = engine.getConsensusSummary(symbol, 20);
+    return res.json({
+      symbol,
+      operatingMode: summary.operatingMode,
+      singleProviderFallbackEnabled: summary.singleProviderFallbackEnabled,
+      providers: summary.providers,
+      health: summary.health,
+      reliability: summary.reliability,
+      latest: summary.latestBySymbol[symbol] ?? null,
+      recentRecords: summary.recentRecords,
+    });
+  });
+
+  // ------------------------------------------------------------------ universal AI providers (Phase 3.1)
+  app.get("/api/providers", (_req, res) => {
+    res.json(engine.getProvidersSnapshot());
+  });
+
+  app.get("/api/providers/capabilities", (_req, res) => {
+    res.json(engine.getProviderCapabilities());
+  });
+
+  app.get("/api/providers/health", (_req, res) => {
+    res.json(engine.getProvidersHealthSnapshot());
+  });
+
+  app.get("/api/providers/calibration", (req, res) => {
+    let cutoffTs: number | undefined;
+    if (req.query.cutoffTs !== undefined && String(req.query.cutoffTs).trim() !== "") {
+      const parsed = Number(req.query.cutoffTs);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        return res.status(400).json({ error: "cutoffTs must be a positive finite timestamp" });
+      }
+      cutoffTs = parsed;
+    }
+    return res.json(engine.getProviderCalibrationSummary(cutoffTs));
+  });
+
+  app.post("/api/providers/config", requireRateLimit(controlLimiter, "provider_config"), async (req, res) => {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({ error: "JSON object body is required" });
+    }
+    try {
+      const snap = await engine.updateProviderConfiguration(req.body);
+      const changedKeys = Object.keys(req.body).filter(
+        (k) => !k.includes("key") && !k.includes("token") && !k.includes("secret")
+      );
+      auditSecurity(
+        req,
+        "warn",
+        `Provider configuration updated (${changedKeys.join(", ") || "credentials"})`
+      );
+      return res.json(snap);
+    } catch (err: any) {
+      const msg = redactSecrets(String(err?.message || err));
+      const isConflict = /open bot trades|emergency failures/i.test(msg);
+      return res.status(isConflict ? 409 : 400).json({ error: msg });
+    }
+  });
+
+  app.post("/api/providers/:providerId/test", requireRateLimit(modelLimiter, "provider_test"), async (req, res) => {
+    const providerId = normalizeProviderId(String(req.params.providerId || ""));
+    if (!providerId) {
+      return res.status(400).json({ error: `Invalid providerId: ${String(req.params.providerId || "")}` });
+    }
+    try {
+      const out = await engine.testProviderConnection(providerId);
+      auditSecurity(req, "info", `Tested connectivity for provider ${providerId} (ok=${out.ok}, state=${out.health.state})`);
+      return res.json(out);
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+  });
+
+  app.post("/api/providers/:providerId/test-inference", requireRateLimit(modelLimiter, "provider_test_inference"), async (req, res) => {
+    const providerId = normalizeProviderId(String(req.params.providerId || ""));
+    if (!providerId) {
+      return res.status(400).json({ error: `Invalid providerId: ${String(req.params.providerId || "")}` });
+    }
+    try {
+      const out = await engine.testProviderInference(providerId);
+      auditSecurity(
+        req,
+        out.ok ? "info" : "warn",
+        `Ran isolated test inference for provider ${providerId} (ok=${out.ok}, state=${out.state}, schemaValid=${out.schemaValid})`
+      );
+      return res.json(out);
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
   });
 
   app.post("/api/strategies/evaluate", requireRateLimit(controlLimiter, "strategies_eval"), (_req, res) => {
@@ -1143,11 +1341,23 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.post("/api/strategies/:id/promote", requireRateLimit(controlLimiter, "strategies_promote"), (req, res) => {
     const strategyId = String(req.params.id || "").trim();
     const rawTarget = String(req.body?.target || "").trim().toUpperCase();
-    const allowedTargets: StrategyLifecycleState[] = ["EXPERIMENTAL", "APPROVED", "ACTIVE", "DEGRADED", "SUSPENDED", "RETIRED"];
+    const allowedTargets: StrategyLifecycleState[] = [
+      "EXPERIMENTAL",
+      "PAPER_VALIDATED",
+      "TESTNET_VALIDATED",
+      "APPROVED",
+      "ACTIVE",
+      "DEGRADED",
+      "SUSPENDED",
+      "RETIRED",
+    ];
     if (!allowedTargets.includes(rawTarget as StrategyLifecycleState)) {
       return res.status(400).json({ error: `target must be one of ${allowedTargets.join(", ")}` });
     }
     const result = engine.adaptiveStrategy.promoteStrategy(strategyId, rawTarget as StrategyLifecycleState, {
+      paperValidated: req.body?.paper_validated === true || req.body?.paperValidated === true,
+      testnetValidated: req.body?.testnet_validated === true || req.body?.testnetValidated === true,
+      operatorApproved: req.body?.operator_approved === true || req.body?.operatorApproved === true,
       notes: req.body?.notes ? String(req.body.notes).slice(0, 300) : "Dashboard lifecycle update",
       oosExpectancyR: req.body?.expectancy_r != null ? Number(req.body.expectancy_r) : undefined,
       oosSamples: req.body?.sample_size != null ? Number(req.body.sample_size) : undefined,

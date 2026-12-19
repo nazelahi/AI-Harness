@@ -206,6 +206,7 @@ test("AI Signal Generator: rejects incomplete model output, prefilters stale qui
     st.ticker_ts = Date.now() / 1000 - 120; // stale (>45s)
 
     let calls = 0;
+    s.consensus_mode = "CONSENSUS_DISABLED";
     eng.kairos = {
       configured: true,
       provider: "gemini",

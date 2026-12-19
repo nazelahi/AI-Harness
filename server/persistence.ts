@@ -131,6 +131,7 @@ export class StatePersistence {
   readonly backupPath: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
+  private lastSavedStat: { mtimeMs: number; size: number } | null = null;
   private lastDbSyncError: string | null = null;
   private getSnapshot: (() => PersistedEngineState) | null = null;
   private onDiagnostic?: (msg: string, level: "warn" | "error") => void;
@@ -189,6 +190,7 @@ export class StatePersistence {
   }
 
   load(): PersistedEngineState | null {
+    this.lastSavedStat = null;
     this.diagnostics.recovered_from_backup = false;
     this.diagnostics.corrupt_backup_path = null;
     this.diagnostics.last_load_error = null;
@@ -256,8 +258,17 @@ export class StatePersistence {
 
       // Backup existing valid primary state before replacing
       if (fs.existsSync(this.filePath)) {
-        const cur = this.tryReadAndValidate(this.filePath);
-        if (cur.state) {
+        let alreadyValid = false;
+        if (this.lastSavedStat) {
+          try {
+            const curStat = fs.statSync(this.filePath);
+            alreadyValid = curStat.mtimeMs === this.lastSavedStat.mtimeMs && curStat.size === this.lastSavedStat.size;
+          } catch {
+            alreadyValid = false;
+          }
+        }
+        const curValid = alreadyValid || Boolean(this.tryReadAndValidate(this.filePath).state);
+        if (curValid) {
           const bakTmp = `${this.backupPath}.tmp.${process.pid}`;
           fs.copyFileSync(this.filePath, bakTmp);
           fs.chmodSync(bakTmp, 0o600);
@@ -273,6 +284,12 @@ export class StatePersistence {
         fs.closeSync(fd);
       }
       fs.renameSync(tmp, this.filePath);
+      try {
+        const nextStat = fs.statSync(this.filePath);
+        this.lastSavedStat = { mtimeMs: nextStat.mtimeMs, size: nextStat.size };
+      } catch {
+        this.lastSavedStat = null;
+      }
       try {
         syncSnapshotToDb(snap);
         this.lastDbSyncError = null;
@@ -291,6 +308,7 @@ export class StatePersistence {
       return true;
     } catch (err: any) {
       const msg = String(err?.message || err);
+      this.lastSavedStat = null;
       this.diagnostics.last_save_ok = false;
       this.diagnostics.last_save_error = msg;
       this.diagnostics.save_failures += 1;
@@ -298,6 +316,9 @@ export class StatePersistence {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       } catch {}
       this.onDiagnostic?.(`State save failed: ${msg}`, "error");
+      if (this.dirty) {
+        this.scheduleSave(5000);
+      }
       return false;
     }
   }
@@ -313,6 +334,7 @@ export class StatePersistence {
 
   clear(): void {
     this.dirty = false;
+    this.lastSavedStat = null;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;

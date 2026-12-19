@@ -279,14 +279,16 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
     const st = eng.store.get("BTCUSDT");
     const t0 = Date.now() - 210 * 300_000;
     for (let i = 0; i < 200; i++) {
-      const p = 60_000 + i * 20;
-      st.upsertBar("5", { t: t0 + i * 300_000, o: p - 10, h: p + 20, l: p - 20, c: p, v: 100, turnover: p * 100, closed: true });
+      const wave = Math.sin(i * 0.9) * (i < 160 ? 60 : 18);
+      const p = 60_000 + i * 22 + wave;
+      st.upsertBar("5", { t: t0 + i * 300_000, o: p - 10, h: p + 25, l: p - 25, c: p, v: 100, turnover: p * 100, closed: true });
     }
     st.ticker = { lastPrice: 63980 };
     // Stale ticker > 45s old
     st.ticker_ts = Date.now() / 1000 - 120;
 
     let modelCalls = 0;
+    s.consensus_mode = "CONSENSUS_DISABLED";
     eng.kairos = {
       configured: true,
       provider: "gemini",
@@ -678,7 +680,15 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
       error_msg: null,
       issues_json: [],
       parsed_json: null,
-      decision_json: { ev_long_r: 0.25 },
+      decision_json: {
+        ev_long_r: 0.25,
+        strategy_id: "trend-momentum-v1",
+        strategy_version: "1.0.0",
+        strategy_config_version: "1.0.0",
+        strategy_directional_preference: "LONG",
+        strategy_selection_status: "SELECTED",
+        strategy_risk_scale: 1,
+      },
       state_json: null,
       label_json: null,
       attempts: 1,

@@ -6140,3 +6140,119 @@ dialog.keys-sheet {
 /* Pro panes scroll as a single surface */
 .nc-pane.nc-pane-full { max-height: 520px; overflow-y: auto; }
 .nc-pane-full > * { flex-shrink: 0; }
+
+/* Dynamic Neural Core Provider Bar */
+.nc-prov-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(45, 212, 191, 0.14);
+  background: rgba(0, 16, 22, 0.52);
+  font-size: 11px;
+}
+.nc-prov-mode {
+  font-weight: 700;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(45, 212, 191, 0.12);
+  color: var(--accent-hi);
+  border: 1px solid rgba(45, 212, 191, 0.28);
+}
+.nc-prov-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  max-width: 100%;
+}
+.nc-prov-name { font-weight: 600; color: var(--text); }
+.nc-prov-model { font-size: 10px; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nc-prov-sep { color: var(--faint); }
+.nc-prov-err { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:root[data-theme="light"] .nc-prov-bar {
+  background: #f2f8f7;
+  border-color: rgba(13, 84, 88, 0.15);
+}
+:root[data-theme="light"] .nc-prov-item {
+  background: #ffffff;
+  border-color: rgba(13, 84, 88, 0.12);
+}
+
+/* KeysModal Universal AI Providers & Calibration */
+.keys-prov-section {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+}
+.keys-prov-section select,
+.keys-prov-section input[type="text"] {
+  width: 100%;
+  margin-top: 5px;
+}
+.keys-prov-checkrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 9px;
+}
+.keys-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.keys-check input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.keys-prov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 12px;
+}
+.keys-prov-card {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(0, 18, 24, 0.45);
+}
+.keys-prov-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.keys-cal-table {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+.keys-cal-row {
+  display: grid;
+  grid-template-columns: 1.8fr 0.7fr 1fr 0.9fr 0.55fr;
+  gap: 8px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+}
+.keys-cal-head {
+  font-weight: 700;
+  color: var(--muted);
+  border-bottom-color: var(--line-2);
+}
+

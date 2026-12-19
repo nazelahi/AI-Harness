@@ -114,6 +114,11 @@ export class SymbolState {
       bars.sort((a, b) => a.t - b.t);
       const maxBars = tf === "1" ? 1500 : 1000;
       if (bars.length > maxBars) bars.splice(0, bars.length - maxBars);
+      let gaps = 0;
+      for (let i = 1; i < bars.length; i++) {
+        if (bars[i].t - bars[i - 1].t > tfMs * 1.5) gaps++;
+      }
+      this.missing_candle_gaps[tf] = gaps;
       this.last_update = Date.now() / 1000;
       return { accepted: true, closedNewly: false, gapDetected: false, staleIgnored: false };
     }
@@ -163,6 +168,11 @@ export class SymbolState {
       for (const k of this.flowBuckets.keys()) {
         if (k < expireSec) this.flowBuckets.delete(k);
       }
+      let minBucketSec: number | null = null;
+      for (const k of this.flowBuckets.keys()) {
+        if (minBucketSec === null || k < minBucketSec) minBucketSec = k;
+      }
+      this.flowStartTs = minBucketSec !== null ? minBucketSec * 1000 : (this.trades.length ? this.trades[0].ts : null);
     }
 
     if (notional >= largeThr) {

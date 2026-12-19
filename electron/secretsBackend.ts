@@ -28,7 +28,7 @@ export function electronSecretBackend(dataDir: string): MasterKeyBackend {
         if (fs.existsSync(blobPath)) {
           const plain = safeStorage.decryptString(fs.readFileSync(blobPath));
           const key = Buffer.from(plain.trim(), "hex");
-          if (key.length === 32) return key;
+          return key.length === 32 ? key : null;
         }
         const key = crypto.randomBytes(32);
         const blob = safeStorage.encryptString(key.toString("hex"));

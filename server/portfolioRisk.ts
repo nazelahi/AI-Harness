@@ -225,8 +225,8 @@ export function computeCorrelationMatrix(
   const horizonVolPct: Record<string, number> = {};
   const btcBeta: Record<string, number> = {};
 
-  const btcRets = matrixReturns.get("BTCUSDT") || store.get("BTCUSDT").closedBars(usedTf).slice(-(lookbackBars + 1)).map((b, i, arr) => i > 0 && arr[i - 1].c > 0 ? Math.log(b.c / arr[i - 1].c) : 0).slice(1);
-  const btcVar = btcRets.length >= 10 ? covariance(btcRets, btcRets) : 0;
+  const btcAligned = matrixReturns.get("BTCUSDT");
+  const btcAlignedVar = btcAligned && btcAligned.length >= 10 ? covariance(btcAligned, btcAligned) : 0;
 
   const scaleH = Math.sqrt(Math.max(1, horizonBars));
   for (let i = 0; i < n; i++) {
@@ -245,10 +245,18 @@ export function computeCorrelationMatrix(
 
     if (sym === "BTCUSDT") {
       btcBeta[sym] = 1;
-    } else if (ri && btcRets.length >= 15 && btcVar > 1e-12 && ri.length >= 15) {
-      btcBeta[sym] = round(Math.max(-2, Math.min(3.5, covariance(ri, btcRets) / btcVar)), 3);
+    } else if (ri && btcAligned && btcAligned.length >= 15 && btcAlignedVar > 1e-12 && ri.length >= 15) {
+      btcBeta[sym] = round(Math.max(-2, Math.min(3.5, covariance(ri, btcAligned) / btcAlignedVar)), 3);
     } else {
-      btcBeta[sym] = 0.85;
+      const pair = computeAlignedReturns(store, [sym, "BTCUSDT"], usedTf, lookbackBars);
+      const rSym = pair.returnsBySymbol.get(sym);
+      const rBtc = pair.returnsBySymbol.get("BTCUSDT");
+      const pairVar = rBtc && rBtc.length >= 15 ? covariance(rBtc, rBtc) : 0;
+      if (rSym && rBtc && rSym.length >= 15 && pairVar > 1e-12) {
+        btcBeta[sym] = round(Math.max(-2, Math.min(3.5, covariance(rSym, rBtc) / pairVar)), 3);
+      } else {
+        btcBeta[sym] = 0.85;
+      }
     }
 
     matrix[i][i] = 1;
@@ -295,7 +303,7 @@ function computeQuadraticRisk(signedVec: number[], symbols: string[], corr: Corr
 
 export function evaluatePortfolioRisk(
   openTrades: Array<{ symbol: string; side: "long" | "short"; notional: number; risk_usd: number }>,
-  livePositions: Array<{ symbol: string; side: "long" | "short"; size: number; mark_price?: number; entry_price?: number }>,
+  livePositions: Array<{ symbol: string; side: "long" | "short"; size: number; mark_price?: number; entry_price?: number; stop_loss?: number | null }>,
   store: MarketStore,
   s: Settings,
   equityUsdt: number
@@ -325,11 +333,17 @@ export function evaluatePortfolioRisk(
     if (!activeMap.has(k)) {
       const px = Number(p.mark_price || p.entry_price || 0);
       const notional = Math.max(0, p.size * px);
+      const slPx = Number(p.stop_loss || 0);
+      const minFrac = Math.max(10, s.min_sl_bp || 40) / 10000;
+      const riskFrac =
+        slPx > 0 && px > 0
+          ? Math.max(minFrac, Math.min(0.5, Math.abs(px - slPx) / px))
+          : Math.max(10, s.max_sl_bp || s.min_sl_bp || 100) / 10000;
       activeMap.set(k, {
         symbol: p.symbol.toUpperCase(),
         side: p.side,
         notional,
-        risk_usd: notional * (Math.max(10, s.min_sl_bp || 40) / 10000),
+        risk_usd: notional * riskFrac,
       });
     }
   }
@@ -518,7 +532,7 @@ export function evaluatePreTradePortfolioRisk(
   }
 
   const maxCorrRiskPct = Number(s.max_portfolio_corr_risk_pct ?? 0);
-  if (allowed && maxCorrRiskPct > 0 && eq > 0 && projDivPct > maxCorrRiskPct && before.exposures.length > 0) {
+  if (allowed && maxCorrRiskPct > 0 && eq > 0 && projDivPct > maxCorrRiskPct) {
     allowed = false;
     reason = `correlated portfolio stop risk ${projDivPct.toFixed(2)}% > cap ${maxCorrRiskPct.toFixed(2)}%`;
   }

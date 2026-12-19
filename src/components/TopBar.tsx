@@ -537,22 +537,11 @@ export function Alerts({ onRetry }: { onRetry?: () => void }) {
     const v = venueOf(ov.settings);
     if (!ov.kairos.configured) {
       a.push(
-        ov.kairos.provider === "apple" ? (
           <div key="k" className="alert">
-            <b>Apple Intelligence unavailable.</b> {ov.settings?.models?.apple?.reason || "Requires macOS 26+ with Apple Intelligence enabled."}
-            <a href="#" onClick={keys}>Model setup</a>
+            <b>{ov.kairos.label || "AI Provider"} not configured.</b>{" "}
+            {ov.settings?.models?.[ov.kairos.provider]?.reason || "Market data is live; configure a verified provider in Keys & Providers to enable forecasts."}
+            <a href="#" onClick={keys}>Provider setup</a>
           </div>
-        ) : ov.kairos.provider === "gemini" ? (
-          <div key="k" className="alert">
-            <b>Gemini key not configured.</b> Market data is live; configure GEMINI_API_KEY in Keys or Secrets to enable forecasts.
-            <a href="#" onClick={keys}>Add key</a>
-          </div>
-        ) : (
-          <div key="k" className="alert">
-            <b>{ov.kairos.label || "Model"} not configured.</b> Market data is live; no decisions are made yet.
-            <a href="#" onClick={keys}>Configure</a>
-          </div>
-        )
       );
     }
     if (ov.kairos.last_error) a.push(<div key="ke" className="alert crit"><b>{ov.kairos.label || "Model"} error.</b> {ov.kairos.last_error}</div>);
@@ -647,7 +636,7 @@ export function StatusLine() {
         onClick={() => setState({ modal: { kind: "keys" } })}
         data-tip="AI model status & hourly request budget. Click to configure Keys or switch model."
       >
-        <Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : k.provider === "apple" ? "unavailable" : "no key"}</b> {k.requests_last_hour}/{k.budget_per_hour}/h
+        <Dot c={!k.configured ? "warn" : k.last_error ? "bad" : "ok"} />{k.label || "Model"} <b>{k.configured ? (k.last_error ? "error" : "ready") : "unconfigured"}</b> {k.requests_last_hour}/{k.budget_per_hour}/h
       </button>
       <button
         type="button"

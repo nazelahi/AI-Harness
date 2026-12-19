@@ -1,11 +1,14 @@
 export type NeuralCoreStage =
   | "MARKET_DATA"
   | "FEATURE_ENGINE"
+  | "AI_PRIMARY"
+  | "AI_SECONDARY"
   | "AI_GEMINI"
   | "AI_APPLE"
   | "AI_CONSENSUS"
   | "FORECAST_INTEGRITY"
   | "QUANT_ANALYSIS"
+  | "STRATEGY_SELECTION"
   | "RISK_AUTHORIZATION"
   | "FINAL_DECISION"
   | "EXECUTION";
@@ -71,6 +74,24 @@ export interface NeuralCoreDecisionSummary {
   events: NeuralCoreEvent[];
 }
 
+export interface NeuralCoreDynamicProviderInfo {
+  providerId: string;
+  providerName: string;
+  modelId: string | null;
+  configurationStatus: "NOT_CONFIGURED" | "CONFIGURED" | "ERROR";
+  runtimeHealth: string;
+  configured: boolean;
+  available: boolean;
+  verified: boolean;
+  active: boolean;
+  consensusParticipation: "primary" | "secondary" | "approved" | "standby" | "excluded";
+  operatingMode: string;
+  lastSuccessfulInferenceAt: number | null;
+  latencyMs: number | null;
+  lastError: string | null;
+  reason: string | null;
+}
+
 export interface NeuralCoreProviderAvailability {
   gemini: {
     configured: boolean;
@@ -78,6 +99,11 @@ export interface NeuralCoreProviderAvailability {
     active: boolean;
     label: string;
     reason: string | null;
+    runtimeHealth?: string;
+    modelId?: string | null;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
   };
   apple: {
     configured: boolean;
@@ -85,8 +111,43 @@ export interface NeuralCoreProviderAvailability {
     active: boolean;
     label: string;
     reason: string | null;
+    runtimeHealth?: string;
+    modelId?: string | null;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
   };
+  primary?: NeuralCoreDynamicProviderInfo;
+  secondary?: {
+    provider: string;
+    mode: string;
+    configured: boolean;
+    available: boolean;
+    active: boolean;
+    label: string;
+    model: string | null;
+    reason: string | null;
+    configurationStatus?: string;
+    runtimeHealth?: string;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
+    consensusParticipation?: string;
+    operatingMode?: string;
+  };
+  allProviders?: NeuralCoreDynamicProviderInfo[];
+  requiredProviders?: string[];
+  approvedProviders?: string[];
+  minProviders?: number;
   consensusEnabled: boolean;
+  operatingMode?: "DUAL_PROVIDER_REQUIRED" | "ADAPTIVE_PROVIDER" | "SINGLE_PROVIDER";
+  consensusMode?:
+    | "DUAL_PROVIDER_REQUIRED"
+    | "ADAPTIVE_PROVIDER"
+    | "SINGLE_PROVIDER"
+    | "SINGLE_PROVIDER_FALLBACK"
+    | "CONSENSUS_DISABLED";
+  singleProviderFallbackEnabled?: boolean;
   consensusNote: string;
 }
 
@@ -296,6 +357,8 @@ export function applyNeuralCoreEvent(
   if (
     (normalized.stage === "AI_GEMINI" ||
       normalized.stage === "AI_APPLE" ||
+      normalized.stage === "AI_PRIMARY" ||
+      normalized.stage === "AI_SECONDARY" ||
       normalized.stage === "AI_CONSENSUS") &&
     normalized.confidence != null
   ) {
@@ -312,7 +375,11 @@ export function applyNeuralCoreEvent(
     if (Number.isInteger(pid) && pid > 0) base.persistedDecisionId = pid;
   } else if (
     normalized.eventType === "failed" &&
-    (normalized.stage === "AI_GEMINI" || normalized.stage === "AI_APPLE" || normalized.stage === "MARKET_DATA") &&
+    (normalized.stage === "AI_GEMINI" ||
+      normalized.stage === "AI_APPLE" ||
+      normalized.stage === "AI_PRIMARY" ||
+      normalized.stage === "AI_SECONDARY" ||
+      normalized.stage === "MARKET_DATA") &&
     !base.completedAt
   ) {
     base.finalStatus = "failed";
@@ -420,7 +487,14 @@ export function summarizeNeuralEvents(events: NeuralCoreEvent[] = []): NeuralCor
     s.updatedAt = Math.max(s.updatedAt, ev.timestamp);
     if (ev.integrityState) s.integrityState = ev.integrityState;
     if (ev.stage === "QUANT_ANALYSIS" && ev.expectedValue != null) s.netEvR = ev.expectedValue;
-    if ((ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_CONSENSUS") && ev.confidence != null) {
+    if (
+      (ev.stage === "AI_GEMINI" ||
+        ev.stage === "AI_APPLE" ||
+        ev.stage === "AI_PRIMARY" ||
+        ev.stage === "AI_SECONDARY" ||
+        ev.stage === "AI_CONSENSUS") &&
+      ev.confidence != null
+    ) {
       s.confidence = ev.confidence;
     }
     if (ev.stage === "FINAL_DECISION") {
@@ -434,7 +508,11 @@ export function summarizeNeuralEvents(events: NeuralCoreEvent[] = []): NeuralCor
       if (Number.isInteger(pid) && pid > 0) s.persistedDecisionId = pid;
     } else if (
       ev.eventType === "failed" &&
-      (ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "MARKET_DATA") &&
+      (ev.stage === "AI_GEMINI" ||
+        ev.stage === "AI_APPLE" ||
+        ev.stage === "AI_PRIMARY" ||
+        ev.stage === "AI_SECONDARY" ||
+        ev.stage === "MARKET_DATA") &&
       !s.completedAt
     ) {
       s.finalStatus = "failed";
@@ -457,7 +535,15 @@ export interface NeuralCoreExplanationView extends PersistedInspectorView {
   pBigMoveBase: number | null;
   expectedMoveInD: number | null;
   strategyId: string | null;
+  strategyVersion: string | null;
   strategyName: string | null;
+  strategyFamily: string | null;
+  strategySelectionStatus: string | null;
+  strategyRegime: string | null;
+  strategyScore: number | null;
+  strategyExpectedValueR: number | null;
+  strategyReasons: string[];
+  strategyCandidates: Array<Record<string, any>>;
   strategySelectionReason: string | null;
   sideSource: string | null;
   modelSide: string | null;
@@ -581,7 +667,15 @@ export function buildExplanationView(d: any, events: NeuralCoreEvent[] = []): Ne
     pBigMoveBase: numOrNull(dj.p_big_move_base),
     expectedMoveInD: numOrNull(dj.expected_move_in_d),
     strategyId: dj.strategy_id ? String(dj.strategy_id) : null,
+    strategyVersion: dj.strategy_version ? String(dj.strategy_version) : null,
     strategyName: dj.strategy_name ? String(dj.strategy_name) : null,
+    strategyFamily: dj.strategy_family ? String(dj.strategy_family) : null,
+    strategySelectionStatus: dj.strategy_selection_status ? String(dj.strategy_selection_status) : null,
+    strategyRegime: dj.strategy_regime ? String(dj.strategy_regime) : null,
+    strategyScore: numOrNull(dj.strategy_score),
+    strategyExpectedValueR: numOrNull(dj.strategy_expected_value_r),
+    strategyReasons: stringList(dj.strategy_reasons),
+    strategyCandidates: Array.isArray(dj.strategy_candidates) ? dj.strategy_candidates : [],
     strategySelectionReason: dj.strategy_selection_reason ? String(dj.strategy_selection_reason) : null,
     sideSource: dj.side_source ? String(dj.side_source) : null,
     modelSide: dj.model_side ? String(dj.model_side) : null,
@@ -625,15 +719,26 @@ export function deriveEdgeActive(
   return "idle";
 }
 
-export function formatStageShortLabel(stage: NeuralCoreStage): string {
+export function formatStageShortLabel(
+  stage: NeuralCoreStage,
+  providers?: NeuralCoreProviderAvailability | null
+): string {
   switch (stage) {
     case "MARKET_DATA": return "Market Data";
     case "FEATURE_ENGINE": return "Feature Engine";
-    case "AI_GEMINI": return "Gemini AI";
-    case "AI_APPLE": return "Apple Intel";
+    case "AI_PRIMARY":
+    case "AI_GEMINI":
+      return providers?.primary?.providerName || providers?.gemini?.label || "Primary AI";
+    case "AI_SECONDARY":
+    case "AI_APPLE":
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) {
+        return "Secondary (Off)";
+      }
+      return providers?.secondary?.label || providers?.apple?.label || "Secondary AI";
     case "AI_CONSENSUS": return "Consensus";
     case "FORECAST_INTEGRITY": return "Integrity";
     case "QUANT_ANALYSIS": return "Quant EV";
+    case "STRATEGY_SELECTION": return "Strategy";
     case "RISK_AUTHORIZATION": return "Risk Gate";
     case "FINAL_DECISION": return "Signal";
     case "EXECUTION": return "Execution";

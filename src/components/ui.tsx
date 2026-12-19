@@ -130,7 +130,7 @@ export function Seg<T extends string>({ options, value, onChange, label, disable
 /** Logo of the forecasting model provider (Gemini). */
 export function ModelLogo({ provider, size = 16 }: { provider: string; size?: number }) {
   const p = String(provider || "").toLowerCase();
-  if (p === "apple") {
+  if (p === "apple" || p === "apple_bridge") {
     return <Apple className="model-logo apple" size={size} strokeWidth={1.7} aria-hidden="true" />;
   }
   if (p === "gemini") {
@@ -141,6 +141,17 @@ export function ModelLogo({ provider, size = 16 }: { provider: string; size?: nu
           fill="#2dd4bf"
         />
       </svg>
+    );
+  }
+  if (p === "openai_compatible") {
+    return (
+      <span
+        className="coin coin-mono"
+        style={{ width: size, height: size, fontSize: Math.max(9, size * 0.42) }}
+        aria-hidden="true"
+      >
+        AI
+      </span>
     );
   }
   return <span className="coin coin-mono" style={{ width: size, height: size, fontSize: size * 0.5 }} aria-hidden="true">{p.slice(0, 1).toUpperCase() || "G"}</span>;

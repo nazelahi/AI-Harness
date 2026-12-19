@@ -29,14 +29,14 @@ export interface StrategyRecord {
 export interface StrategyHealthSnapshot {
   netExpectancyR: number | null;
   sampleSize: number;
-  drawdownPct: number;
+  drawdownPct: number | null;
   brierScore: number | null;
   ece: number | null;
   slippageDeviationBp: number | null;
   feeDeviationBp: number | null;
-  dataQualityScore: number; // 0..1
-  coveragePct: number; // 0..100
-  reconciliationFailures: number;
+  dataQualityScore: number | null; // 0..1, null when unmeasured
+  coveragePct: number | null; // 0..100, null when unmeasured
+  reconciliationFailures: number | null;
 }
 
 export interface StrategyHealthThresholds {
@@ -124,16 +124,23 @@ export function evaluateStrategyHealth(
   suspendNewEntries: boolean;
   preserveProtectiveExits: true;
   reasons: string[];
+  unknownMetrics?: string[];
 } {
   const reasons: string[] = [];
+  const unknownMetrics: string[] = [];
   let degrade = false;
   let suspend = false;
 
-  if (snap.reconciliationFailures >= thresholds.maxReconciliationFailures) {
+  if (snap.reconciliationFailures == null) {
+    unknownMetrics.push("reconciliationFailures");
+  } else if (snap.reconciliationFailures >= thresholds.maxReconciliationFailures) {
     suspend = true;
     reasons.push(`reconciliation failures ${snap.reconciliationFailures} >= ${thresholds.maxReconciliationFailures}`);
   }
-  if (snap.drawdownPct >= thresholds.suspendDrawdownPct) {
+
+  if (snap.drawdownPct == null) {
+    unknownMetrics.push("drawdownPct");
+  } else if (snap.drawdownPct >= thresholds.suspendDrawdownPct) {
     suspend = true;
     reasons.push(`drawdown ${snap.drawdownPct.toFixed(2)}% >= suspend limit ${thresholds.suspendDrawdownPct}%`);
   } else if (snap.drawdownPct >= thresholds.warnDrawdownPct) {
@@ -141,7 +148,9 @@ export function evaluateStrategyHealth(
     reasons.push(`drawdown ${snap.drawdownPct.toFixed(2)}% >= warn limit ${thresholds.warnDrawdownPct}%`);
   }
 
-  if (snap.sampleSize >= thresholds.minSamples && snap.netExpectancyR != null) {
+  if (snap.netExpectancyR == null) {
+    unknownMetrics.push("netExpectancyR");
+  } else if (snap.sampleSize >= thresholds.minSamples) {
     if (snap.netExpectancyR < thresholds.suspendExpectancyR) {
       suspend = true;
       reasons.push(`net expectancy ${snap.netExpectancyR}R < ${thresholds.suspendExpectancyR}R`);
@@ -151,37 +160,62 @@ export function evaluateStrategyHealth(
     }
   }
 
-  if (snap.brierScore != null && snap.brierScore > thresholds.maxBrier) {
+  if (snap.brierScore == null) {
+    unknownMetrics.push("brierScore");
+  } else if (snap.brierScore > thresholds.maxBrier) {
     degrade = true;
     reasons.push(`Brier score ${snap.brierScore} > ${thresholds.maxBrier}`);
   }
-  if (snap.ece != null && snap.ece > thresholds.maxEce) {
+
+  if (snap.ece == null) {
+    unknownMetrics.push("ece");
+  } else if (snap.ece > thresholds.maxEce) {
     degrade = true;
     reasons.push(`ECE ${snap.ece} > ${thresholds.maxEce}`);
   }
-  if (snap.slippageDeviationBp != null && snap.slippageDeviationBp > thresholds.maxSlippageDeviationBp) {
+
+  if (snap.slippageDeviationBp == null) {
+    unknownMetrics.push("slippageDeviationBp");
+  } else if (snap.slippageDeviationBp > thresholds.maxSlippageDeviationBp) {
     degrade = true;
     reasons.push(`slippage deviation ${snap.slippageDeviationBp}bp > ${thresholds.maxSlippageDeviationBp}bp`);
   }
-  if (snap.feeDeviationBp != null && snap.feeDeviationBp > thresholds.maxFeeDeviationBp) {
+
+  if (snap.feeDeviationBp == null) {
+    unknownMetrics.push("feeDeviationBp");
+  } else if (snap.feeDeviationBp > thresholds.maxFeeDeviationBp) {
     degrade = true;
     reasons.push(`fee deviation ${snap.feeDeviationBp}bp > ${thresholds.maxFeeDeviationBp}bp`);
   }
-  if (snap.dataQualityScore < thresholds.minDataQualityScore) {
+
+  if (snap.dataQualityScore == null) {
+    unknownMetrics.push("dataQualityScore");
+  } else if (snap.dataQualityScore < thresholds.minDataQualityScore) {
     degrade = true;
     reasons.push(`data quality ${snap.dataQualityScore.toFixed(2)} < ${thresholds.minDataQualityScore}`);
   }
-  if (snap.coveragePct < thresholds.minCoveragePct) {
+
+  if (snap.coveragePct == null) {
+    unknownMetrics.push("coveragePct");
+  } else if (snap.coveragePct < thresholds.minCoveragePct) {
     degrade = true;
     reasons.push(`coverage ${snap.coveragePct.toFixed(1)}% < ${thresholds.minCoveragePct}%`);
   }
 
   const status = suspend ? "SUSPENDED" : degrade ? "DEGRADED" : "HEALTHY";
+  const finalReasons = reasons.length
+    ? reasons
+    : snap.sampleSize < thresholds.minSamples
+      ? [`insufficient completed trade samples (${snap.sampleSize}/${thresholds.minSamples}) — no automatic degradation`]
+      : unknownMetrics.length
+        ? [`measured strategy health checks nominal (unmeasured: ${unknownMetrics.join(", ")})`]
+        : ["all strategy health checks nominal"];
   return {
     status,
     suspendNewEntries: suspend || degrade,
     preserveProtectiveExits: true,
-    reasons: reasons.length ? reasons : ["all strategy health checks nominal"],
+    reasons: finalReasons,
+    unknownMetrics,
   };
 }
 

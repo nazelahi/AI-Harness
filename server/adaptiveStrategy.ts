@@ -3,6 +3,7 @@ import type { Settings } from "./config.ts";
 import type { RegimeDetectionResult } from "./regime.ts";
 import {
   StrategyRegistry,
+  canPromoteStrategy,
   type PromotionEvidence,
   type StrategyHealthSnapshot,
   type StrategyLifecycleState,
@@ -145,6 +146,23 @@ export const DEFAULT_STRATEGY_PROFILES: Array<{
       description: "Half-size defensive profile requiring stronger EV edge during turbulent or extreme-vol regimes.",
     },
   },
+  {
+    strategy_id: "order-flow-imbalance-v1",
+    version: "1.0.0",
+    name: "Order-Flow Imbalance",
+    lifecycle_state: "EXPERIMENTAL",
+    params: {
+      preferred_regimes: ["trend_up/*", "trend_down/*", "squeeze/*", "range/*"],
+      avoid_regimes: ["chop_turbulent/extreme_vol"],
+      direction_source_pref: "flow",
+      sl_sigma_mult: 0.95,
+      reward_risk: 1.4,
+      min_edge_r: 0.16,
+      risk_scale: 0.75,
+      require_big_move: false,
+      description: "Microstructure order-flow strategy requiring live CVD, top-5 book imbalance, OI, and funding feeds.",
+    },
+  },
 ];
 
 function matchRegimePattern(regime: string, patterns: string[]): "exact" | "prefix" | "none" {
@@ -242,11 +260,14 @@ export class AdaptiveStrategyManager {
     }
     const mem = this.memoryFallback.get(strategyId);
     if (!this.registry.get(strategyId) && mem) {
-      // Headless memory fallback when DB unavailable
+      // Headless memory fallback when DB unavailable — STILL enforce lifecycle promotion gates!
+      const gate = canPromoteStrategy(mem, target, evidence);
+      if (!gate.ok) return { ok: false, reason: gate.reason, record: mem };
       mem.lifecycle_state = target;
-      mem.suspended_reason = target === "SUSPENDED" || target === "DEGRADED" ? (evidence.notes || target) : null;
+      mem.suspended_reason = target === "SUSPENDED" || target === "DEGRADED" ? gate.reason : null;
+      mem.validation_history.push({ ts: Date.now() / 1000, stage: target, summary: gate.reason });
       mem.updated_at = Date.now() / 1000;
-      return { ok: true, reason: evidence.notes || `transitioned to ${target}`, record: mem };
+      return { ok: true, reason: gate.reason, record: mem };
     }
     return res;
   }
@@ -460,16 +481,38 @@ export class AdaptiveStrategyManager {
       }
     }
 
+    const computeEce = (pairs: Array<{ p: number; y: number }>, bins = 5): number | null => {
+      if (pairs.length < 10) return null;
+      let total = 0;
+      for (let b = 0; b < bins; b++) {
+        const lo = b / bins;
+        const hi = (b + 1) / bins;
+        const slice = pairs.filter((pt) => pt.p >= lo && (b === bins - 1 ? pt.p <= hi : pt.p < hi));
+        if (!slice.length) continue;
+        const avgP = slice.reduce((acc, pt) => acc + pt.p, 0) / slice.length;
+        const avgY = slice.reduce((acc, pt) => acc + pt.y, 0) / slice.length;
+        total += (slice.length / pairs.length) * Math.abs(avgP - avgY);
+      }
+      return Math.round(total * 10000) / 10000;
+    };
+
     for (const def of defs) {
-      const stratTrades = closedAll.filter(
-        (t) => (t.strategy_id || "trend-momentum-v1") === def.strategy_id
-      );
+      // Strict originating-strategy attribution: do NOT silently reassign unattributed legacy trades
+      // to a different strategy when evaluating live strategy health.
+      const stratTrades = closedAll.filter((t) => {
+        const rawSid = (t as any).strategy_id;
+        return typeof rawSid === "string" && rawSid.trim() === def.strategy_id;
+      });
 
       let wins = 0;
       let sumR = 0;
       let countR = 0;
       let netPnl = 0;
       const rSeries: number[] = [];
+      const slipDevs: number[] = [];
+      const feeDevs: number[] = [];
+      let reconFailures = 0;
+      let reconciledKnown = 0;
 
       for (const t of stratTrades) {
         const fin = computeTradeFinancials(t);
@@ -480,15 +523,29 @@ export class AdaptiveStrategyManager {
           sumR += fin.net_r_multiple;
           countR++;
         }
+        const entrySlip = (t as any).entry_slip_bp;
+        if (typeof entrySlip === "number" && Number.isFinite(entrySlip)) {
+          slipDevs.push(Math.abs(entrySlip));
+        }
+        const notional = Number((t as any).notional || 0);
+        const estComm = Number((t as any).estimated_commission_usdt);
+        if (Number.isFinite(estComm) && notional > 0 && Number.isFinite(fin.commissions_usdt)) {
+          feeDevs.push(Math.abs(((fin.commissions_usdt - estComm) / notional) * 10000));
+        }
+        const reconFlag = (t as any).reconciled;
+        if (typeof reconFlag === "boolean") {
+          reconciledKnown++;
+          if (!reconFlag) reconFailures++;
+        }
       }
 
       const expR = countR > 0 ? Math.round((sumR / countR) * 1000) / 1000 : null;
-      let sharpe = 0;
+      let sharpe: number | null = null;
       if (rSeries.length >= 3 && expR != null) {
         const sd = Math.sqrt(
           rSeries.reduce((a, b) => a + (b - expR) * (b - expR), 0) / (rSeries.length - 1)
         );
-        sharpe = sd > 1e-6 ? (expR / sd) * Math.sqrt(Math.min(252, rSeries.length)) : 0;
+        sharpe = sd > 1e-6 ? Math.round(((expR / sd) * Math.sqrt(Math.min(252, rSeries.length))) * 100) / 100 : 0;
       }
 
       let peak = 0;
@@ -501,34 +558,56 @@ export class AdaptiveStrategyManager {
         const dd = peak - cum;
         if (dd > maxDdAbs) maxDdAbs = dd;
       }
-      const maxDdPct = peak > 0 ? Math.min(100, (maxDdAbs / Math.max(100, peak)) * 100) : 0;
+      // Drawdown is only meaningful when there is at least one closed trade
+      const maxDdPct: number | null =
+        stratTrades.length > 0
+          ? Math.round((peak > 0 ? Math.min(100, (maxDdAbs / Math.max(100, peak)) * 100) : Math.min(100, (maxDdAbs / 100) * 100)) * 100) / 100
+          : null;
 
-      const stratDecs = allDecisions.filter(
-        (d) => ((d.decision_json?.strategy_id as string | undefined) || "trend-momentum-v1") === def.strategy_id
-      );
+      const stratDecs = allDecisions.filter((d) => {
+        const rawSid = d.decision_json?.strategy_id;
+        return typeof rawSid === "string" && rawSid.trim() === def.strategy_id;
+      });
 
       let brierScore: number | null = null;
-      const scored = stratDecs.filter((d) => d.label_json?.direction != null && d.parsed_json?.direction?.p != null);
-      if (scored.length >= 5) {
-        const bSum = scored.reduce((acc, d) => {
-          const p = Number(d.decision_json?.p_up ?? d.parsed_json.direction.p);
-          const y = d.label_json.direction ? 1 : 0;
-          return acc + (p - y) * (p - y);
-        }, 0);
-        brierScore = Math.round((bSum / scored.length) * 10000) / 10000;
+      const probPairs: Array<{ p: number; y: number }> = [];
+      const scored = stratDecs.filter((d) => d.label_json?.direction != null && (d.decision_json?.p_up != null || d.parsed_json?.direction?.p != null));
+      for (const d of scored) {
+        const p = Number(d.decision_json?.p_up ?? d.parsed_json?.direction?.p);
+        if (Number.isFinite(p)) {
+          probPairs.push({ p: Math.max(0, Math.min(1, p)), y: d.label_json.direction ? 1 : 0 });
+        }
       }
+      if (probPairs.length >= 5) {
+        const bSum = probPairs.reduce((acc, pt) => acc + (pt.p - pt.y) * (pt.p - pt.y), 0);
+        brierScore = Math.round((bSum / probPairs.length) * 10000) / 10000;
+      }
+      const ece = computeEce(probPairs);
+
+      const slippageDeviationBp =
+        slipDevs.length > 0 ? Math.round((slipDevs.reduce((a, b) => a + b, 0) / slipDevs.length) * 100) / 100 : null;
+      const feeDeviationBp =
+        feeDevs.length > 0 ? Math.round((feeDevs.reduce((a, b) => a + b, 0) / feeDevs.length) * 100) / 100 : null;
+      const dataQualityScore: number | null =
+        stratDecs.length > 0
+          ? Math.round((stratDecs.filter((d) => d.decision_json?.data_sufficient !== false).length / stratDecs.length) * 1000) / 1000
+          : null;
+      const coveragePct: number | null =
+        stratDecs.length > 0
+          ? Math.round((stratDecs.filter((d) => d.label_json != null).length / stratDecs.length) * 1000) / 10
+          : null;
 
       const healthSnap: StrategyHealthSnapshot = {
         netExpectancyR: expR,
         sampleSize: stratTrades.length,
-        drawdownPct: Math.round(maxDdPct * 100) / 100,
+        drawdownPct: maxDdPct,
         brierScore,
-        ece: null,
-        slippageDeviationBp: null,
-        feeDeviationBp: null,
-        dataQualityScore: 1.0,
-        coveragePct: 100,
-        reconciliationFailures: 0,
+        ece,
+        slippageDeviationBp,
+        feeDeviationBp,
+        dataQualityScore,
+        coveragePct,
+        reconciliationFailures: reconciledKnown > 0 ? reconFailures : null,
       };
 
       const persistedEval =
@@ -580,11 +659,21 @@ export class AdaptiveStrategyManager {
       if (opts.persist !== false) {
         refreshed.performance_summary = {
           total_trades: stratTrades.length,
-          win_rate: stratTrades.length > 0 ? Math.round((wins / stratTrades.length) * 1000) / 1000 : 0,
-          expectancy_r: expR ?? 0,
-          sharpe: Math.round(sharpe * 100) / 100,
-          net_pnl_usdt: Math.round(netPnl * 100) / 100,
-          max_drawdown_pct: Math.round(maxDdPct * 100) / 100,
+          win_rate: stratTrades.length > 0 ? Math.round((wins / stratTrades.length) * 1000) / 1000 : null,
+          expectancy_r: expR,
+          sharpe,
+          net_pnl_usdt: stratTrades.length > 0 ? Math.round(netPnl * 100) / 100 : null,
+          max_drawdown_pct: maxDdPct,
+          brier_score: brierScore,
+          ece,
+          slippage_deviation_bp: slippageDeviationBp,
+          fee_deviation_bp: feeDeviationBp,
+          data_quality_score: dataQualityScore,
+          coverage_pct: coveragePct,
+          reconciliation_failures: reconciledKnown > 0 ? reconFailures : null,
+          health_status: persistedEval.status,
+          health_evaluated_at: now,
+          unmeasured_metrics: (persistedEval as any).unknownMetrics || [],
         };
         if (obs.length >= 10) {
           const segReport = buildSegmentedValidationReport(obs, { nTrials: defs.length, minSamples: 10 });
@@ -593,7 +682,7 @@ export class AdaptiveStrategyManager {
             {
               ts: now,
               stage: refreshed.lifecycle_state,
-              summary: `n=${stratTrades.length} exp=${expR ?? 0}R sharpe=${refreshed.performance_summary.sharpe} OOS_PF=${segReport.portfolio.profitFactor ?? "n/a"}`,
+              summary: `n=${stratTrades.length} exp=${expR ?? "n/a"}R sharpe=${sharpe ?? "n/a"} OOS_PF=${segReport.portfolio.profitFactor ?? "n/a"}`,
             },
           ];
         }

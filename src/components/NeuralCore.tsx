@@ -47,7 +47,7 @@ type NodePos = {
   r: number;
 };
 
-const SVG_W = 1060;
+const SVG_W = 1164;
 const SVG_H = 140;
 const CORE_X = 372;
 const CORE_Y = 62;
@@ -60,9 +60,10 @@ const NODES: NodePos[] = [
   { stage: "AI_CONSENSUS", x: 444, y: 62, label: "Consensus", r: 15.5 },
   { stage: "FORECAST_INTEGRITY", x: 564, y: 62, label: "Integrity", r: 16 },
   { stage: "QUANT_ANALYSIS", x: 676, y: 62, label: "Quant EV", r: 16 },
-  { stage: "RISK_AUTHORIZATION", x: 786, y: 62, label: "Risk Gate", r: 15.5 },
-  { stage: "FINAL_DECISION", x: 894, y: 62, label: "Decision", r: 18 },
-  { stage: "EXECUTION", x: 1004, y: 62, label: "Execution", r: 16 },
+  { stage: "STRATEGY_SELECTION", x: 786, y: 62, label: "Strategy", r: 15.5 },
+  { stage: "RISK_AUTHORIZATION", x: 896, y: 62, label: "Risk Gate", r: 15.5 },
+  { stage: "FINAL_DECISION", x: 1004, y: 62, label: "Decision", r: 18 },
+  { stage: "EXECUTION", x: 1112, y: 62, label: "Execution", r: 16 },
 ];
 
 type EdgeDef = {
@@ -80,9 +81,10 @@ const EDGES: EdgeDef[] = [
   { id: "app-con", from: "AI_APPLE", to: "AI_CONSENSUS", d: "M 314.5 94 C 362 94, 392 71, 428.5 65" },
   { id: "con-int", from: "AI_CONSENSUS", to: "FORECAST_INTEGRITY", d: "M 459.5 62 C 492 62, 518 62, 548 62" },
   { id: "int-q", from: "FORECAST_INTEGRITY", to: "QUANT_ANALYSIS", d: "M 580 62 C 608 62, 632 62, 660 62" },
-  { id: "q-r", from: "QUANT_ANALYSIS", to: "RISK_AUTHORIZATION", d: "M 692 62 C 720 62, 744 62, 770.5 62" },
-  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", d: "M 801.5 62 C 828 62, 850 62, 876 62" },
-  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 912 62 C 940 62, 962 62, 988 62" },
+  { id: "q-st", from: "QUANT_ANALYSIS", to: "STRATEGY_SELECTION", d: "M 692 62 C 720 62, 744 62, 770.5 62" },
+  { id: "st-r", from: "STRATEGY_SELECTION", to: "RISK_AUTHORIZATION", d: "M 801.5 62 C 830 62, 854 62, 880.5 62" },
+  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", d: "M 911.5 62 C 938 62, 960 62, 986 62" },
+  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 1022 62 C 1048 62, 1070 62, 1096 62" },
 ];
 
 const STAGE_STATUS_OPTIONS: Array<{ value: NeuralCoreStatus; label: string }> = [
@@ -128,6 +130,69 @@ function toneHex(tone: ReturnType<typeof statusTone>): string {
   }
 }
 
+function compactProviderLabel(rawLabel: string | null | undefined, providerId?: string | null): string {
+  const txt = String(rawLabel || "").trim();
+  const id = String(providerId || "").toLowerCase();
+  if (!txt) {
+    if (id === "gemini") return "Gemini AI";
+    if (id === "openai_compatible") return "OpenAI-Compat";
+    if (id === "apple_bridge") return "Apple Bridge";
+    if (id === "apple") return "Apple Intel";
+    return "AI Provider";
+  }
+  if (/ollama/i.test(txt)) return "Ollama";
+  if (/lm studio/i.test(txt)) return "LM Studio";
+  if (/openai-compatible/i.test(txt)) return "OpenAI-Compat";
+  if (/bridge/i.test(txt)) return "Apple Bridge";
+  if (/apple intelligence/i.test(txt)) return "Apple Intel";
+  if (/gemini/i.test(txt)) return "Gemini AI";
+  return txt.length > 14 ? txt.slice(0, 13) + "…" : txt;
+}
+
+function getDynamicNodeLabel(
+  node: NodePos,
+  providers: NeuralCoreProviderAvailability | null
+): string {
+  if (node.stage === "AI_GEMINI" || node.stage === "AI_PRIMARY") {
+    return compactProviderLabel(
+      providers?.primary?.providerName || providers?.gemini?.label,
+      providers?.primary?.providerId || "gemini"
+    );
+  }
+  if (node.stage === "AI_APPLE" || node.stage === "AI_SECONDARY") {
+    if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) {
+      return "Single Mode";
+    }
+    return compactProviderLabel(
+      providers?.secondary?.label || providers?.apple?.label,
+      providers?.secondary?.provider || "apple"
+    );
+  }
+  return node.label;
+}
+
+function healthToneClass(state: string | undefined | null): string {
+  switch (state) {
+    case "AVAILABLE":
+      return "up";
+    case "CONFIGURED":
+    case "INITIALIZING":
+    case "NOT_VERIFIED":
+    case "DEGRADED":
+      return "amb";
+    case "UNAVAILABLE":
+    case "PERMISSION_DENIED":
+    case "ERROR":
+      return "dn";
+    default:
+      return "muted";
+  }
+}
+
+function isOfflineHealth(state: string | undefined | null): boolean {
+  return state === "NOT_CONFIGURED" || state === "UNAVAILABLE" || state === "PERMISSION_DENIED" || state === "ERROR";
+}
+
 function resolveStageStatus(
   stage: NeuralCoreStage,
   summary: NeuralCoreDecisionSummary | null,
@@ -135,16 +200,31 @@ function resolveStageStatus(
   askingThis: boolean
 ): NeuralCoreStatus {
   const ev = summary?.stages[stage];
-  if (stage === "AI_GEMINI") {
-    if (askingThis && providers?.gemini?.active && ev?.status !== "completed" && ev?.status !== "failed") return "processing";
+  if (stage === "AI_GEMINI" || stage === "AI_PRIMARY") {
+    const p1 = providers?.primary;
+    const active = p1 ? p1.active : providers?.gemini?.active;
+    if (askingThis && active && ev?.status !== "completed" && ev?.status !== "failed") return "processing";
     if (ev) return ev.status;
-    if (providers && !providers.gemini.available) return "unavailable";
+    if (providers) {
+      const rh = p1?.runtimeHealth || providers.gemini.runtimeHealth || (providers.gemini.available ? "AVAILABLE" : providers.gemini.configured ? "CONFIGURED" : "NOT_CONFIGURED");
+      if (isOfflineHealth(rh)) return "unavailable";
+      return "waiting";
+    }
     return "waiting";
   }
-  if (stage === "AI_APPLE") {
-    if (askingThis && providers?.apple?.active && ev?.status !== "completed" && ev?.status !== "failed") return "processing";
+  if (stage === "AI_APPLE" || stage === "AI_SECONDARY") {
     if (ev) return ev.status;
-    if (providers && !providers.apple.available) return "unavailable";
+    if (providers && (providers.operatingMode === "SINGLE_PROVIDER" || !providers.consensusEnabled)) {
+      return "not_executed";
+    }
+    const sec = providers?.secondary;
+    const active = sec ? sec.active : providers?.apple?.active;
+    if (askingThis && active) return "processing";
+    if (providers) {
+      const rh = sec?.runtimeHealth || providers.apple.runtimeHealth || (sec?.available || providers.apple.available ? "AVAILABLE" : (sec?.configured || providers.apple.configured) ? "CONFIGURED" : "NOT_CONFIGURED");
+      if (isOfflineHealth(rh)) return "unavailable";
+      return "waiting";
+    }
     return "waiting";
   }
   if (stage === "AI_CONSENSUS") {
@@ -160,17 +240,39 @@ function awaitingStageMessage(
   status: NeuralCoreStatus,
   providers: NeuralCoreProviderAvailability | null
 ): string {
-  if (stage === "AI_APPLE") {
-    return providers?.apple.available ? "Not reached in this cycle yet." : providers?.apple.reason || "Unavailable on this platform.";
+  if (stage === "AI_APPLE" || stage === "AI_SECONDARY") {
+    if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) {
+      return "Single-provider operating mode active; no secondary provider required.";
+    }
+    const sec = providers?.secondary;
+    const label = sec?.label || providers?.apple.label || "Secondary AI";
+    if (sec?.available || (!sec && providers?.apple.available)) {
+      return `Awaiting next ${label} cycle.`;
+    }
+    if (sec?.runtimeHealth === "CONFIGURED") {
+      return `${label} is configured (${sec.model || "model set"}) — run Test Inference or wait for next cycle to verify.`;
+    }
+    return sec?.lastError || sec?.reason || providers?.apple.reason || `${label} unavailable.`;
   }
-  if (stage === "AI_GEMINI") {
-    return providers?.gemini.available ? "Not reached in this cycle yet." : providers?.gemini.reason || "GEMINI_API_KEY not configured.";
+  if (stage === "AI_GEMINI" || stage === "AI_PRIMARY") {
+    const p1 = providers?.primary;
+    const label = p1?.providerName || providers?.gemini.label || "Primary AI";
+    if (p1?.available || (!p1 && providers?.gemini.available)) {
+      return `Awaiting next ${label} cycle.`;
+    }
+    if (p1?.runtimeHealth === "CONFIGURED") {
+      return `${label} is configured (${p1.modelId || "default model"}) — run Test Inference or wait for next cycle to verify.`;
+    }
+    return p1?.lastError || p1?.reason || providers?.gemini.reason || `${label} not configured.`;
   }
   if (stage === "AI_CONSENSUS") {
     if (status === "not_executed") {
       return providers?.consensusNote || "Single-provider inference active; dual-provider consensus was not executed.";
     }
     return "Not reached in this cycle yet.";
+  }
+  if (stage === "STRATEGY_SELECTION") {
+    return "Awaiting deterministic Strategy Registry evaluation for this cycle.";
   }
   return "Awaiting live event for this stage.";
 }
@@ -222,6 +324,15 @@ function NodeIcon({ stage, color, status }: { stage: NeuralCoreStage; color: str
           <rect x="-4.5" y="0.5" width="2.2" height="4.5" rx="0.5" />
           <rect x="-1.1" y="-3" width="2.2" height="8" rx="0.5" />
           <rect x="2.3" y="-5.5" width="2.2" height="10.5" rx="0.5" />
+        </g>
+      );
+    case "STRATEGY_SELECTION":
+      return (
+        <g {...props}>
+          <circle cx="0" cy="-4.5" r="2" />
+          <circle cx="-4.2" cy="3.8" r="2" />
+          <circle cx="4.2" cy="3.8" r="2" />
+          <path d="M 0 -2.5 L -3.2 2.2 M 0 -2.5 L 3.2 2.2" />
         </g>
       );
     case "RISK_AUTHORIZATION":
@@ -433,14 +544,19 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             : tickerAge != null && tickerAge > 15
               ? "caution"
               : baseMarket;
+      const aiPrimary = resolveStageStatus("AI_GEMINI", activeSummary, providers, askingThis);
+      const aiSecondary = resolveStageStatus("AI_APPLE", activeSummary, providers, askingThis);
       return {
         MARKET_DATA: marketStatus,
         FEATURE_ENGINE: resolveStageStatus("FEATURE_ENGINE", activeSummary, providers, askingThis),
-        AI_GEMINI: resolveStageStatus("AI_GEMINI", activeSummary, providers, askingThis),
-        AI_APPLE: resolveStageStatus("AI_APPLE", activeSummary, providers, askingThis),
+        AI_PRIMARY: aiPrimary,
+        AI_SECONDARY: aiSecondary,
+        AI_GEMINI: aiPrimary,
+        AI_APPLE: aiSecondary,
         AI_CONSENSUS: resolveStageStatus("AI_CONSENSUS", activeSummary, providers, askingThis),
         FORECAST_INTEGRITY: resolveStageStatus("FORECAST_INTEGRITY", activeSummary, providers, askingThis),
         QUANT_ANALYSIS: resolveStageStatus("QUANT_ANALYSIS", activeSummary, providers, askingThis),
+        STRATEGY_SELECTION: resolveStageStatus("STRATEGY_SELECTION", activeSummary, providers, askingThis),
         RISK_AUTHORIZATION: resolveStageStatus("RISK_AUTHORIZATION", activeSummary, providers, askingThis),
         FINAL_DECISION: resolveStageStatus("FINAL_DECISION", activeSummary, providers, askingThis),
         EXECUTION: resolveStageStatus("EXECUTION", activeSummary, providers, askingThis),
@@ -472,20 +588,40 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       return reg ? String(reg).replace(/_/g, " ") : stageStatusDisplay(st);
     }
     if (stage === "AI_GEMINI") {
-      if (st === "unavailable") return "Not set";
+      const p1 = providers?.primary;
+      const rh = p1?.runtimeHealth || providers?.gemini?.runtimeHealth;
+      if (st === "unavailable") return rh === "NOT_CONFIGURED" ? "Not set" : rh || "Unavailable";
       if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
+      if (rh === "AVAILABLE") return p1?.latencyMs != null ? `${Math.round(p1.latencyMs)}ms` : "Available";
+      if (rh === "CONFIGURED") return "Configured";
+      if (rh === "NOT_VERIFIED") return "Not verified";
       return stageStatusDisplay(st);
     }
     if (stage === "AI_APPLE") {
-      if (st === "unavailable") return "Unavailable";
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Off (Single)";
+      const sec = providers?.secondary;
+      const rh = sec?.runtimeHealth || providers?.apple?.runtimeHealth;
+      if (st === "unavailable") return rh === "NOT_CONFIGURED" ? "Not set" : rh || "Unavailable";
       if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
+      if (rh === "AVAILABLE") return sec?.latencyMs != null ? `${Math.round(sec.latencyMs)}ms` : "Available";
+      if (rh === "CONFIGURED") return "Configured";
+      if (rh === "NOT_VERIFIED") return "Not verified";
       return stageStatusDisplay(st);
     }
     if (stage === "AI_CONSENSUS") return st === "not_executed" ? "Not run" : stageStatusDisplay(st);
     if (stage === "FORECAST_INTEGRITY") return ev?.integrityState || stageStatusDisplay(st);
     if (stage === "QUANT_ANALYSIS") return ev?.expectedValue != null ? (ev.expectedValue >= 0 ? "+" : "") + ev.expectedValue.toFixed(2) + "R" : stageStatusDisplay(st);
+    if (stage === "STRATEGY_SELECTION") {
+      const statusTxt = ev?.metadata?.selection_status ? String(ev.metadata.selection_status) : null;
+      const elig = ev?.metadata?.eligible_count;
+      const regN = ev?.metadata?.registered_count;
+      if (statusTxt === "SELECTED" && elig != null && regN != null) return `${elig}/${regN} elig`;
+      if (statusTxt === "NO_ELIGIBLE_STRATEGY") return "None elig";
+      if (statusTxt === "NO_COMPETITIVE_EDGE") return "No edge";
+      return stageStatusDisplay(st);
+    }
     if (stage === "FINAL_DECISION") return ev?.direction ? ev.direction : stageStatusDisplay(st);
     if (stage === "EXECUTION") {
       const ordStatus = ev?.metadata?.order_status || ev?.metadata?.mode;
@@ -527,7 +663,15 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const cycleMs = activeSummary
     ? (activeSummary.durationMs ?? (matchingLatestDec && isNum(matchingLatestDec.latency_ms) ? Math.round(Number(matchingLatestDec.latency_ms)) : null))
     : (matchingLatestDec && isNum(matchingLatestDec.latency_ms) ? Math.round(Number(matchingLatestDec.latency_ms)) : null);
-  const modeLabel = providers ? (providers.consensusEnabled ? "Consensus" : "Single") : null;
+  const modeLabel = providers
+    ? providers.operatingMode === "SINGLE_PROVIDER"
+      ? "SINGLE_PROVIDER"
+      : providers.operatingMode === "ADAPTIVE_PROVIDER"
+        ? "ADAPTIVE_PROVIDER"
+        : providers.consensusEnabled
+          ? "DUAL_PROVIDER_REQUIRED"
+          : "SINGLE_PROVIDER"
+    : null;
 
   const engineStatusLabel = !neural.connected && !socketConnected
     ? "Offline"
@@ -757,8 +901,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     const slowest = [...stageStats].filter((s) => s.avg != null).sort((a, b) => (b.avg as number) - (a.avg as number))[0] || null;
     const providerCounts: Record<string, number> = {};
     for (const e of events) {
-      if ((e.stage === "AI_GEMINI" || e.stage === "AI_APPLE") && e.eventType === "completed") {
-        const p = (e.provider || (e.stage === "AI_GEMINI" ? "gemini" : "apple")).toLowerCase();
+      if ((e.stage === "AI_GEMINI" || e.stage === "AI_APPLE" || e.stage === "AI_PRIMARY" || e.stage === "AI_SECONDARY") && e.eventType === "completed") {
+        const p = (e.provider || (e.stage === "AI_GEMINI" || e.stage === "AI_PRIMARY" ? "gemini" : "secondary")).toLowerCase();
         providerCounts[p] = (providerCounts[p] || 0) + 1;
       }
     }
@@ -1249,7 +1393,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         )}
                         <NodeIcon stage={n.stage} color={isUnavailable ? "var(--faint)" : color} status={st} />
                         <text y={n.r + 11.5} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
-                          {n.label}
+                          {getDynamicNodeLabel(n, providers)}
                         </text>
                         <text y={n.r + 22} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.4" fontFamily="var(--mono)">
                           {nodeSub(n.stage).slice(0, 15)}
@@ -1259,13 +1403,61 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   })}
                 </svg>
 
+                {/* Dynamic AI Provider Stage Bar (truthful runtime health, model, latency, error, mode) */}
+                {providers && (
+                  <div className="nc-prov-bar" aria-label="Configured AI providers and runtime health">
+                    <span className="nc-prov-mode mono" title={providers.consensusNote || ""}>
+                      {providers.operatingMode || (providers.consensusEnabled ? "DUAL_PROVIDER_REQUIRED" : "SINGLE_PROVIDER")}
+                    </span>
+                    {(providers.allProviders && providers.allProviders.length > 0
+                      ? providers.allProviders.filter(
+                          (p) =>
+                            p.consensusParticipation === "primary" ||
+                            p.consensusParticipation === "secondary" ||
+                            p.configured ||
+                            p.consensusParticipation === "approved"
+                        )
+                      : []
+                    ).map((p) => (
+                      <span
+                        key={p.providerId}
+                        className="nc-prov-item mono"
+                        title={[
+                          `${p.providerName} (${p.providerId})`,
+                          p.modelId ? `Model: ${p.modelId}` : "",
+                          `Config: ${p.configurationStatus}`,
+                          `Health: ${p.runtimeHealth}`,
+                          `Role: ${p.consensusParticipation}`,
+                          p.latencyMs != null ? `Latency: ${Math.round(p.latencyMs)}ms` : "",
+                          p.lastSuccessfulInferenceAt
+                            ? `Last ok: ${age(Math.max(0, (now - p.lastSuccessfulInferenceAt) / 1000))} ago`
+                            : "No verified inference yet",
+                          p.lastError ? `Error: ${p.lastError}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      >
+                        <span className="nc-prov-name">{compactProviderLabel(p.providerName, p.providerId)}</span>
+                        {p.modelId && <span className="nc-prov-model muted">{p.modelId}</span>}
+                        <span className="nc-prov-sep">—</span>
+                        <span className={healthToneClass(p.runtimeHealth)}>{p.runtimeHealth}</span>
+                        {p.latencyMs != null && <span className="muted">{Math.round(p.latencyMs)}ms</span>}
+                        {p.lastSuccessfulInferenceAt != null && (
+                          <span className="muted">{age(Math.max(0, (now - p.lastSuccessfulInferenceAt) / 1000))}</span>
+                        )}
+                        {p.lastError && <span className="dn nc-prov-err">{p.lastError}</span>}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 {/* Real-time processing strip: live stage, elapsed timer, progress and latest event */}
                 <div className={"nc-live-strip" + (anyProcessing ? " is-active" : "")} aria-live="polite">
                   <span className={"nc-live-dot" + (anyProcessing ? " is-hot" : activeSym ? " is-on" : "")} aria-hidden="true" />
                   {activeStageInfo ? (
                     <>
                       <span className="nc-live-k">Processing</span>
-                      <span className="nc-live-stage mono">{formatStageShortLabel(activeStageInfo.stage)}</span>
+                      <span className="nc-live-stage mono">{formatStageShortLabel(activeStageInfo.stage, providers)}</span>
                       <span className="nc-live-elapsed mono">
                         {activeStageInfo.event ? fmtDurMs(Math.max(0, now - activeStageInfo.event.timestamp)) : "live"}
                       </span>
@@ -1279,7 +1471,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   ) : (
                     <>
                       <span className="nc-live-k">Latest</span>
-                      <span className="nc-live-stage mono">{liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage) : "Idle"}</span>
+                      <span className="nc-live-stage mono">{liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage, providers) : "Idle"}</span>
                       <span className={"nc-live-msg" + (liveLatestEvent ? "" : " is-empty")} title={liveLatestEvent?.message || ""}>
                         {liveLatestEvent ? liveLatestEvent.message : "Waiting for the next pipeline event…"}
                       </span>
@@ -1294,6 +1486,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     const st = nodeStatuses[n.stage];
                     const tone = statusTone(st);
                     const isSel = selectedStage === n.stage;
+                    const dynLabel = getDynamicNodeLabel(n, providers);
                     return (
                       <button
                         key={n.stage}
@@ -1302,7 +1495,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         className={"nc-m-step nc-m-tone-" + tone + (isSel ? " is-sel" : "")}
                         onClick={() => setSelectedStage((prev) => (prev === n.stage ? null : n.stage))}
                       >
-                        <span className="nc-m-label">{n.label}</span>
+                        <span className="nc-m-label">{dynLabel}</span>
                         <span className={"nc-m-sub mono nc-tone-" + tone}>{nodeSub(n.stage)}</span>
                       </button>
                     );
@@ -1365,9 +1558,9 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
 
           {/* Contextual Stage Inspector Strip (appears only on click) */}
           {inspectedStage && (
-            <div className="nc-stage-detail" role="region" aria-label={formatStageShortLabel(inspectedStage) + " details"}>
+            <div className="nc-stage-detail" role="region" aria-label={formatStageShortLabel(inspectedStage, providers) + " details"}>
               <div className="nc-detail-row">
-                <b>{formatStageShortLabel(inspectedStage)}</b>
+                <b>{formatStageShortLabel(inspectedStage, providers)}</b>
                 <span className="nc-sep" aria-hidden="true">·</span>
                 <span className={"mono nc-tone-" + statusTone(nodeStatuses[inspectedStage])}>
                   {stageStatusDisplay(nodeStatuses[inspectedStage])}
@@ -1483,7 +1676,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     <b>Live Pipeline Trace · {activeSym ? short(activeSym) : "—"}</b>
                     <span className="muted mono">
                       {activeStageInfo
-                        ? `Running ${formatStageShortLabel(activeStageInfo.stage)}`
+                        ? `Running ${formatStageShortLabel(activeStageInfo.stage, providers)}`
                         : activeSummary
                           ? "Cycle idle"
                           : "No cycle yet"}
@@ -1498,10 +1691,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       const liveElapsed = ev && st === "processing" ? Math.max(0, now - ev.timestamp) : null;
                       const dur = ev?.durationMs != null ? ev.durationMs : liveElapsed;
                       const msg = ev?.message || awaitingStageMessage(n.stage, st, providers);
+                      const dynLabel = getDynamicNodeLabel(n, providers);
                       return (
                         <div key={n.stage} className={`nc-trace-row${st === "processing" ? " is-active" : ""}`}>
                           <span className="nc-trace-idx mono">{String(idx + 1).padStart(2, "0")}</span>
-                          <span className={`nc-trace-stage nc-tone-${tone}`}>{n.label}</span>
+                          <span className={`nc-trace-stage nc-tone-${tone}`}>{dynLabel}</span>
                           <span className={`nc-trace-status mono nc-tone-${tone}`}>{stageStatusDisplay(st)}</span>
                           <span className="nc-trace-dur mono">{dur != null ? fmtDurMs(dur) : "—"}</span>
                           <span className="nc-trace-msg" title={msg}>{msg}</span>
@@ -1535,7 +1729,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           <div key={ev.eventId} className="nc-tl-row">
                             <span className="mono muted nc-tl-ts">{hhmmss(ev.timestamp / 1000)}</span>
                             <span className={`mono nc-tl-st nc-tone-${statusTone(ev.status)}`}>
-                              {formatStageShortLabel(ev.stage)}
+                              {formatStageShortLabel(ev.stage, providers)}
                             </span>
                             <span className="nc-tl-msg">{ev.message}</span>
                             {ev.confidence != null && (
@@ -1570,7 +1764,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       <option value="">All stages</option>
                       {NODES.map((n) => (
                         <option key={n.stage} value={n.stage}>
-                          {n.label}
+                          {getDynamicNodeLabel(n, providers)}
                         </option>
                       ))}
                     </select>
@@ -1623,7 +1817,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         <div key={ev.eventId} className="nc-tl-row">
                           <span className="mono muted nc-tl-ts">{hhmmss(ev.timestamp / 1000)}</span>
                           <span className={`mono nc-tl-st nc-tone-${statusTone(ev.status)}`}>
-                            {formatStageShortLabel(ev.stage)}
+                            {formatStageShortLabel(ev.stage, providers)}
                           </span>
                           <span className="nc-tl-msg">{ev.message}</span>
                           <span className="mono muted nc-tl-dec" title={ev.decisionId}>

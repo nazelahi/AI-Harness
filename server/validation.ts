@@ -402,7 +402,7 @@ export function computePerformanceMetrics(
     sampleSize: tradeRs.length,
     status: "SUFFICIENT",
     expectancyR: r4(mean),
-    profitFactor: sumL > 0 ? r4(sumW / sumL) : sumW > 0 ? Infinity : 0,
+    profitFactor: sumL > 0 ? r4(sumW / sumL) : sumW > 0 ? null : 0,
     winRate: r4(wins.length / tradeRs.length),
     avgWinR: wins.length ? r4(sumW / wins.length) : 0,
     avgLossR: losses.length ? r4(-sumL / losses.length) : 0,
@@ -438,9 +438,9 @@ export function applyMultipleTestingControls(
     };
   }
   // Bailey & López de Prado approximate expected max Sharpe penalty under null:
-  // sqrt(2 * ln(nTrials)) adjusted for sample size
-  const penalty = trials > 1 ? Math.sqrt((2 * Math.log(trials)) / Math.max(1, sampleSize)) : 0;
-  const deflated = r4(sharpeRatio - penalty * Math.sqrt(Math.max(1, sampleSize) / 252));
+  // sqrt(2 * ln(nTrials) * (annualizationPeriods / sampleSize))
+  const penalty = trials > 1 ? Math.sqrt((2 * Math.log(trials)) * (252 / Math.max(1, sampleSize))) : 0;
+  const deflated = r4(sharpeRatio - penalty);
   const warning = trials > 1 && deflated <= 0;
   return {
     nTrials: trials,

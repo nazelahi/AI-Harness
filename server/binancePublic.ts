@@ -208,6 +208,7 @@ export class BinancePublicFeed {
   private watchSymbol: string | null = null;
   private watchTf: string | null = null;
   private priceFallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private venueTickerTimer: ReturnType<typeof setInterval> | null = null;
   private priceFallbackBusy = false;
   private priceFallbackN = 0;
   private lastAggId = new Map<string, number>();
@@ -657,6 +658,17 @@ export class BinancePublicFeed {
     this.priceFallbackTimer = setInterval(() => {
       void this.priceFallbackTick();
     }, 2000);
+    if (this.venueTickerTimer) {
+      clearInterval(this.venueTickerTimer);
+      this.venueTickerTimer = null;
+    }
+    if (this.venueRest !== MAINNET_REST) {
+      this.venueTickerTimer = setInterval(() => {
+        if (!this.stopped) {
+          void this.pollVenueTickers().catch((err) => this.reportError("venue_ticker_poll", err));
+        }
+      }, 8_000);
+    }
 
     const tick = async () => {
       if (this.stopped) return;
@@ -1026,6 +1038,10 @@ export class BinancePublicFeed {
     if (this.priceFallbackTimer) {
       clearInterval(this.priceFallbackTimer);
       this.priceFallbackTimer = null;
+    }
+    if (this.venueTickerTimer) {
+      clearInterval(this.venueTickerTimer);
+      this.venueTickerTimer = null;
     }
     for (const ws of this.sockets) {
       hardClose(ws);

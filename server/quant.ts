@@ -456,7 +456,15 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
   const decBars = st.closedBars(s.decision_tf);
   const atrBars = st.closedBars(s.atr_tf);
   const tfMin = s.decision_tf_minutes;
-  const costs = computeCosts(s);
+  const bid1 = st.bids[0]?.[0] || Number(st.ticker.bid1Price || 0);
+  const ask1 = st.asks[0]?.[0] || Number(st.ticker.ask1Price || 0);
+  const hasBbo = bid1 > 0 && ask1 > 0 && ask1 >= bid1;
+  const mid = hasBbo ? (bid1 + ask1) / 2 : Number(st.ticker.lastPrice || 0);
+  const liveSpreadBp = hasBbo && mid > 0 ? ((ask1 - bid1) / mid) * 10000 : undefined;
+  const rawFundRate = Number(st.ticker.fundingRate);
+  const fundingRateBpPer8h = Number.isFinite(rawFundRate) ? rawFundRate * 10000 : undefined;
+  const costOpts = { liveSpreadBp, fundingRateBpPer8h };
+  let costs = computeCosts(s, costOpts);
   let horizonBars = s.horizon_bars;
   let slBp = s.min_sl_bp;
   let tpBp = slBp * (s.tp_atr / Math.max(0.1, s.sl_atr));
@@ -490,6 +498,9 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
       }
     }
     horizonBars = hb;
+    if (hb !== s.horizon_bars) {
+      costs = computeCosts(s, { ...costOpts, horizonMin: hb * tfMin });
+    }
     sigmaBp = sig;
     const rawSl = sig != null ? sig * s.sl_sigma : (atrPct != null ? atrPct * 100 * s.sl_atr : s.min_sl_bp);
     slBp = Math.min(Math.max(rawSl, minSl), s.max_sl_bp);
@@ -808,17 +819,6 @@ export function sessionOf(hourUtc: number): string {
   if (hourUtc < 13) return "europe";
   if (hourUtc < 20) return "us";
   return "late_us";
-}
-
-function classifyRegime(decTrend: any, h1Trend: any): string {
-  const t = h1Trend || decTrend;
-  if (!t) return "range";
-  const adxVal = t.adx14 ?? 18;
-  const emaDist = t.ema20_dist_pct ?? 0;
-  if (adxVal >= 25) {
-    return emaDist >= 0 ? "trend_up/normal_vol" : "trend_down/normal_vol";
-  }
-  return "range/low_vol";
 }
 
 function detectEvents(st: SymbolState, brk: any, flow15: any, oiChg1h: number | null): string[] {

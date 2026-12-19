@@ -701,7 +701,7 @@ export class BinancePrivateClient {
   private timeOffsetMs = 0;
   private dualSidePosition: boolean | null = null;
   private bracketCache = new Map<string, { fetchedAt: number; tiers: LeverageBracketTier[] }>();
-  private filtersCache = new Map<string, InstrumentFilters | null>();
+  private filtersCache = new Map<string, { filters: InstrumentFilters | null; ts: number }>();
   private apiKey: string;
   private apiSecret: string;
   private venueSpec: { private_rest: string; name?: string };
@@ -956,13 +956,17 @@ export class BinancePrivateClient {
         warning = `Income history reached page limit (${maxPages * limit} records); historical totals may be incomplete`;
         break;
       }
-      if (maxTime <= (cursorStart ?? 0) && addedThisPage === 0) {
-        complete = false;
-        truncated = true;
-        warning = "Income history cursor stalled without progress; treating history as incomplete";
-        break;
+      if (maxTime <= (cursorStart ?? 0)) {
+        if (addedThisPage === 0) {
+          complete = false;
+          truncated = true;
+          warning = "Income history cursor stalled without progress; treating history as incomplete";
+          break;
+        }
+        cursorStart = (cursorStart ?? 0) + 1;
+      } else {
+        cursorStart = maxTime;
       }
-      cursorStart = maxTime;
     }
 
     return {
@@ -1128,12 +1132,15 @@ export class BinancePrivateClient {
   /** Fetch exchangeInfo filters for a symbol when the caller didn't supply them. */
   async resolveInstrumentFilters(symbol: string): Promise<InstrumentFilters | undefined> {
     const key = symbol.toUpperCase();
-    if (this.filtersCache.has(key)) return this.filtersCache.get(key) || undefined;
+    const cached = this.filtersCache.get(key);
+    if (cached && (cached.filters != null || Date.now() - cached.ts < 60_000)) {
+      return cached.filters || undefined;
+    }
     try {
       const info = await this.request("GET", "/fapi/v1/exchangeInfo");
       const inst = (info?.symbols || []).find((s: any) => String(s?.symbol).toUpperCase() === key);
       const parsed = inst ? parseInstrumentFilters(inst) : null;
-      this.filtersCache.set(key, parsed);
+      this.filtersCache.set(key, { filters: parsed, ts: Date.now() });
       return parsed || undefined;
     } catch (err: any) {
       this.onDiagnostic?.("binance_filters", `exchangeInfo lookup failed for ${key}: ${err?.message || err}`, "warn");
@@ -1155,6 +1162,7 @@ export class BinancePrivateClient {
     const symbol = String(order.symbol || "").trim().toUpperCase();
     const clientAlgoId = (order.clientOrderId || generateClientOrderId("cb_alg")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36);
     const f = filters || (await this.resolveInstrumentFilters(symbol));
+    const isClosePos = Boolean(order.closePosition) && (algoType === "STOP_MARKET" || algoType === "TAKE_PROFIT_MARKET");
     const params: Record<string, any> = {
       symbol,
       side: order.side === "Buy" ? "BUY" : "SELL",
@@ -1169,21 +1177,48 @@ export class BinancePrivateClient {
     }
     if (order.stopPrice != null && Number(order.stopPrice) > 0) {
       const rawTrig = Number(order.stopPrice);
-      params.triggerPrice = f ? formatStep(rawTrig, f.tickSize, "nearest") : String(rawTrig);
+      const trigStr = f ? formatStep(rawTrig, f.tickSize, "nearest") : String(rawTrig);
+      const tNum = Number(trigStr);
+      if (f && f.minPrice > 0 && tNum < f.minPrice) {
+        throw new BinanceValidationError(`${symbol} triggerPrice ${trigStr} < minPrice ${f.minPrice}`);
+      }
+      if (f && f.maxPrice > 0 && tNum > f.maxPrice) {
+        throw new BinanceValidationError(`${symbol} triggerPrice ${trigStr} > maxPrice ${f.maxPrice}`);
+      }
+      params.triggerPrice = trigStr;
     } else if (algoType !== "TRAILING_STOP_MARKET") {
       throw new BinanceValidationError(`Algo order ${algoType} on ${symbol} requires stopPrice/triggerPrice`);
     }
     if (order.price != null && Number(order.price) > 0) {
       const rawPx = Number(order.price);
-      params.price = f ? formatStep(rawPx, f.tickSize, "nearest") : String(rawPx);
+      const pxStr = f ? formatStep(rawPx, f.tickSize, "nearest") : String(rawPx);
+      const pNum = Number(pxStr);
+      if (f && f.minPrice > 0 && pNum < f.minPrice) {
+        throw new BinanceValidationError(`${symbol} price ${pxStr} < minPrice ${f.minPrice}`);
+      }
+      if (f && f.maxPrice > 0 && pNum > f.maxPrice) {
+        throw new BinanceValidationError(`${symbol} price ${pxStr} > maxPrice ${f.maxPrice}`);
+      }
+      params.price = pxStr;
     }
     // Algo API only accepts MARK_PRICE / CONTRACT_PRICE working types.
     params.workingType = mapWorkingType(order.workingType);
-    if (order.closePosition) params.closePosition = "true";
-    if (order.reduceOnly) params.reduceOnly = "true";
-    if (!order.closePosition && order.qty != null && Number(order.qty) > 0) {
+    if (algoType === "STOP_MARKET" || algoType === "TAKE_PROFIT_MARKET") {
+      params.priceProtect = "TRUE";
+    }
+    if (isClosePos) params.closePosition = "true";
+    if (order.reduceOnly && !isClosePos && !dualSide) params.reduceOnly = "true";
+    if (!isClosePos && order.qty != null && Number(order.qty) > 0) {
       const rawQty = Number(order.qty);
-      params.quantity = f ? formatStep(rawQty, f.qtyStep, "floor") : String(rawQty);
+      const qtyStr = f ? formatStep(rawQty, f.qtyStep, "floor") : String(rawQty);
+      const qNum = Number(qtyStr);
+      if (f && (!Number.isFinite(qNum) || qNum < f.minQty)) {
+        throw new BinanceValidationError(`${symbol} quantity ${qtyStr} is below minQty ${f.minQty} (step ${f.qtyStep})`);
+      }
+      if (f && qNum > f.maxQty) {
+        throw new BinanceValidationError(`${symbol} quantity ${qtyStr} exceeds maxQty ${f.maxQty}`);
+      }
+      params.quantity = qtyStr;
     }
 
     try {
@@ -1197,14 +1232,24 @@ export class BinancePrivateClient {
       // Idempotent reconciliation: a timed-out or ambiguous failure may have
       // created the order. Return the existing order instead of forcing a retry
       // that could duplicate protective SL/TP orders.
+      let lookupFailed: any = null;
       try {
         const open = await this.getOpenOrders(symbol);
         const existing = open.find(
           (o) => o.client_order_id === clientAlgoId || o.order_id === `algo:${clientAlgoId}`
         );
         if (existing) return existing;
-      } catch {
-        // Lookup failed: preserve the original error
+      } catch (lookupErr: any) {
+        lookupFailed = lookupErr;
+      }
+      if (err instanceof BinanceError && (err.retryable || err.code === -4116 || err.code === -1007 || lookupFailed)) {
+        const detail = lookupFailed ? ` (open-order verification unavailable: ${redactSecrets(String(lookupFailed?.message || lookupFailed))})` : " (algo order state unconfirmed)";
+        throw new BinanceError(err.code, `${err.message}${detail}`, {
+          httpStatus: err.httpStatus,
+          retryable: false,
+          path: err.path || "/fapi/v1/algoOrder",
+          uncertain: true,
+        });
       }
       throw err;
     }
@@ -1435,10 +1480,14 @@ export class BinancePrivateClient {
     const toCancel = open.filter((o) => {
       const sameSide =
         pos.positionSide !== "BOTH"
-          ? o.positionSide === pos.positionSide || (!o.positionSide && o.side === closeApiSide)
-          : o.side === closeApiSide;
+          ? o.positionSide && o.positionSide !== "BOTH"
+            ? o.positionSide === pos.positionSide
+            : o.side === closeApiSide
+          : !o.positionSide || o.positionSide === "BOTH"
+            ? o.side === closeApiSide
+            : false;
       if (!sameSide) return false;
-      const isSl = o.raw_type === "STOP_MARKET" || o.raw_type === "STOP";
+      const isSl = o.raw_type === "STOP_MARKET" || o.raw_type === "STOP" || o.raw_type === "TRAILING_STOP_MARKET";
       const isTp = o.raw_type === "TAKE_PROFIT_MARKET" || o.raw_type === "TAKE_PROFIT";
       return (wantSl && isSl) || (wantTp && isTp);
     });
@@ -1645,6 +1694,7 @@ export class BinancePrivateStream {
   private staleTimeoutMs: number;
   private baseBackoffMs: number;
   private maxBackoffMs: number;
+  private wsPositionsMap = new Map<string, number>();
 
   constructor(
     apiKey: string,
@@ -1782,6 +1832,7 @@ export class BinancePrivateStream {
     this.stopped = false;
     this.generation++;
     this.reconnectAttempts = 0;
+    this.wsPositionsMap.clear();
     this.clearTimers();
     this.cleanupSocket();
     await this.connectOnce(this.generation);
@@ -1789,6 +1840,7 @@ export class BinancePrivateStream {
 
   private async connectOnce(gen: number): Promise<void> {
     if (this.stopped || gen !== this.generation) return;
+    this.wsPositionsMap.clear();
     try {
       const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
         method: "POST",
@@ -1863,7 +1915,13 @@ export class BinancePrivateStream {
             const balances: any[] = msg.a?.B || [];
             const usdt = balances.find((b) => String(b.a || "").toUpperCase() === "USDT") || balances[0];
             const posList: any[] = msg.a?.P || [];
-            const totalUpnl = posList.reduce((acc, p) => acc + Number(p.up || 0), 0);
+            for (const p of posList) {
+              const pKey = `${String(p.s || "").toUpperCase()}:${p.ps || "BOTH"}`;
+              const pa = Number(p.pa || 0);
+              if (pa === 0) this.wsPositionsMap.delete(pKey);
+              else this.wsPositionsMap.set(pKey, Number(p.up || 0));
+            }
+            const totalUpnl = Array.from(this.wsPositionsMap.values()).reduce((acc, v) => acc + v, 0);
             if (usdt) {
               const wb = Number(usdt.wb || 0);
               const cw = Number(usdt.cw ?? wb);
@@ -1896,6 +1954,11 @@ export class BinancePrivateStream {
             if (o) {
               const status = normalizeBinanceOrderStatus(String(o.X || ""));
               const ps = (o.ps === "LONG" || o.ps === "SHORT" ? o.ps : "BOTH") as "BOTH" | "LONG" | "SHORT";
+              const isCloseExec =
+                Number(o.rp || 0) !== 0 ||
+                Boolean(o.R) ||
+                (ps === "LONG" && o.S === "SELL") ||
+                (ps === "SHORT" && o.S === "BUY");
               const execRow = {
                 symbol: String(o.s || ""),
                 orderId: String(o.i || ""),
@@ -1912,7 +1975,7 @@ export class BinancePrivateStream {
                 execFee: Math.abs(Number(o.n || 0)),
                 feeAsset: String(o.N || "USDT"),
                 realizedPnl: Number(o.rp || 0),
-                closedSize: Number(o.rp || 0) !== 0 || o.R ? Number(o.l || 0) : 0,
+                closedSize: isCloseExec ? Number(o.l || 0) : 0,
                 reduceOnly: Boolean(o.R),
                 execType: String(o.x || ""),
               };

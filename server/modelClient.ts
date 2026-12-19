@@ -213,11 +213,18 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
     if (typeof clone.cross_market.btc_return_1h_pct === "number") clone.cross_market.btc_return_1h_pct = neg(clone.cross_market.btc_return_1h_pct);
     if (typeof clone.cross_market.btc_return_4h_pct === "number") clone.cross_market.btc_return_4h_pct = neg(clone.cross_market.btc_return_4h_pct);
   }
-  if (clone.market_regime && typeof clone.market_regime === "object" && typeof clone.market_regime.regime === "string") {
-    if (clone.market_regime.regime.startsWith("trend_up")) {
-      clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_up/, "trend_down");
-    } else if (clone.market_regime.regime.startsWith("trend_down")) {
-      clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_down/, "trend_up");
+  if (clone.market_regime && typeof clone.market_regime === "object") {
+    if (typeof clone.market_regime.regime === "string") {
+      if (clone.market_regime.regime.startsWith("trend_up")) {
+        clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_up/, "trend_down");
+      } else if (clone.market_regime.regime.startsWith("trend_down")) {
+        clone.market_regime.regime = clone.market_regime.regime.replace(/^trend_down/, "trend_up");
+      }
+    }
+    if (clone.market_regime.trend_state === "trend_up") {
+      clone.market_regime.trend_state = "trend_down";
+    } else if (clone.market_regime.trend_state === "trend_down") {
+      clone.market_regime.trend_state = "trend_up";
     }
   }
   if (clone.historical_base_rates) {
@@ -546,9 +553,12 @@ export class ModelClient {
     model: string,
     prompt: string,
     questions: Record<string, any>,
+    signal?: AbortSignal,
   ): Promise<{ raw: any; latencyMs: number; usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number } }> {
     const t0 = Date.now();
     const isGemini4 = model.startsWith("gemini-4-");
+    const timeoutSignal = AbortSignal.timeout(Math.max(5000, this.settings.kairos_timeout_s * 1000));
+    const abortSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
     const response = await ai.models.generateContent({
       model,
       contents: prompt,
@@ -557,7 +567,7 @@ export class ModelClient {
         responseMimeType: "application/json",
         responseSchema: buildGeminiSchema(questions),
         ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-        abortSignal: AbortSignal.timeout(Math.max(5000, this.settings.kairos_timeout_s * 1000)),
+        abortSignal,
       },
     });
     const latencyMs = Date.now() - t0;
@@ -629,7 +639,11 @@ export class ModelClient {
     state: Record<string, any>,
     questions: Record<string, any>,
     onAttempt?: (attempt: number) => void,
+    signal?: AbortSignal,
   ): Promise<SystemOneResult> {
+    if (signal?.aborted) {
+      throw new Error(String(signal.reason?.message || "Gemini request aborted"));
+    }
     const ai = this.getClient(apiKey);
     const prompt = JSON.stringify({ state, questions });
     const plan: Array<{ model: string; waitMs: number }> = [
@@ -647,7 +661,7 @@ export class ModelClient {
       const step = plan[i];
       if (i > 0) onAttempt?.(i + 1);
       try {
-        const res = await this.callGeminiOnce(ai, step.model, prompt, questions);
+        const res = await this.callGeminiOnce(ai, step.model, prompt, questions, signal);
         return {
           ...res,
           attempts: i + 1,
@@ -664,9 +678,22 @@ export class ModelClient {
         if (!lastInfo.transient || !hasNext) {
           throw new Error(lastInfo.msg);
         }
+        if (signal?.aborted) {
+          throw new Error(String(signal.reason?.message || "Gemini request aborted"));
+        }
         if (step.waitMs > 0) {
           const jitter = Math.floor(Math.random() * 250);
-          await new Promise((r) => setTimeout(r, step.waitMs + jitter));
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(t);
+              reject(new Error(String(signal?.reason?.message || "Gemini request aborted")));
+            };
+            const t = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, step.waitMs + jitter);
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
         }
       }
     }
@@ -677,7 +704,7 @@ export class ModelClient {
     state: Record<string, any>,
     questions: Record<string, any>,
     providerOverride?: string,
-    opts?: { onAttempt?: (attempt: number) => void; noFallback?: boolean },
+    opts?: { onAttempt?: (attempt: number) => void; noFallback?: boolean; signal?: AbortSignal },
   ): Promise<SystemOneResult> {
     const requestedProvider = providerOverride || this.provider;
     if (requestedProvider === "apple") {
@@ -844,15 +871,16 @@ export class ModelClient {
       throw new Error("GEMINI_API_KEY is not set");
     }
     const model = this.settings.getModelId(requestedProvider);
-    const res = await this.systemOneGemini(apiKey, model, state, questions, opts?.onAttempt);
+    const res = await this.systemOneGemini(apiKey, model, state, questions, opts?.onAttempt, opts?.signal);
+    const fellBack = res.actualModel !== model;
     return {
       ...res,
       requestedProvider: "gemini",
       actualProvider: "gemini",
       actualModel: res.actualModel,
-      fallbackOccurred: res.actualModel !== model,
-      fallbackReason: null,
-      responseStatus: "success",
+      fallbackOccurred: fellBack,
+      fallbackReason: fellBack ? `Primary model ${model} fell back to ${res.actualModel}` : null,
+      responseStatus: fellBack ? "fallback" : "success",
     };
   }
 
@@ -1023,7 +1051,10 @@ export class ModelClient {
                 direction: ["bullish", "bearish", "neutral"].includes(String(a.direction).toLowerCase())
                   ? (String(a.direction).toLowerCase() as "bullish" | "bearish" | "neutral")
                   : "neutral",
-                confidence: Math.max(0, Math.min(1, Math.round(Number(a.confidence || 0) * 100) / 100)),
+                confidence: (() => {
+                  const conf = Number(a.confidence);
+                  return Number.isFinite(conf) ? Math.max(0, Math.min(1, Math.round(conf * 100) / 100)) : 0.5;
+                })(),
               }))
               .filter((a: any) => trackedSymbols.includes(a.symbol))
           : [],

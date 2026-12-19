@@ -1,11 +1,14 @@
 export type NeuralCoreStage =
   | "MARKET_DATA"
   | "FEATURE_ENGINE"
+  | "AI_PRIMARY"
+  | "AI_SECONDARY"
   | "AI_GEMINI"
   | "AI_APPLE"
   | "AI_CONSENSUS"
   | "FORECAST_INTEGRITY"
   | "QUANT_ANALYSIS"
+  | "STRATEGY_SELECTION"
   | "RISK_AUTHORIZATION"
   | "FINAL_DECISION"
   | "EXECUTION";
@@ -71,6 +74,24 @@ export interface NeuralCoreDecisionSummary {
   events: NeuralCoreEvent[];
 }
 
+export interface NeuralCoreDynamicProviderInfo {
+  providerId: string;
+  providerName: string;
+  modelId: string | null;
+  configurationStatus: "NOT_CONFIGURED" | "CONFIGURED" | "ERROR";
+  runtimeHealth: string;
+  configured: boolean;
+  available: boolean;
+  verified: boolean;
+  active: boolean;
+  consensusParticipation: "primary" | "secondary" | "approved" | "standby" | "excluded";
+  operatingMode: string;
+  lastSuccessfulInferenceAt: number | null;
+  latencyMs: number | null;
+  lastError: string | null;
+  reason: string | null;
+}
+
 export interface NeuralCoreProviderAvailability {
   gemini: {
     configured: boolean;
@@ -78,6 +99,11 @@ export interface NeuralCoreProviderAvailability {
     active: boolean;
     label: string;
     reason: string | null;
+    runtimeHealth?: string;
+    modelId?: string | null;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
   };
   apple: {
     configured: boolean;
@@ -85,8 +111,43 @@ export interface NeuralCoreProviderAvailability {
     active: boolean;
     label: string;
     reason: string | null;
+    runtimeHealth?: string;
+    modelId?: string | null;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
   };
+  primary?: NeuralCoreDynamicProviderInfo;
+  secondary?: {
+    provider: string;
+    mode: string;
+    configured: boolean;
+    available: boolean;
+    active: boolean;
+    label: string;
+    model: string | null;
+    reason: string | null;
+    configurationStatus?: string;
+    runtimeHealth?: string;
+    latencyMs?: number | null;
+    lastSuccessfulInferenceAt?: number | null;
+    lastError?: string | null;
+    consensusParticipation?: string;
+    operatingMode?: string;
+  };
+  allProviders?: NeuralCoreDynamicProviderInfo[];
+  requiredProviders?: string[];
+  approvedProviders?: string[];
+  minProviders?: number;
   consensusEnabled: boolean;
+  operatingMode?: "DUAL_PROVIDER_REQUIRED" | "ADAPTIVE_PROVIDER" | "SINGLE_PROVIDER";
+  consensusMode?:
+    | "DUAL_PROVIDER_REQUIRED"
+    | "ADAPTIVE_PROVIDER"
+    | "SINGLE_PROVIDER"
+    | "SINGLE_PROVIDER_FALLBACK"
+    | "CONSENSUS_DISABLED";
+  singleProviderFallbackEnabled?: boolean;
   consensusNote: string;
 }
 
@@ -155,7 +216,11 @@ export class NeuralCoreHub {
   private symbolOrder = new Map<string, string[]>();
   private recentIds: string[] = [];
 
-  constructor(private opts: NeuralCoreHubOptions = {}) {}
+  private opts: NeuralCoreHubOptions;
+
+  constructor(opts: NeuralCoreHubOptions = {}) {
+    this.opts = opts;
+  }
 
   record(input: Omit<NeuralCoreEvent, "eventId" | "seq"> & { eventId?: string }): NeuralCoreEvent | null {
     const seq = ++this.seq;
@@ -246,7 +311,7 @@ export class NeuralCoreHub {
     summary.updatedAt = Math.max(summary.updatedAt, ev.timestamp);
     if (ev.integrityState) summary.integrityState = ev.integrityState;
     if (ev.stage === "QUANT_ANALYSIS" && ev.expectedValue != null) summary.netEvR = ev.expectedValue;
-    if ((ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_CONSENSUS") && ev.confidence != null) {
+    if ((ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_PRIMARY" || ev.stage === "AI_SECONDARY" || ev.stage === "AI_CONSENSUS") && ev.confidence != null) {
       summary.confidence = ev.confidence;
     }
     if (ev.stage === "FINAL_DECISION") {
@@ -258,7 +323,7 @@ export class NeuralCoreHub {
       if (ev.confidence != null) summary.confidence = ev.confidence;
       const pid = Number((ev.metadata as any)?.persistedDecisionId);
       if (Number.isInteger(pid) && pid > 0) summary.persistedDecisionId = pid;
-    } else if (ev.eventType === "failed" && (ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "MARKET_DATA")) {
+    } else if (ev.eventType === "failed" && (ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_PRIMARY" || ev.stage === "AI_SECONDARY" || ev.stage === "MARKET_DATA")) {
       // Only mark failed if FINAL_DECISION hasn't already completed successfully
       if (!summary.completedAt) {
         summary.finalStatus = "failed";

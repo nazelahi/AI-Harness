@@ -529,8 +529,8 @@ function KairosPanel() {
               {ov?.kairos.configured
                 ? `${ov.kairos.label} is asked on every closed ${ov.settings.decision_tf_minutes}m bar. Ask now asks straight away.`
                 : ov?.kairos.provider === "apple"
-                  ? ov?.settings?.models?.apple?.reason || "Enable Apple Intelligence in macOS System Settings or switch to Gemini in Keys."
-                  : "Configure GEMINI_API_KEY in Keys or Secrets to start receiving signals."}
+                  ? ov?.settings?.models?.apple?.reason || "Enable Apple Intelligence on macOS or configure Gemini / Ollama in Keys & Providers."
+                  : `Configure ${ov?.kairos.label || "an AI provider"} in Keys & Providers to start receiving signals.`}
             </span>
           </div>
         </div>
@@ -614,7 +614,38 @@ function KairosPanel() {
     ...(d.events !== undefined ? [
       ["Events", d.events?.length ? d.events.join(", ").replace(/_/g, " ") : "none", "Market events on the decision bar. With trade trigger = events, trades happen only on these bars."],
       ["Regime", d.regime ? `${String(d.regime).replace(/\//g, " · ").replace(/_/g, " ")}${d.regime_detail?.confidence != null ? ` (${Math.round(d.regime_detail.confidence * 100)}%)` : ""}` : "—", "Multi-factor market regime (Kaufman ER × GARCH volatility × EMA/ADX × microstructure stress)"],
-      ...(d.strategy_name || d.strategy_id ? [["Strategy", `${d.strategy_name || d.strategy_id}${d.strategy_risk_scale != null && d.strategy_risk_scale !== 1 ? ` (${fx(d.strategy_risk_scale, 2)}×)` : ""}`, "Adaptive strategy selected for the current market regime"] as [string, React.ReactNode, string?]] : []),
+      ...(d.strategy_name || d.strategy_id || d.strategy_selection_status ? [
+        [
+          "Strategy",
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span>{d.strategy_name || d.strategy_id || "None"}</span>
+            {d.strategy_version && <span className="muted">v{d.strategy_version}</span>}
+            {d.strategy_selection_status && (
+              <span className={`tag ${d.strategy_selection_status === "SELECTED" ? "up" : d.strategy_selection_status === "BLOCKED" ? "dn" : "amb"}`}>
+                {d.strategy_selection_status}
+              </span>
+            )}
+            {d.strategy_risk_scale != null && d.strategy_risk_scale !== 1 && (
+              <span className="muted">({fx(d.strategy_risk_scale, 2)}×)</span>
+            )}
+          </span>,
+          d.strategy_selection_reason || "Strategy Registry runtime selection outcome",
+        ] as [string, React.ReactNode, string?],
+        ...(d.strategy_family || d.strategy_regime || (Array.isArray(d.strategy_candidates) && d.strategy_candidates.length > 0) ? [[
+          "Registry fit",
+          <span className="muted">
+            {[
+              d.strategy_family ? String(d.strategy_family).replace(/_/g, " ") : null,
+              d.strategy_regime ? String(d.strategy_regime).replace(/_/g, " ") : null,
+              Array.isArray(d.strategy_candidates)
+                ? `${d.strategy_candidates.filter((c: any) => c.eligible).length}/${d.strategy_candidates.length} eligible`
+                : null,
+              d.strategy_evaluated_at ? hhmmss(Number(d.strategy_evaluated_at) / 1000) : null,
+            ].filter(Boolean).join(" · ")}
+          </span>,
+          Array.isArray(d.strategy_reasons) && d.strategy_reasons.length ? d.strategy_reasons.join("\n") : undefined,
+        ] as [string, React.ReactNode, string?]] : []),
+      ] : []),
       ["Order flow", <>{sg(d.flow_score, 2)} <span className="muted">side from {d.side_source || "model"}{d.symmetrized ? ", mirrored" : ""}</span></>, "Order-flow direction score in [−1, 1]"],
     ] as [string, React.ReactNode, string?][] : []),
     ...(d.costs ? [
@@ -714,6 +745,45 @@ function KairosPanel() {
           <dl className="facts">
             {facts.map(([k, v, tip]) => <div key={k} data-tip={tip}><dt>{k}</dt><dd>{v}</dd></div>)}
           </dl>
+          {Array.isArray(d.strategy_candidates) && d.strategy_candidates.length > 0 && (
+            <details style={{ marginTop: 8 }}>
+              <summary className="muted" style={{ cursor: "pointer", fontSize: 11 }}>
+                Strategy candidates ({d.strategy_candidates.filter((c: any) => c.eligible).length}/{d.strategy_candidates.length} eligible)
+              </summary>
+              <div className="table-scroll" style={{ marginTop: 6 }}>
+                <table className="t" style={{ fontSize: 11 }}>
+                  <thead>
+                    <tr>
+                      <th>Strategy</th>
+                      <th>State</th>
+                      <th>Health</th>
+                      <th className="r">Score</th>
+                      <th>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.strategy_candidates.map((c: any) => (
+                      <tr key={c.strategyId}>
+                        <td>
+                          <b>{c.strategyName || c.strategyId}</b>
+                          <div className="muted" style={{ fontSize: 10 }}>{c.family}</div>
+                        </td>
+                        <td>
+                          <span className={`tag ${c.eligible ? "up" : "flat"}`}>
+                            {c.eligible ? "ELIGIBLE" : "REJECTED"}
+                          </span>
+                          <div className="muted" style={{ fontSize: 10 }}>{c.lifecycleState}</div>
+                        </td>
+                        <td className="muted">{c.healthStatus || "—"}</td>
+                        <td className="r">{isNum(c.score) ? fx(c.score, 3) : "—"}</td>
+                        <td className="muted" style={{ maxWidth: 220 }}>{Array.isArray(c.reasons) ? c.reasons.join("; ") : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
         </>
       )}
     </>

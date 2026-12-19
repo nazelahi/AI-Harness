@@ -398,15 +398,22 @@ export class SecretVault {
     if (!entries.length) return out;
     const { key } = getMasterKey(this.dir);
     let failed = 0;
+    const failedNames: string[] = [];
     for (const [name, entry] of entries) {
       const plain = decryptEntry(key, entry);
       if (plain != null) out[name] = plain;
-      else failed++;
+      else {
+        failed++;
+        failedNames.push(name);
+      }
     }
     // If EVERY stored credential fails authentication the vault is unusable —
     // surface corruption instead of returning what looks like "no credentials".
     if (failed > 0 && failed === entries.length) {
       throw new VaultCorruptError(`all ${entries.length} stored credential(s) failed decryption`);
+    }
+    if (failed > 0) {
+      this.onDiagnostic(`credential vault skipped ${failed} undecryptable entry(ies): ${failedNames.join(", ")}`);
     }
     return out;
   }
@@ -437,6 +444,8 @@ const SENSITIVE_ENV_NAMES = [
   "BINANCE_BINANCE_TESTNET_API_SECRET",
   "CALIBRAIN_ACCESS_TOKEN",
   "CALIBRAIN_MASTER_KEY",
+  "CTB_SECONDARY_AI_API_KEY",
+  "CTB_APPLE_BRIDGE_TOKEN",
 ];
 
 export function redactSecrets(input: string, extraSecrets: string[] = []): string {

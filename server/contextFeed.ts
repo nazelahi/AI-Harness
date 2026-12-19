@@ -148,6 +148,7 @@ export class ContextFeed {
 
   async news(fireCallbacks = false): Promise<void> {
     const fresh: any[] = [];
+    const activeThisPass = new Set<string>();
     let okSources = 0;
     await Promise.all(
       Object.entries(RSS_FEEDS).map(async ([source, url]) => {
@@ -165,16 +166,10 @@ export class ContextFeed {
             const parsedMs = pub ? Date.parse(pub) : NaN;
             const publishedTs = Number.isFinite(parsedMs) ? parsedMs / 1000 : null;
             const nid = crypto.createHash("sha1").update(`${source}|${link || title}`).digest("hex").slice(0, 16);
-            if (!title || this.seen.has(nid)) continue;
+            if (!title) continue;
+            activeThisPass.add(nid);
+            if (this.seen.has(nid)) continue;
             this.seen.add(nid);
-            if (this.seen.size > 2500) {
-              const dropCount = this.seen.size - 1500;
-              let removed = 0;
-              for (const oldId of this.seen) {
-                this.seen.delete(oldId);
-                if (++removed >= dropCount) break;
-              }
-            }
             const { hits, marketWide } = matchSymbols(title, summary, this.store.symbols);
             fresh.push({
               id: nid,
@@ -194,6 +189,19 @@ export class ContextFeed {
         }
       })
     );
+    if (this.seen.size > 2500) {
+      const keep = new Set<string>(activeThisPass);
+      for (const n of this.store.context.news) {
+        if (n?.id) keep.add(String(n.id));
+      }
+      const dropCount = this.seen.size - 1500;
+      let removed = 0;
+      for (const oldId of this.seen) {
+        if (keep.has(oldId)) continue;
+        this.seen.delete(oldId);
+        if (++removed >= dropCount) break;
+      }
+    }
     if (okSources > 0) this.store.context.news_ts = Date.now() / 1000;
     if (fresh.length) {
       const combined = [...fresh, ...this.store.context.news];

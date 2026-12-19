@@ -164,6 +164,33 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_neural_events_decision ON neural_core_events(decision_id)`,
     ],
   },
+  {
+    version: 5,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS consensus_records (
+        consensus_id TEXT PRIMARY KEY,
+        decision_id INTEGER,
+        snapshot_id TEXT,
+        symbol TEXT NOT NULL,
+        timeframe TEXT,
+        ts INTEGER NOT NULL,
+        operating_mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        disagreement_score REAL,
+        combined_ev_r REAL,
+        gemini_forecast_id TEXT,
+        apple_forecast_id TEXT,
+        strategy_id TEXT,
+        strategy_version TEXT,
+        calibrated INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_consensus_symbol_ts ON consensus_records(symbol, ts DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_consensus_decision_id ON consensus_records(decision_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_consensus_ts ON consensus_records(ts DESC)`,
+    ],
+  },
 ];
 
 function migrateDb(conn: SqliteDb): void {
@@ -372,8 +399,8 @@ export function writeKvToDb(key: string, value: string): void {
     conn
       .prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)")
       .run(key, value, Date.now());
-  } catch {
-    // ignore db write errors
+  } catch (err: any) {
+    console.warn(`writeKvToDb(${key}) failed: ${String(err?.message || err)}`);
   }
 }
 
@@ -727,6 +754,111 @@ export function readNeuralCoreHydrationDb(limit = 400): NeuralCoreEvent[] {
       )
       .all(cap) as any[];
     return rows.map(rowToNeuralEvent).reverse();
+  } catch {
+    return [];
+  }
+}
+
+export interface ConsensusRecordDbRow {
+  consensus_id: string;
+  decision_id: number | null;
+  snapshot_id: string | null;
+  symbol: string;
+  timeframe: string | null;
+  ts: number;
+  operating_mode: string;
+  status: string;
+  direction: string;
+  disagreement_score: number | null;
+  combined_ev_r: number | null;
+  gemini_forecast_id: string | null;
+  apple_forecast_id: string | null;
+  strategy_id: string | null;
+  strategy_version: string | null;
+  calibrated: boolean;
+  payload: Record<string, any>;
+}
+
+/** Persist a Phase 2 dual-AI consensus record (metadata only, never API keys). */
+export function recordConsensusDb(row: ConsensusRecordDbRow): boolean {
+  const conn = initDb();
+  if (!conn) return false;
+  try {
+    conn
+      .prepare(
+        `INSERT OR REPLACE INTO consensus_records (
+          consensus_id, decision_id, snapshot_id, symbol, timeframe, ts,
+          operating_mode, status, direction, disagreement_score, combined_ev_r,
+          gemini_forecast_id, apple_forecast_id, strategy_id, strategy_version,
+          calibrated, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(row.consensus_id),
+        row.decision_id != null && Number.isFinite(row.decision_id) ? Math.trunc(row.decision_id) : null,
+        row.snapshot_id ?? null,
+        String(row.symbol),
+        row.timeframe ?? null,
+        Number.isFinite(row.ts) ? Math.trunc(row.ts) : Date.now(),
+        String(row.operating_mode),
+        String(row.status),
+        String(row.direction),
+        row.disagreement_score != null && Number.isFinite(row.disagreement_score) ? row.disagreement_score : null,
+        row.combined_ev_r != null && Number.isFinite(row.combined_ev_r) ? row.combined_ev_r : null,
+        row.gemini_forecast_id ?? null,
+        row.apple_forecast_id ?? null,
+        row.strategy_id ?? null,
+        row.strategy_version ?? null,
+        row.calibrated ? 1 : 0,
+        JSON.stringify(row.payload ?? {})
+      );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read recent persisted Phase 2 dual-AI consensus records, newest first. */
+export function readConsensusDb(opts?: { symbol?: string; limit?: number }): ConsensusRecordDbRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  try {
+    const limit = Math.max(1, Math.min(Math.trunc(Number(opts?.limit) || 50), 500));
+    const sym = opts?.symbol ? String(opts.symbol).trim().toUpperCase() : null;
+    const rows = sym
+      ? (conn
+          .prepare(`SELECT * FROM consensus_records WHERE symbol = ? ORDER BY ts DESC LIMIT ?`)
+          .all(sym, limit) as any[])
+      : (conn
+          .prepare(`SELECT * FROM consensus_records ORDER BY ts DESC LIMIT ?`)
+          .all(limit) as any[]);
+    return rows.map((r) => {
+      let payload: Record<string, any> = {};
+      try {
+        payload = JSON.parse(String(r.payload_json || "{}"));
+      } catch {
+        payload = {};
+      }
+      return {
+        consensus_id: String(r.consensus_id),
+        decision_id: r.decision_id != null ? Number(r.decision_id) : null,
+        snapshot_id: r.snapshot_id != null ? String(r.snapshot_id) : null,
+        symbol: String(r.symbol),
+        timeframe: r.timeframe != null ? String(r.timeframe) : null,
+        ts: Number(r.ts),
+        operating_mode: String(r.operating_mode),
+        status: String(r.status),
+        direction: String(r.direction),
+        disagreement_score: r.disagreement_score != null ? Number(r.disagreement_score) : null,
+        combined_ev_r: r.combined_ev_r != null ? Number(r.combined_ev_r) : null,
+        gemini_forecast_id: r.gemini_forecast_id != null ? String(r.gemini_forecast_id) : null,
+        apple_forecast_id: r.apple_forecast_id != null ? String(r.apple_forecast_id) : null,
+        strategy_id: r.strategy_id != null ? String(r.strategy_id) : null,
+        strategy_version: r.strategy_version != null ? String(r.strategy_version) : null,
+        calibrated: Boolean(r.calibrated),
+        payload,
+      };
+    });
   } catch {
     return [];
   }

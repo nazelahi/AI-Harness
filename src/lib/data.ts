@@ -1,6 +1,6 @@
 "use client";
 // Loaders (REST, for slow-changing data) and the live socket (/ws, for everything that moves).
-import { api, WS_PROTOCOLS, WS_URL } from "./api";
+import { api, post, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
 import { applyNeuralCoreEvent, applyNeuralCoreHistory, applyNeuralCoreSnapshot, type NeuralCoreHistoryResponse, type NeuralCoreSnapshot } from "./neuralCore";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
@@ -114,6 +114,35 @@ export async function fetchDecisionDetail(id: number) {
   return api<any>(`/api/decision/${id}`);
 }
 
+export async function fetchProviders() {
+  return api<any>("/api/providers");
+}
+
+export async function fetchProviderCapabilities() {
+  return api<any>("/api/providers/capabilities");
+}
+
+export async function fetchProvidersHealth() {
+  return api<any>("/api/providers/health");
+}
+
+export async function testProviderConnection(providerId: string) {
+  return post<any>(`/api/providers/${encodeURIComponent(providerId)}/test`, {});
+}
+
+export async function testProviderInference(providerId: string) {
+  return post<any>(`/api/providers/${encodeURIComponent(providerId)}/test-inference`, {});
+}
+
+export async function fetchProviderCalibration(cutoffTs?: number) {
+  const qs = cutoffTs ? `?cutoffTs=${encodeURIComponent(String(cutoffTs))}` : "";
+  return api<any>(`/api/providers/calibration${qs}`);
+}
+
+export async function saveProviderConfig(payload: Record<string, any>) {
+  return post<any>("/api/providers/config", payload);
+}
+
 export function selectSymbol(symbol: string) {
   setState({ symbol, mkt: null });
   sendWatch();
@@ -212,7 +241,10 @@ export function connectSocket() {
         soon("mon", loadMonitor, 300);
         if (msg.data?.kind === "news") soon("news", loadNews, 300);
       }
-      else if (kind === "settings") soon("ov", loadOverview);
+      else if (kind === "settings") {
+        soon("ov", loadOverview);
+        soon("nc", () => loadNeuralCoreSnapshot());
+      }
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);
       else if (kind === "event") {
         const ev = msg.data;

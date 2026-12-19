@@ -3,6 +3,41 @@ import path from "node:path";
 import { appleIntelligenceAvailable, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { readKvFromDb, writeKvToDb } from "./db.ts";
 import { defaultVault } from "./secrets.ts";
+import {
+  validateProviderHttpUrl,
+  type SecondaryProviderKind,
+  type SecondaryProviderMode,
+} from "./secondaryProvider.ts";
+
+export type AIProviderId = "gemini" | "apple" | "openai_compatible" | "apple_bridge";
+export const ALL_PROVIDER_IDS: readonly AIProviderId[] = [
+  "gemini",
+  "apple",
+  "openai_compatible",
+  "apple_bridge",
+];
+
+export type CanonicalOperatingMode =
+  | "DUAL_PROVIDER_REQUIRED"
+  | "ADAPTIVE_PROVIDER"
+  | "SINGLE_PROVIDER";
+
+export type ConsensusModeSetting =
+  | CanonicalOperatingMode
+  | "SINGLE_PROVIDER_FALLBACK"
+  | "CONSENSUS_DISABLED";
+
+export function normalizeOperatingMode(raw: string | null | undefined): CanonicalOperatingMode {
+  const clean = String(raw || "").trim().toUpperCase();
+  if (clean === "ADAPTIVE_PROVIDER" || clean === "SINGLE_PROVIDER_FALLBACK") return "ADAPTIVE_PROVIDER";
+  if (clean === "SINGLE_PROVIDER" || clean === "CONSENSUS_DISABLED") return "SINGLE_PROVIDER";
+  return "DUAL_PROVIDER_REQUIRED";
+}
+
+export function normalizeProviderId(raw: string | null | undefined): AIProviderId | null {
+  const clean = String(raw || "").trim().toLowerCase();
+  return (ALL_PROVIDER_IDS as readonly string[]).includes(clean) ? (clean as AIProviderId) : null;
+}
 
 export type VenueName = "binance" | "binance-testnet";
 
@@ -89,6 +124,36 @@ export const MODELS: Record<string, ModelSpec> = {
     keyHint: "On-device model (macOS 26+). No API key required.",
     maxRph: null,
   },
+  openai_compatible: {
+    provider: "openai_compatible",
+    label: "OpenAI-Compatible (Ollama / LM Studio / Cloud)",
+    vendor: "OpenAI-Compatible",
+    keyEnv: "CTB_SECONDARY_AI_API_KEY",
+    baseUrlEnv: "CTB_SECONDARY_AI_BASE_URL",
+    defaultBaseUrl: "",
+    modelEnv: "CTB_SECONDARY_AI_MODEL",
+    defaultModel: "",
+    maxQuestions: null,
+    supportsNewsReturn: false,
+    keyUrl: "",
+    keyHint: "Configure endpoint URL, model ID, and optional API key for Ollama, LM Studio, or OpenAI-compatible APIs.",
+    maxRph: null,
+  },
+  apple_bridge: {
+    provider: "apple_bridge",
+    label: "Apple Intelligence Bridge",
+    vendor: "Apple Remote",
+    keyEnv: "CTB_APPLE_BRIDGE_TOKEN",
+    baseUrlEnv: "CTB_APPLE_BRIDGE_URL",
+    defaultBaseUrl: "",
+    modelEnv: null,
+    defaultModel: "apple-bridge",
+    maxQuestions: null,
+    supportsNewsReturn: false,
+    keyUrl: "",
+    keyHint: "Remote Apple Intelligence macOS companion bridge URL + bearer token.",
+    maxRph: null,
+  },
 };
 
 export function binanceKeyEnvNames(venue: VenueName): { key: string; secret: string } {
@@ -142,6 +207,26 @@ export const STRATEGY_ENV_MAP: Record<string, string> = {
   maker_fallback_taker: "CTB_MAKER_FALLBACK_TAKER",
   adaptive_strategy_mode: "CTB_ADAPTIVE_STRATEGY_MODE",
   pinned_strategy_id: "CTB_PINNED_STRATEGY_ID",
+  strategy_selection_enabled: "CTB_STRATEGY_SELECTION_ENABLED",
+  allow_degraded_strategy_entries: "CTB_ALLOW_DEGRADED_STRATEGY_ENTRIES",
+  consensus_mode: "CTB_CONSENSUS_MODE",
+  primary_provider: "CTB_PRIMARY_PROVIDER",
+  approved_providers: "CTB_APPROVED_PROVIDERS",
+  min_providers: "CTB_MIN_PROVIDERS",
+  consensus_single_provider_fallback_enabled: "CTB_CONSENSUS_SINGLE_PROVIDER_FALLBACK",
+  consensus_live_single_confirmed: "CTB_CONSENSUS_SINGLE_LIVE_CONFIRMED",
+  consensus_max_prob_disagreement: "CTB_CONSENSUS_MAX_PROB_DISAGREEMENT",
+  consensus_max_ev_disagreement_r: "CTB_CONSENSUS_MAX_EV_DISAGREEMENT_R",
+  consensus_min_calibration_samples: "CTB_CONSENSUS_MIN_CALIBRATION_SAMPLES",
+  consensus_require_calibration_for_live: "CTB_CONSENSUS_REQUIRE_CALIBRATION_FOR_LIVE",
+  consensus_secondary_provider: "CTB_CONSENSUS_SECONDARY_PROVIDER",
+  secondary_ai_base_url: "CTB_SECONDARY_AI_BASE_URL",
+  secondary_ai_model: "CTB_SECONDARY_AI_MODEL",
+  secondary_ai_allow_local: "CTB_SECONDARY_AI_ALLOW_LOCAL",
+  apple_bridge_url: "CTB_APPLE_BRIDGE_URL",
+  apple_bridge_allow_local: "CTB_APPLE_BRIDGE_ALLOW_LOCAL",
+  consensus_timeout_s: "CTB_CONSENSUS_TIMEOUT_S",
+  health_ttl_s: "CTB_PROVIDER_HEALTH_TTL_S",
 };
 
 export interface EditableFieldMeta {
@@ -210,6 +295,7 @@ export const EDITABLE_LIST: EditableFieldMeta[] = [
   { k: "min_sl_bp_vol", env: "CTB_MIN_SL_BP_VOL", kind: "float", min: 1, max: 1000, group: G_BRK, label: "Min stop bp (vol mode)", help: "Hard minimum stop distance in bp when bracket mode is vol", choices: null, restart: false },
   { k: "max_horizon_mult", env: "CTB_MAX_HORIZON_MULT", kind: "float", min: 1, max: 20, group: G_BRK, label: "Max horizon x", help: "Longest auto-extended horizon, x the profile horizon", choices: null, restart: false },
   { k: "kairos_max_requests_per_hour", env: "CTB_KAIROS_MAX_RPH", kind: "int", min: 1, max: 10000, group: G_MODEL, label: "Model requests / hour", help: "Hard hourly cap", choices: null, restart: false },
+  { k: "kairos_news_max_per_hour", env: "CTB_KAIROS_NEWS_MAX_RPH", kind: "int", min: 1, max: 500, group: G_MODEL, label: "News analyses / hour", help: "Hard hourly cap on news headline analyses", choices: null, restart: false },
   { k: "kairos_concurrency", env: "CTB_KAIROS_CONCURRENCY", kind: "int", min: 1, max: 32, group: G_MODEL, label: "Concurrent requests", help: "At a bar close", choices: null, restart: false },
   { k: "kairos_timeout_s", env: "CTB_KAIROS_TIMEOUT_S", kind: "float", min: 5, max: 600, group: G_MODEL, label: "Request timeout s", help: "Per-request timeout before retrying or falling back on a model call", choices: null, restart: false },
 ];
@@ -231,7 +317,7 @@ function envInt(name: string, def: number, src: EnvSrc = process.env): number {
 
 function envBool(name: string, def: boolean, src: EnvSrc = process.env): boolean {
   const raw = src[name];
-  if (raw == null) return def;
+  if (raw == null || raw.trim() === "") return def;
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
 }
 
@@ -255,6 +341,8 @@ const SECRET_ENV_KEYS = new Set([
   "BINANCE_TESTNET_API_KEY",
   "BINANCE_TESTNET_API_SECRET",
   "CALIBRAIN_ACCESS_TOKEN",
+  "CTB_SECONDARY_AI_API_KEY",
+  "CTB_APPLE_BRIDGE_TOKEN",
 ]);
 
 export function saveEnv(updates: Record<string, string>): void {
@@ -411,10 +499,45 @@ export class Settings {
   cost_realism: boolean;
   adaptive_strategy_mode: "auto" | "pinned";
   pinned_strategy_id: string;
+  /** Phase 1 Strategy Registry runtime selector toggle (defaults to true). */
+  strategy_selection_enabled: boolean;
+  /** Explicit opt-in policy required before DEGRADED strategies may open new positions. */
+  allow_degraded_strategy_entries: boolean;
+  /** Phase 3.1 Universal AI provider operating mode (defaults to DUAL_PROVIDER_REQUIRED). */
+  consensus_mode: ConsensusModeSetting;
+  /** Primary AI provider ID. */
+  primary_provider: AIProviderId;
+  /** Explicitly approved providers permitted in ADAPTIVE_PROVIDER mode. */
+  approved_providers: AIProviderId[];
+  /** Minimum healthy providers required (enforced in ADAPTIVE_PROVIDER / DUAL_PROVIDER_REQUIRED). */
+  min_providers: number;
+  /** Explicit opt-in required to permit single-provider fallback entries. */
+  consensus_single_provider_fallback_enabled: boolean;
+  /** Explicit operator confirmation required to permit live entries in SINGLE_PROVIDER / downgraded single mode. */
+  consensus_live_single_confirmed: boolean;
+  consensus_max_prob_disagreement: number;
+  consensus_max_ev_disagreement_r: number;
+  consensus_min_calibration_samples: number;
+  /** Phase 2.1: Block live dual-AI consensus entries when provider calibration is insufficient (defaults to true). */
+  consensus_require_calibration_for_live: boolean;
+  /** Pluggable secondary provider for non-Apple platforms ("auto" | "apple" | "openai_compatible" | "apple_bridge"). */
+  consensus_secondary_provider: SecondaryProviderMode;
+  secondary_ai_base_url: string;
+  secondary_ai_model: string;
+  secondary_ai_allow_local: boolean;
+  private _secondary_ai_api_key_init: string;
+  private _secondary_ai_api_key_override?: string;
+  apple_bridge_url: string;
+  apple_bridge_allow_local: boolean;
+  private _apple_bridge_token_init: string;
+  private _apple_bridge_token_override?: string;
+  consensus_timeout_s: number;
+  health_ttl_s: number;
   max_portfolio_corr_risk_pct: number;
   max_pairwise_corr: number;
   corr_lookback_bars: number;
   binance_keys: Record<VenueName, [string, string]>;
+  vaultError: string | null = null;
   private envOverlay: Record<string, string | undefined>;
 
   constructor() {
@@ -435,8 +558,9 @@ export class Settings {
       for (const [k, v] of Object.entries(stored)) {
         if (v && !(src[k] || "").trim()) src[k] = v;
       }
-    } catch {
-      // ignore vault load errors
+    } catch (err: any) {
+      this.vaultError = String(err?.message || err);
+      console.warn("credential vault load failed:", this.vaultError);
     }
     this.envOverlay = src;
 
@@ -446,6 +570,9 @@ export class Settings {
     this.atr_tf = src.CTB_ATR_TF || "15";
     const requestedProvider = (src.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
     this.model_provider = Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
+    const requestedPrimary = normalizeProviderId(src.CTB_PRIMARY_PROVIDER) ?? normalizeProviderId(this.model_provider) ?? "gemini";
+    this.primary_provider = requestedPrimary;
+    this.model_provider = requestedPrimary;
     this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120, src);
     this.kairos_max_requests_per_hour = envInt("CTB_KAIROS_MAX_RPH", 100, src);
     this.kairos_concurrency = envInt("CTB_KAIROS_CONCURRENCY", 2, src);
@@ -545,6 +672,55 @@ export class Settings {
     const rawAdapt = (src.CTB_ADAPTIVE_STRATEGY_MODE || "auto").trim().toLowerCase();
     this.adaptive_strategy_mode = rawAdapt === "pinned" ? "pinned" : "auto";
     this.pinned_strategy_id = (src.CTB_PINNED_STRATEGY_ID || "").trim();
+    this.strategy_selection_enabled = envBool("CTB_STRATEGY_SELECTION_ENABLED", true, src);
+    this.allow_degraded_strategy_entries = envBool("CTB_ALLOW_DEGRADED_STRATEGY_ENTRIES", false, src);
+    const rawConsensusMode = (src.CTB_CONSENSUS_MODE || "DUAL_PROVIDER_REQUIRED").trim().toUpperCase();
+    this.consensus_mode =
+      rawConsensusMode === "ADAPTIVE_PROVIDER"
+        ? "ADAPTIVE_PROVIDER"
+        : rawConsensusMode === "SINGLE_PROVIDER"
+          ? "SINGLE_PROVIDER"
+          : rawConsensusMode === "SINGLE_PROVIDER_FALLBACK"
+            ? "SINGLE_PROVIDER_FALLBACK"
+            : rawConsensusMode === "CONSENSUS_DISABLED"
+              ? "CONSENSUS_DISABLED"
+              : "DUAL_PROVIDER_REQUIRED";
+    this.consensus_single_provider_fallback_enabled = envBool("CTB_CONSENSUS_SINGLE_PROVIDER_FALLBACK", false, src);
+    this.consensus_live_single_confirmed = envBool("CTB_CONSENSUS_SINGLE_LIVE_CONFIRMED", false, src);
+    this.consensus_max_prob_disagreement = envNum("CTB_CONSENSUS_MAX_PROB_DISAGREEMENT", 0.2, src);
+    this.consensus_max_ev_disagreement_r = envNum("CTB_CONSENSUS_MAX_EV_DISAGREEMENT_R", 0.4, src);
+    this.consensus_min_calibration_samples = envInt("CTB_CONSENSUS_MIN_CALIBRATION_SAMPLES", 20, src);
+    this.consensus_require_calibration_for_live = envBool("CTB_CONSENSUS_REQUIRE_CALIBRATION_FOR_LIVE", true, src);
+    const rawSecMode = (src.CTB_CONSENSUS_SECONDARY_PROVIDER || "auto").trim().toLowerCase();
+    this.consensus_secondary_provider =
+      rawSecMode === "apple"
+        ? "apple"
+        : rawSecMode === "openai_compatible"
+          ? "openai_compatible"
+          : rawSecMode === "apple_bridge"
+            ? "apple_bridge"
+            : "auto";
+    this.secondary_ai_base_url = (src.CTB_SECONDARY_AI_BASE_URL || "").trim();
+    this.secondary_ai_model = (src.CTB_SECONDARY_AI_MODEL || "").trim();
+    this.secondary_ai_allow_local = envBool("CTB_SECONDARY_AI_ALLOW_LOCAL", false, src);
+    this._secondary_ai_api_key_init = (process.env.CTB_SECONDARY_AI_API_KEY || src.CTB_SECONDARY_AI_API_KEY || "").trim();
+    this.apple_bridge_url = (src.CTB_APPLE_BRIDGE_URL || "").trim();
+    this.apple_bridge_allow_local = envBool("CTB_APPLE_BRIDGE_ALLOW_LOCAL", false, src);
+    this._apple_bridge_token_init = (process.env.CTB_APPLE_BRIDGE_TOKEN || src.CTB_APPLE_BRIDGE_TOKEN || "").trim();
+    this.consensus_timeout_s = envNum("CTB_CONSENSUS_TIMEOUT_S", 20, src);
+    this.health_ttl_s = Math.max(5, envInt("CTB_PROVIDER_HEALTH_TTL_S", 300, src));
+    this.min_providers = Math.max(1, Math.min(2, envInt("CTB_MIN_PROVIDERS", 2, src)));
+    if (src.CTB_APPROVED_PROVIDERS !== undefined) {
+      const parsedApproved = src.CTB_APPROVED_PROVIDERS.split(",")
+        .map((p) => normalizeProviderId(p))
+        .filter((p): p is AIProviderId => p !== null);
+      this.approved_providers = Array.from(new Set(parsedApproved));
+    } else {
+      const defaults: AIProviderId[] = [this.primary_provider];
+      const sec = this.resolveSecondaryProvider();
+      if (!defaults.includes(sec)) defaults.push(sec);
+      this.approved_providers = defaults;
+    }
 
     const readKeys = (venue: VenueName): [string, string] => {
       const names = binanceKeyEnvNames(venue);
@@ -557,12 +733,173 @@ export class Settings {
     this.binance_keys = { binance: readKeys("binance"), "binance-testnet": readKeys("binance-testnet") };
   }
 
+  get secondary_ai_api_key(): string {
+    return (this._secondary_ai_api_key_override ?? (process.env.CTB_SECONDARY_AI_API_KEY || this._secondary_ai_api_key_init)).trim();
+  }
+
+  set secondary_ai_api_key(v: string) {
+    this._secondary_ai_api_key_override = String(v ?? "").trim();
+  }
+
+  get apple_bridge_token(): string {
+    return (this._apple_bridge_token_override ?? (process.env.CTB_APPLE_BRIDGE_TOKEN || this._apple_bridge_token_init)).trim();
+  }
+
+  set apple_bridge_token(v: string) {
+    this._apple_bridge_token_override = String(v ?? "").trim();
+  }
+
   get venue_spec(): VenueSpec {
     return VENUES[this.venue];
   }
 
   get shadow_costs(): boolean {
     return this.cost_realism && this.venue_spec.shadow_costs;
+  }
+
+  get operating_mode(): CanonicalOperatingMode {
+    return normalizeOperatingMode(this.consensus_mode);
+  }
+
+  /**
+   * Resolve which secondary provider occupies the second consensus slot.
+   * Honors explicit primary/secondary choices without hardcoding Apple or Gemini.
+   */
+  resolveSecondaryProvider(): SecondaryProviderKind {
+    if (this.consensus_secondary_provider === "apple") return "apple";
+    if (this.consensus_secondary_provider === "openai_compatible") return "openai_compatible";
+    if (this.consensus_secondary_provider === "apple_bridge") return "apple_bridge";
+    const primary = this.primary_provider || (this.model_provider as AIProviderId) || "gemini";
+    if (primary !== "apple" && appleIntelligenceAvailable()) return "apple";
+    if (primary !== "openai_compatible" && this.secondary_ai_base_url && this.secondary_ai_model) return "openai_compatible";
+    if (primary !== "apple_bridge" && this.apple_bridge_url) return "apple_bridge";
+    return primary === "apple" ? "openai_compatible" : "apple";
+  }
+
+  /**
+   * Report secondary provider configuration status.
+   * CRITICAL (Phase 3.1): Configuration/macOS/API-key presence NEVER sets `available: true`;
+   * availability must be proven by runtime verification via ProviderRegistry.
+   */
+  secondaryProviderStatus(): {
+    provider: SecondaryProviderKind;
+    mode: SecondaryProviderMode;
+    configured: boolean;
+    available: boolean;
+    state: "NOT_CONFIGURED" | "CONFIGURED" | "UNAVAILABLE" | "ERROR";
+    label: string;
+    model: string | null;
+    reason: string | null;
+  } {
+    const provider = this.resolveSecondaryProvider();
+    if (provider === "apple") {
+      const st = appleIntelligenceStatus();
+      return {
+        provider,
+        mode: this.consensus_secondary_provider,
+        configured: st.available,
+        available: false,
+        state: st.available ? "CONFIGURED" : "UNAVAILABLE",
+        label: "Apple Intelligence",
+        model: this.getModelId("apple") || "apple-local",
+        reason: st.available
+          ? "Configured on macOS; runtime test inference required before reporting AVAILABLE"
+          : st.reason || "Apple Intelligence unavailable on this platform (set CTB_SECONDARY_AI_BASE_URL + CTB_SECONDARY_AI_MODEL or CTB_APPLE_BRIDGE_URL)",
+      };
+    }
+    if (provider === "openai_compatible") {
+      const base = this.secondary_ai_base_url;
+      const model = this.secondary_ai_model;
+      const lowerBase = base.toLowerCase();
+      const friendlyPrefix = lowerBase.includes("11434") || lowerBase.includes("ollama")
+        ? "Ollama"
+        : lowerBase.includes("1234") || lowerBase.includes("lmstudio")
+          ? "LM Studio"
+          : "OpenAI-Compatible";
+      if (!base) {
+        return {
+          provider,
+          mode: this.consensus_secondary_provider,
+          configured: false,
+          available: false,
+          state: "NOT_CONFIGURED",
+          label: `${friendlyPrefix} Secondary`,
+          model: model || null,
+          reason: "CTB_SECONDARY_AI_BASE_URL not configured",
+        };
+      }
+      const check = validateProviderHttpUrl(base, { allowLocalEndpoint: true });
+      if (!check.ok) {
+        return {
+          provider,
+          mode: this.consensus_secondary_provider,
+          configured: false,
+          available: false,
+          state: "ERROR",
+          label: `${friendlyPrefix} Secondary`,
+          model: model || null,
+          reason: check.reason,
+        };
+      }
+      if (!model) {
+        return {
+          provider,
+          mode: this.consensus_secondary_provider,
+          configured: false,
+          available: false,
+          state: "NOT_CONFIGURED",
+          label: `${friendlyPrefix} Secondary`,
+          model: null,
+          reason: "CTB_SECONDARY_AI_MODEL not configured",
+        };
+      }
+      return {
+        provider,
+        mode: this.consensus_secondary_provider,
+        configured: true,
+        available: false,
+        state: "CONFIGURED",
+        label: `${friendlyPrefix} (${model})`,
+        model,
+        reason: "Endpoint configured; connectivity and test inference not yet verified",
+      };
+    }
+    // apple_bridge
+    if (!this.apple_bridge_url) {
+      return {
+        provider,
+        mode: this.consensus_secondary_provider,
+        configured: false,
+        available: false,
+        state: "NOT_CONFIGURED",
+        label: "Apple Intelligence Bridge",
+        model: "apple-bridge",
+        reason: "CTB_APPLE_BRIDGE_URL not configured",
+      };
+    }
+    const check = validateProviderHttpUrl(this.apple_bridge_url, { allowLocalEndpoint: true });
+    if (!check.ok) {
+      return {
+        provider,
+        mode: this.consensus_secondary_provider,
+        configured: false,
+        available: false,
+        state: "ERROR",
+        label: "Apple Intelligence Bridge",
+        model: "apple-bridge",
+        reason: check.reason,
+      };
+    }
+    return {
+      provider,
+      mode: this.consensus_secondary_provider,
+      configured: true,
+      available: false,
+      state: "CONFIGURED",
+      label: "Apple Intelligence Bridge",
+      model: "apple-bridge",
+      reason: "Bridge configured; connectivity and test inference not yet verified",
+    };
   }
 
   get model_spec(): ModelSpec {
@@ -573,12 +910,16 @@ export class Settings {
     const spec = MODELS[provider];
     if (!spec) return "";
     if (provider === "apple") return appleIntelligenceAvailable() ? "local" : "";
+    if (provider === "openai_compatible") return this.secondary_ai_api_key;
+    if (provider === "apple_bridge") return this.apple_bridge_token;
     const val = (process.env[spec.keyEnv] || this.envOverlay[spec.keyEnv] || "").trim();
     if (provider === "gemini" && val === "MY_GEMINI_API_KEY") return "";
     return val;
   }
 
   getModelBaseUrl(provider: string = this.model_provider): string {
+    if (provider === "openai_compatible") return this.secondary_ai_base_url.replace(/\/+$/, "");
+    if (provider === "apple_bridge") return this.apple_bridge_url.replace(/\/+$/, "");
     const spec = MODELS[provider];
     if (!spec) return "";
     const raw = spec.baseUrlEnv ? (process.env[spec.baseUrlEnv] || this.envOverlay[spec.baseUrlEnv] || "").trim() : "";
@@ -586,6 +927,8 @@ export class Settings {
   }
 
   getModelId(provider: string = this.model_provider): string {
+    if (provider === "openai_compatible") return this.secondary_ai_model || "";
+    if (provider === "apple_bridge") return "apple-bridge";
     const spec = MODELS[provider];
     if (!spec) return "";
     const raw = spec.modelEnv ? (process.env[spec.modelEnv] || this.envOverlay[spec.modelEnv] || "").trim() : "";
@@ -656,11 +999,17 @@ export class Settings {
     const appleSt = appleIntelligenceStatus();
     const modelsOut: Record<string, any> = {};
     for (const [p, m] of Object.entries(MODELS)) {
+      const configured =
+        p === "openai_compatible"
+          ? Boolean(this.secondary_ai_base_url && validateProviderHttpUrl(this.secondary_ai_base_url, { allowLocalEndpoint: true }).ok && this.secondary_ai_model)
+          : p === "apple_bridge"
+            ? Boolean(this.apple_bridge_url && validateProviderHttpUrl(this.apple_bridge_url, { allowLocalEndpoint: true }).ok)
+            : Boolean(this.getModelApiKey(p));
       modelsOut[p] = {
         label: m.label,
         vendor: m.vendor,
         model_id: this.getModelId(p),
-        configured: Boolean(this.getModelApiKey(p)),
+        configured,
         news_return: m.supportsNewsReturn,
         ...(p === "apple" ? { reason: appleSt.reason, platform: appleSt.platform } : {}),
       };
@@ -757,6 +1106,32 @@ export class Settings {
       integrity_invalid_threshold: this.integrity_invalid_threshold,
       adaptive_strategy_mode: this.adaptive_strategy_mode,
       pinned_strategy_id: this.pinned_strategy_id,
+      strategy_selection_enabled: this.strategy_selection_enabled,
+      allow_degraded_strategy_entries: this.allow_degraded_strategy_entries,
+      consensus_mode: this.consensus_mode,
+      operating_mode: this.operating_mode,
+      primary_provider: this.primary_provider,
+      approved_providers: this.approved_providers,
+      min_providers: this.min_providers,
+      consensus_single_provider_fallback_enabled: this.consensus_single_provider_fallback_enabled,
+      consensus_live_single_confirmed: this.consensus_live_single_confirmed,
+      consensus_max_prob_disagreement: this.consensus_max_prob_disagreement,
+      consensus_max_ev_disagreement_r: this.consensus_max_ev_disagreement_r,
+      consensus_min_calibration_samples: this.consensus_min_calibration_samples,
+      consensus_require_calibration_for_live: this.consensus_require_calibration_for_live,
+      consensus_secondary_provider: this.consensus_secondary_provider,
+      consensus_secondary_resolved: this.resolveSecondaryProvider(),
+      secondary_ai_base_url: this.secondary_ai_base_url ? validateProviderHttpUrl(this.secondary_ai_base_url, { allowLocalEndpoint: true }).ok ? this.secondary_ai_base_url : "[invalid_url]" : "",
+      secondary_ai_model: this.secondary_ai_model,
+      secondary_ai_allow_local: this.secondary_ai_allow_local,
+      secondary_ai_key_configured: Boolean(this.secondary_ai_api_key),
+      apple_bridge_url: this.apple_bridge_url ? validateProviderHttpUrl(this.apple_bridge_url, { allowLocalEndpoint: true }).ok ? this.apple_bridge_url : "[invalid_url]" : "",
+      apple_bridge_allow_local: this.apple_bridge_allow_local,
+      apple_bridge_configured: Boolean(this.apple_bridge_url),
+      apple_bridge_token_configured: Boolean(this.apple_bridge_token),
+      consensus_timeout_s: this.consensus_timeout_s,
+      health_ttl_s: this.health_ttl_s,
+      vault_error: this.vaultError,
     };
   }
 
@@ -785,6 +1160,23 @@ export class Settings {
       maker_fallback_taker: this.maker_fallback_taker,
       adaptive_strategy_mode: this.adaptive_strategy_mode,
       pinned_strategy_id: this.pinned_strategy_id,
+      strategy_selection_enabled: this.strategy_selection_enabled,
+      allow_degraded_strategy_entries: this.allow_degraded_strategy_entries,
+      consensus_mode: this.consensus_mode,
+      operating_mode: this.operating_mode,
+      primary_provider: this.primary_provider,
+      approved_providers: this.approved_providers,
+      min_providers: this.min_providers,
+      consensus_single_provider_fallback_enabled: this.consensus_single_provider_fallback_enabled,
+      consensus_live_single_confirmed: this.consensus_live_single_confirmed,
+      consensus_max_prob_disagreement: this.consensus_max_prob_disagreement,
+      consensus_max_ev_disagreement_r: this.consensus_max_ev_disagreement_r,
+      consensus_min_calibration_samples: this.consensus_min_calibration_samples,
+      consensus_require_calibration_for_live: this.consensus_require_calibration_for_live,
+      consensus_secondary_provider: this.consensus_secondary_provider,
+      consensus_secondary_resolved: this.resolveSecondaryProvider(),
+      secondary_ai_model: this.secondary_ai_model,
+      consensus_timeout_s: this.consensus_timeout_s,
     };
   }
 

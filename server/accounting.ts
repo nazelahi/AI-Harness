@@ -174,8 +174,18 @@ export function computeTradeFinancials(
   trade: TradeAccountingLike,
   attributedFundingUsdt?: number | null
 ): TradeFinancialBreakdown {
-  const partialGross = Number(trade.partial_realized_pnl_usdt ?? 0) || 0;
-  const partialFees = Math.max(0, Number(trade.partial_commissions_usdt ?? 0) || 0);
+  const partialGross =
+    trade.partial_realized_pnl_usdt != null && Number.isFinite(Number(trade.partial_realized_pnl_usdt))
+      ? Number(trade.partial_realized_pnl_usdt)
+      : Array.isArray(trade.partial_closes)
+        ? trade.partial_closes.reduce((acc, p) => acc + (Number(p?.gross_pnl_usdt) || 0), 0)
+        : 0;
+  const partialFees =
+    trade.partial_commissions_usdt != null && Number.isFinite(Number(trade.partial_commissions_usdt))
+      ? Math.max(0, Number(trade.partial_commissions_usdt))
+      : Array.isArray(trade.partial_closes)
+        ? trade.partial_closes.reduce((acc, p) => acc + Math.max(0, Number(p?.commission_usdt) || 0), 0)
+        : 0;
 
   let grossClosed = 0;
   if (trade.gross_pnl_usdt != null && Number.isFinite(Number(trade.gross_pnl_usdt))) {
@@ -341,6 +351,9 @@ export function computeAccountingLedger(
   let botFunding = 0;
   let botNet = 0;
   let botPartial = 0;
+  let openPartials = 0;
+  let openComm = 0;
+  let openFunding = 0;
   let unreconciledCount = 0;
 
   const symMap = new Map<string, SymbolAccountingSummary>();
@@ -386,9 +399,12 @@ export function computeAccountingLedger(
       symRow.net_pnl_usdt = roundUsd(symRow.net_pnl_usdt + fin.net_pnl_usdt, 4);
     } else if (t.status === "open" || t.status === "opening") {
       openTrades++;
-      // Open trades can already have accumulated partial closes and accrued funding
+      // Open trades can already have accumulated partial closes, entry commissions, and accrued funding
       botPartial += fin.partial_realized_pnl_usdt;
       botFunding += fin.funding_usdt;
+      openPartials += fin.partial_realized_pnl_usdt;
+      openComm += fin.commissions_usdt;
+      openFunding += fin.funding_usdt;
     }
   }
 
@@ -422,8 +438,9 @@ export function computeAccountingLedger(
   }
 
   const exNet = exGross - exComm + exFunding;
-  const accountedExNet = ledgerCount > 0 ? exNet : botNet + manualNet;
-  const reconciliationGap = ledgerCount > 0 ? exNet - (botNet + manualNet) : 0;
+  const accountedOpenDelta = openPartials - openComm + openFunding;
+  const accountedExNet = ledgerCount > 0 ? exNet : botNet + accountedOpenDelta + manualNet;
+  const reconciliationGap = ledgerCount > 0 ? exNet - (botNet + accountedOpenDelta + manualNet) : 0;
 
   const bySymbol = [...symMap.values()].sort(
     (a, b) => Math.abs(b.net_pnl_usdt) - Math.abs(a.net_pnl_usdt)

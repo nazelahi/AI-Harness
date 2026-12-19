@@ -101,7 +101,11 @@ export function ValidationView() {
   const handlePromoteStrategy = async (id: string, target: string) => {
     setActionBusy(true);
     try {
-      await post(`/api/strategies/${id}/promote`, { target, notes: "Dashboard operator action" });
+      await post(`/api/strategies/${id}/promote`, {
+        target,
+        ...(target === "APPROVED" ? { operator_approved: true } : {}),
+        notes: "Dashboard operator action",
+      });
       await load();
     } catch (e: any) {
       setErr(e?.message || String(e));
@@ -168,7 +172,13 @@ export function ValidationView() {
                   type="button"
                   className={currentMode === "pinned" ? "on" : ""}
                   disabled={actionBusy}
-                  onClick={() => handleModeToggle("pinned", pinnedId || strategiesList[0]?.strategy_id)}
+                  onClick={() => {
+                    const fallbackId =
+                      pinnedId ||
+                      strategiesList.find((r: any) => r.lifecycle_state !== "SUSPENDED" && r.lifecycle_state !== "RETIRED")?.strategy_id ||
+                      strategiesList[0]?.strategy_id;
+                    return handleModeToggle("pinned", fallbackId);
+                  }}
                 >
                   Pinned
                 </button>
@@ -229,7 +239,7 @@ export function ValidationView() {
                               Pin
                             </button>
                           ) : null}
-                          {state === "SUSPENDED" || state === "DEGRADED" ? (
+                          {state === "SUSPENDED" || state === "TESTNET_VALIDATED" ? (
                             <button
                               className="btn sm primary"
                               type="button"
@@ -238,6 +248,25 @@ export function ValidationView() {
                             >
                               Approve
                             </button>
+                          ) : state === "DEGRADED" ? (
+                            <>
+                              <button
+                                className="btn sm"
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => handlePromoteStrategy(rec.strategy_id, "ACTIVE")}
+                              >
+                                Reactivate
+                              </button>
+                              <button
+                                className="btn sm danger"
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => handlePromoteStrategy(rec.strategy_id, "SUSPENDED")}
+                              >
+                                Suspend
+                              </button>
+                            </>
                           ) : state === "APPROVED" ? (
                             <button
                               className="btn sm"

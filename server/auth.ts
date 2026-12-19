@@ -158,7 +158,7 @@ export class AuthManager {
   private claimedRecord: AuthFileData | null = null;
   private authFileCorrupt = false;
   private credentialGeneration = 0;
-  private failByIp = new Map<string, { count: number; lockoutUntilMs: number }>();
+  private failByIp = new Map<string, { count: number; lockoutUntilMs: number; lastFailMs?: number }>();
 
   constructor(opts: { authFilePath?: string; signingSecret?: string } = {}) {
     const defaultDir = resolveDataDir();
@@ -396,19 +396,27 @@ export class AuthManager {
   private recordFailure(clientKey = "global", now = Date.now(), label = "Invalid passcode"): never {
     if (this.failByIp.size > 2000) {
       for (const [k, v] of this.failByIp.entries()) {
-        if (v.lockoutUntilMs <= now) this.failByIp.delete(k);
+        const lastFailMs = (v as { lastFailMs?: number }).lastFailMs ?? 0;
+        if (v.lockoutUntilMs <= now && (!lastFailMs || now - lastFailMs > MAX_LOCKOUT_SEC * 1000)) {
+          this.failByIp.delete(k);
+        }
         if (this.failByIp.size <= 1500) break;
       }
     }
-    const cur = this.failByIp.get(clientKey) || { count: 0, lockoutUntilMs: 0 };
+    const prev = this.failByIp.get(clientKey) as { count: number; lockoutUntilMs: number; lastFailMs?: number } | undefined;
+    const expiredLockout = Boolean(prev && prev.lockoutUntilMs > 0 && prev.lockoutUntilMs <= now);
+    const staleFailures = Boolean(prev?.lastFailMs && now - prev.lastFailMs > MAX_LOCKOUT_SEC * 1000);
+    const cur = !prev || expiredLockout || staleFailures
+      ? { count: 0, lockoutUntilMs: 0, lastFailMs: now }
+      : { count: prev.count, lockoutUntilMs: prev.lockoutUntilMs, lastFailMs: now };
     cur.count += 1;
     if (cur.count >= MAX_FAILS_BEFORE_LOCKOUT) {
       const retrySec = Math.min(MAX_LOCKOUT_SEC, 60 * Math.pow(2, cur.count - MAX_FAILS_BEFORE_LOCKOUT));
       cur.lockoutUntilMs = now + retrySec * 1000;
-      this.failByIp.set(clientKey, cur);
+      this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number });
       throw new AuthLockoutError(retrySec);
     }
-    this.failByIp.set(clientKey, cur);
+    this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number });
     const left = MAX_FAILS_BEFORE_LOCKOUT - cur.count;
     throw new Error(cur.count >= 2 ? `${label} (${left} attempt${left === 1 ? "" : "s"} left)` : label);
   }
