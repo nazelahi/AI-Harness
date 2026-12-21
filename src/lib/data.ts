@@ -27,6 +27,9 @@ export async function loadOverview() {
     if (prevSym && nextSym && prevSym !== nextSym) {
       sendWatch();
       loadMarket().catch(() => {});
+      loadNeuralCoreSnapshot(nextSym).catch(() => {});
+      clearReadings();
+      if (currentChartType() !== "candles") loadReadings().catch(() => {});
     }
   } catch (e: any) {
     if (!e?.authRequired) setState({ apiError: String(e?.message || e) });
@@ -144,7 +147,7 @@ export async function saveProviderConfig(payload: Record<string, any>) {
 }
 
 export function selectSymbol(symbol: string) {
-  setState({ symbol, mkt: null });
+  setState({ symbol, mkt: null, book: null });
   sendWatch();
   loadMarket().catch((e: any) => setState({ apiError: String(e?.message || e) }));
   loadNeuralCoreSnapshot(symbol).catch(() => {});
@@ -243,6 +246,7 @@ export function connectSocket() {
       }
       else if (kind === "settings") {
         soon("ov", loadOverview);
+        soon("mon", loadMonitor);
         soon("nc", () => loadNeuralCoreSnapshot());
       }
       else if (kind === "reading" || kind === "readings_backfill") onReadingEvent(msg.data?.symbol);

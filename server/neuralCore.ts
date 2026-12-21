@@ -291,7 +291,16 @@ export class NeuralCoreHub {
       while (this.recentIds.length > MAX_RECENT_DECISIONS) {
         const dropId = this.recentIds.pop();
         if (dropId && dropId !== ev.decisionId) {
+          const dropped = this.decisions.get(dropId);
           this.decisions.delete(dropId);
+          if (dropped) {
+            const symList = this.symbolOrder.get(dropped.symbol);
+            if (symList) {
+              const filtered = symList.filter((id) => id !== dropId);
+              if (filtered.length > 0) this.symbolOrder.set(dropped.symbol, filtered);
+              else this.symbolOrder.delete(dropped.symbol);
+            }
+          }
         }
       }
     }

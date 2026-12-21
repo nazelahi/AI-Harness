@@ -1,14 +1,15 @@
 "use client";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import {
-  ArrowLeftRight, ChartNoAxesCombined, Info, KeyRound, LayoutGrid, LogOut, Moon, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Sun, Workflow,
+  ArrowLeftRight, ChartNoAxesCombined, Check, Droplets, Info, KeyRound, LayoutGrid, LogOut, Moon, Newspaper, OctagonX, RotateCcw, ScrollText, Search, ShieldCheck, SlidersHorizontal, Sun, Workflow,
 } from "lucide-react";
 import { logoutSession, post } from "@/lib/api";
 import { loadOverview, selectSymbol, selectTf } from "@/lib/data";
 import { getState, openConfirm, openPrompt, setState, showNotice, useStore, venueOf } from "@/lib/store";
 import { age, isNum, sg, short, ud } from "@/lib/format";
 import { sound } from "@/lib/sound";
-import { useTheme } from "@/lib/theme";
+import { THEME_OPTIONS, useTheme, type ThemeMode } from "@/lib/theme";
 import { SoundControls } from "./MacOSToasts";
 import { CoinLogo, ModelLogo, Seg, Switch, VenueLogo } from "./ui";
 
@@ -62,6 +63,10 @@ const COMMANDS: { cmd: string; desc: string }[] = [
   { cmd: "STRAT", desc: "Strategy settings" },
   { cmd: "CONFIG", desc: "System config" },
   { cmd: "UNIV", desc: "Universe / symbols" },
+  { cmd: "THEME", desc: "Cycle theme (Dark / Light / Deep Cyan)" },
+  { cmd: "DARK", desc: "Dark Teal theme" },
+  { cmd: "LIGHT", desc: "Frosted Light theme" },
+  { cmd: "CYAN", desc: "Deep Cyan theme" },
   { cmd: "INFO", desc: "App guide & how functions work" },
   { cmd: "HELP", desc: "Command help" },
 ];
@@ -71,6 +76,118 @@ const VIEWS = [
   ["trades", "F3", "Trades", ArrowLeftRight], ["news", "F4", "News", Newspaper], ["log", "F5", "Log", ScrollText],
 ] as const;
 
+function ThemeIcon({ mode }: { mode: ThemeMode }) {
+  if (mode === "light") return <Sun size={15} strokeWidth={1.75} aria-hidden="true" />;
+  if (mode === "crimson") return <Droplets size={15} strokeWidth={1.75} aria-hidden="true" />;
+  return <Moon size={15} strokeWidth={1.75} aria-hidden="true" />;
+}
+
+function ThemePicker({ theme, onSelect }: { theme: ThemeMode; onSelect: (mode: ThemeMode) => void }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; right: number }>({ top: 52, right: 16 });
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const activeOpt = THEME_OPTIONS.find((o) => o.id === theme) ?? THEME_OPTIONS[0];
+
+  const syncPos = () => {
+    const el = btnRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setPos({
+      top: Math.round(r.bottom + 8),
+      right: Math.max(12, Math.round(window.innerWidth - r.right)),
+    });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    syncPos();
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (btnRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    const onViewport = () => syncPos();
+    const onClosePopovers = () => setOpen(false);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onViewport);
+    window.addEventListener("scroll", onViewport, true);
+    window.addEventListener("calibrain:close-popovers", onClosePopovers);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onViewport);
+      window.removeEventListener("scroll", onViewport, true);
+      window.removeEventListener("calibrain:close-popovers", onClosePopovers);
+    };
+  }, [open]);
+
+  return (
+    <div className="theme-menu">
+      <button
+        ref={btnRef}
+        type="button"
+        className={`iconbtn${open ? " on" : ""}`}
+        aria-label={`Theme: ${activeOpt.label}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        data-tip={`Theme · ${activeOpt.label}`}
+        onClick={() => {
+          if (!open) syncPos();
+          setOpen((v) => !v);
+        }}
+      >
+        <ThemeIcon mode={theme} />
+      </button>
+      {open && typeof document !== "undefined" && createPortal(
+        <div
+          ref={popRef}
+          className="theme-pop"
+          role="menu"
+          aria-label="Select color theme"
+          style={{ top: `${pos.top}px`, right: `${pos.right}px` }}
+        >
+          <div className="theme-pop-hdr">Color Theme</div>
+          {THEME_OPTIONS.map((opt) => {
+            const active = opt.id === theme;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                className={`theme-opt${active ? " on" : ""}`}
+                onClick={() => {
+                  onSelect(opt.id);
+                  setOpen(false);
+                }}
+              >
+                <span
+                  className="theme-swatch"
+                  style={{ background: opt.bg }}
+                  aria-hidden="true"
+                >
+                  <span className="theme-swatch-dot" style={{ background: opt.accent }} />
+                </span>
+                <span className="theme-opt-txt">
+                  <span className="theme-opt-lbl">{opt.label}</span>
+                  <span className="theme-opt-desc">{opt.desc}</span>
+                </span>
+                {active && <Check size={14} strokeWidth={2.2} className="theme-opt-chk" aria-hidden="true" />}
+              </button>
+            );
+          })}
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+}
+
 /** Header: brand, the symbol / command field, the screens, and the switches that change what the bot does. */
 export function AppHeader() {
   const symbol = useStore((s) => s.symbol);
@@ -79,7 +196,7 @@ export function AppHeader() {
   const hint = useStore((s) => s.cmdHint);
   const auth = useStore((s) => s.auth);
   const panelCustomized = useStore((s) => s.panelCustomized);
-  const [theme, toggleTheme] = useTheme();
+  const [theme, toggleTheme, setTheme] = useTheme();
   const locked = auth.checked && auth.requiresAuth && !auth.authenticated;
   const input = useRef<HTMLInputElement>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -128,10 +245,14 @@ export function AppHeader() {
     if (tfm) return selectTf(tfm);
     if (views[raw]) return setState({ view: views[raw] });
     if (raw === "ASK" || raw === "PRB") return ask(raw === "PRB");
-    if (raw === "KEYS") return setState({ modal: { kind: "keys" } });
+    if (raw === "KEYS" || raw === "MODEL") return setState({ modal: { kind: "keys" } });
     if (raw === "STRAT" || raw === "STRATEGY") return setState({ modal: { kind: "strategy" } });
     if (["CONFIG", "CFG", "SET", "SETTINGS", "PREFS", "VENUE"].includes(raw)) return setState({ modal: { kind: "config" } });
     if (raw === "UNIV" || raw === "SYMBOLS" || raw === "SYM") return setState({ modal: { kind: "universe" } });
+    if (raw === "THEME") return toggleTheme();
+    if (raw === "DARK") return setTheme("dark");
+    if (raw === "LIGHT") return setTheme("light");
+    if (raw === "CYAN" || raw === "RED" || raw === "CRIMSON") return setTheme("crimson");
     if (raw === "INFO" || raw === "GUIDE") return setState({ modal: { kind: "info" } });
     if (raw === "HELP" || raw === "?") return setState({ modal: { kind: "help" } });
     if (sym) return selectSymbol(sym);
@@ -266,15 +387,7 @@ export function AppHeader() {
               <button className="iconbtn" type="button" onClick={() => setState({ modal: { kind: "info" } })} aria-label="App info and guide" data-tip="How this app works & function guide">
                 <Info size={15} strokeWidth={1.75} aria-hidden="true" />
               </button>
-              <button
-                className="iconbtn"
-                type="button"
-                onClick={toggleTheme}
-                aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-                data-tip={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              >
-                {theme === "dark" ? <Sun size={15} strokeWidth={1.75} aria-hidden="true" /> : <Moon size={15} strokeWidth={1.75} aria-hidden="true" />}
-              </button>
+              <ThemePicker theme={theme} onSelect={setTheme} />
             </div>
             <button className="btn danger hdr-kill" type="button" onClick={onKill} data-tip="Close bot positions, cancel orders, stop trading">
               <OctagonX size={15} strokeWidth={1.8} aria-hidden="true" />Stop all
@@ -545,11 +658,12 @@ export function Alerts({ onRetry }: { onRetry?: () => void }) {
       );
     }
     if (ov.kairos.last_error) a.push(<div key="ke" className="alert crit"><b>{ov.kairos.label || "Model"} error.</b> {ov.kairos.last_error}</div>);
-    if (ov.account?.reconciliation_pending) {
+    if (ov.account?.reconciliation_pending || ov.reconciliation_pending) {
       a.push(<div key="rec" className="alert crit"><b>Reconciliation pending.</b> Startup position state awaits exchange confirmation; automation stays paused.<a href="#" onClick={logs}>View diagnostics</a></div>);
     }
-    if (ov.account?.halted_reason) {
-      a.push(<div key="h" className="alert crit"><b>Trading halted.</b> {ov.account.halted_reason}<a href="#" onClick={logs}>View diagnostics</a></div>);
+    const haltedReason = ov.account?.halted_reason || ov.halted_reason;
+    if (haltedReason) {
+      a.push(<div key="h" className="alert crit"><b>Trading halted.</b> {haltedReason}<a href="#" onClick={logs}>View diagnostics</a></div>);
     }
     if (ov.executor_error) {
       a.push(<div key="x" className="alert crit"><b>{v.label}.</b> {ov.executor_error}<a href="#" onClick={keys}>Open keys</a></div>);

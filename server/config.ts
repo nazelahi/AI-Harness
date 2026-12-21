@@ -351,7 +351,8 @@ export function saveEnv(updates: Record<string, string>): void {
   for (const [k, v] of Object.entries(updates)) {
     if (v === undefined || v === null) continue;
     if (typeof v === "number" && !Number.isFinite(v)) continue;
-    process.env[k] = v;
+    if (v === "NaN" || v === "Infinity" || v === "-Infinity") continue;
+    process.env[k] = String(v);
     if (SECRET_ENV_KEYS.has(k)) {
       secretUpdates[k] = v;
     } else {
@@ -503,7 +504,7 @@ export class Settings {
   strategy_selection_enabled: boolean;
   /** Explicit opt-in policy required before DEGRADED strategies may open new positions. */
   allow_degraded_strategy_entries: boolean;
-  /** Phase 3.1 Universal AI provider operating mode (defaults to DUAL_PROVIDER_REQUIRED). */
+  /** Phase 3.1 Universal AI provider operating mode (defaults to SINGLE_PROVIDER). */
   consensus_mode: ConsensusModeSetting;
   /** Primary AI provider ID. */
   primary_provider: AIProviderId;
@@ -536,6 +537,7 @@ export class Settings {
   max_portfolio_corr_risk_pct: number;
   max_pairwise_corr: number;
   corr_lookback_bars: number;
+  probe_rate: number;
   binance_keys: Record<VenueName, [string, string]>;
   vaultError: string | null = null;
   private envOverlay: Record<string, string | undefined>;
@@ -547,7 +549,7 @@ export class Settings {
       if (savedRaw) {
         const saved = JSON.parse(savedRaw) as Record<string, string>;
         for (const [k, v] of Object.entries(saved)) {
-          if (typeof v === "string") src[k] = v;
+          if (typeof v === "string" && !(src[k] || "").trim()) src[k] = v;
         }
       }
     } catch {
@@ -595,6 +597,7 @@ export class Settings {
     this.tpsl_trigger = src.CTB_TPSL_TRIGGER === "MarkPrice" ? "MarkPrice" : "LastPrice";
     this.trading_enabled = envBool("CTB_TRADING_ENABLED", false, src);
     this.exploration_mode = envBool("CTB_EXPLORATION", false, src);
+    this.probe_rate = Math.max(0, Math.min(0.5, envNum("CTB_PROBE_RATE", 0.05, src)));
     this.explore_min_lean_r = envNum("CTB_EXPLORE_MIN_LEAN_R", 0.05, src);
     this.explore_risk_pct = envNum("CTB_EXPLORE_RISK_PCT", 0.1, src);
     this.bracket_mode = (src.CTB_BRACKET_MODE || "vol").trim().toLowerCase();
@@ -674,32 +677,34 @@ export class Settings {
     this.pinned_strategy_id = (src.CTB_PINNED_STRATEGY_ID || "").trim();
     this.strategy_selection_enabled = envBool("CTB_STRATEGY_SELECTION_ENABLED", true, src);
     this.allow_degraded_strategy_entries = envBool("CTB_ALLOW_DEGRADED_STRATEGY_ENTRIES", false, src);
-    const rawConsensusMode = (src.CTB_CONSENSUS_MODE || "DUAL_PROVIDER_REQUIRED").trim().toUpperCase();
+    const rawConsensusMode = (src.CTB_CONSENSUS_MODE || "SINGLE_PROVIDER").trim().toUpperCase();
     this.consensus_mode =
       rawConsensusMode === "ADAPTIVE_PROVIDER"
         ? "ADAPTIVE_PROVIDER"
-        : rawConsensusMode === "SINGLE_PROVIDER"
-          ? "SINGLE_PROVIDER"
+        : rawConsensusMode === "DUAL_PROVIDER_REQUIRED"
+          ? "DUAL_PROVIDER_REQUIRED"
           : rawConsensusMode === "SINGLE_PROVIDER_FALLBACK"
             ? "SINGLE_PROVIDER_FALLBACK"
             : rawConsensusMode === "CONSENSUS_DISABLED"
               ? "CONSENSUS_DISABLED"
-              : "DUAL_PROVIDER_REQUIRED";
-    this.consensus_single_provider_fallback_enabled = envBool("CTB_CONSENSUS_SINGLE_PROVIDER_FALLBACK", false, src);
-    this.consensus_live_single_confirmed = envBool("CTB_CONSENSUS_SINGLE_LIVE_CONFIRMED", false, src);
+              : "SINGLE_PROVIDER";
+    this.consensus_single_provider_fallback_enabled = envBool("CTB_CONSENSUS_SINGLE_PROVIDER_FALLBACK", true, src);
+    this.consensus_live_single_confirmed = envBool("CTB_CONSENSUS_SINGLE_LIVE_CONFIRMED", true, src);
     this.consensus_max_prob_disagreement = envNum("CTB_CONSENSUS_MAX_PROB_DISAGREEMENT", 0.2, src);
     this.consensus_max_ev_disagreement_r = envNum("CTB_CONSENSUS_MAX_EV_DISAGREEMENT_R", 0.4, src);
     this.consensus_min_calibration_samples = envInt("CTB_CONSENSUS_MIN_CALIBRATION_SAMPLES", 20, src);
     this.consensus_require_calibration_for_live = envBool("CTB_CONSENSUS_REQUIRE_CALIBRATION_FOR_LIVE", true, src);
     const rawSecMode = (src.CTB_CONSENSUS_SECONDARY_PROVIDER || "auto").trim().toLowerCase();
     this.consensus_secondary_provider =
-      rawSecMode === "apple"
-        ? "apple"
-        : rawSecMode === "openai_compatible"
-          ? "openai_compatible"
-          : rawSecMode === "apple_bridge"
-            ? "apple_bridge"
-            : "auto";
+      rawSecMode === "gemini"
+        ? "gemini"
+        : rawSecMode === "apple"
+          ? "apple"
+          : rawSecMode === "openai_compatible"
+            ? "openai_compatible"
+            : rawSecMode === "apple_bridge"
+              ? "apple_bridge"
+              : "auto";
     this.secondary_ai_base_url = (src.CTB_SECONDARY_AI_BASE_URL || "").trim();
     this.secondary_ai_model = (src.CTB_SECONDARY_AI_MODEL || "").trim();
     this.secondary_ai_allow_local = envBool("CTB_SECONDARY_AI_ALLOW_LOCAL", false, src);
@@ -709,7 +714,7 @@ export class Settings {
     this._apple_bridge_token_init = (process.env.CTB_APPLE_BRIDGE_TOKEN || src.CTB_APPLE_BRIDGE_TOKEN || "").trim();
     this.consensus_timeout_s = envNum("CTB_CONSENSUS_TIMEOUT_S", 20, src);
     this.health_ttl_s = Math.max(5, envInt("CTB_PROVIDER_HEALTH_TTL_S", 300, src));
-    this.min_providers = Math.max(1, Math.min(2, envInt("CTB_MIN_PROVIDERS", 2, src)));
+    this.min_providers = Math.max(1, Math.min(2, envInt("CTB_MIN_PROVIDERS", 1, src)));
     if (src.CTB_APPROVED_PROVIDERS !== undefined) {
       const parsedApproved = src.CTB_APPROVED_PROVIDERS.split(",")
         .map((p) => normalizeProviderId(p))
@@ -717,8 +722,10 @@ export class Settings {
       this.approved_providers = Array.from(new Set(parsedApproved));
     } else {
       const defaults: AIProviderId[] = [this.primary_provider];
-      const sec = this.resolveSecondaryProvider();
-      if (!defaults.includes(sec)) defaults.push(sec);
+      if (this.operating_mode !== "SINGLE_PROVIDER") {
+        const sec = this.resolveSecondaryProvider();
+        if (!defaults.includes(sec)) defaults.push(sec);
+      }
       this.approved_providers = defaults;
     }
 
@@ -766,6 +773,7 @@ export class Settings {
    * Honors explicit primary/secondary choices without hardcoding Apple or Gemini.
    */
   resolveSecondaryProvider(): SecondaryProviderKind {
+    if (this.consensus_secondary_provider === "gemini") return "gemini";
     if (this.consensus_secondary_provider === "apple") return "apple";
     if (this.consensus_secondary_provider === "openai_compatible") return "openai_compatible";
     if (this.consensus_secondary_provider === "apple_bridge") return "apple_bridge";
@@ -792,6 +800,21 @@ export class Settings {
     reason: string | null;
   } {
     const provider = this.resolveSecondaryProvider();
+    if (provider === "gemini") {
+      const hasKey = Boolean(this.getModelApiKey("gemini"));
+      return {
+        provider,
+        mode: this.consensus_secondary_provider,
+        configured: hasKey,
+        available: false,
+        state: hasKey ? "CONFIGURED" : "NOT_CONFIGURED",
+        label: "Google Gemini",
+        model: this.getModelId("gemini"),
+        reason: hasKey
+          ? "API key configured; runtime test inference required before reporting AVAILABLE"
+          : "GEMINI_API_KEY not configured",
+      };
+    }
     if (provider === "apple") {
       const st = appleIntelligenceStatus();
       return {
@@ -1022,6 +1045,8 @@ export class Settings {
       horizon_bars: this.horizon_bars,
       atr_tf: this.atr_tf,
       horizon_minutes: this.horizon_bars * this.decision_tf_minutes,
+      sl_sigma: this.sl_sigma,
+      min_sl_bp_vol: this.min_sl_bp_vol,
       sl_atr: this.sl_atr,
       tp_atr: this.tp_atr,
       min_sl_bp: this.min_sl_bp,

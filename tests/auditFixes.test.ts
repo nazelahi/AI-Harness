@@ -495,3 +495,280 @@ test("Audit B: computeCorrelationMatrix computes pairwise BTC beta when BTCUSDT 
   assert.ok(Number.isFinite(mat.btc_beta.ETHUSDT));
   assert.notEqual(mat.btc_beta.ETHUSDT, 0.85);
 });
+
+test("Audit C: hasReadyAiProvider, resolveEffectiveAiProvider, startBackfill fallback routing, and setModel approved_providers sync", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-auditc-"));
+  const prevEnv = {
+    CALIBRAIN_DATA_DIR: process.env.CALIBRAIN_DATA_DIR,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    CTB_MODEL_PROVIDER: process.env.CTB_MODEL_PROVIDER,
+    CTB_PRIMARY_PROVIDER: process.env.CTB_PRIMARY_PROVIDER,
+    CTB_APPROVED_PROVIDERS: process.env.CTB_APPROVED_PROVIDERS,
+  };
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    closeDb();
+    initDb();
+    const s = new Settings();
+    s.getModelApiKey = () => "";
+    s.model_provider = "gemini";
+    s.primary_provider = "gemini";
+    s.atr_tf = s.decision_tf;
+    s.consensus_mode = "ADAPTIVE_PROVIDER";
+    s.consensus_secondary_provider = "openai_compatible";
+    s.secondary_ai_base_url = "https://api.example.com/v1";
+    s.secondary_ai_model = "gpt-test";
+    s.approved_providers = ["gemini", "openai_compatible"];
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    assert.equal(eng.kairos.configured, false);
+    assert.equal(eng.hasReadyAiProvider(), true);
+    assert.equal(eng.resolveEffectiveAiProvider(), "openai_compatible");
+
+    // Seed bars so startBackfill executes and verify providerOverride routes to openai_compatible
+    const sym = s.symbols[0]!;
+    const st = eng.store.get(sym);
+    const now = Date.now() - 40 * 300_000;
+    for (let i = 0; i < 40; i++) {
+      const px = 50_000 + i * 10;
+      st.upsertBar(s.decision_tf, { t: now + i * 300_000, o: px, h: px + 20, l: px - 20, c: px, v: 100, turnover: 5_000_000, closed: true });
+    }
+    const calledWith: Array<string | undefined> = [];
+    (eng as any).callKairosSystemOne = async (_state: any, _qs: any, prov?: string) => {
+      calledWith.push(prov);
+      return { raw: { answers: {} }, latencyMs: 10, attempts: 1 };
+    };
+    const bf = eng.startBackfill(sym, 5);
+    assert.equal(bf.ok, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(calledWith.length > 0 && calledWith[0] === "openai_compatible");
+
+    // setModel validates distinct primary/secondary in DUAL_PROVIDER_REQUIRED and syncs approved_providers
+    s.approved_providers = ["gemini"];
+    s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
+    s.consensus_secondary_provider = "openai_compatible";
+    await assert.rejects(() => eng.setModel("openai_compatible"), /must be distinct/);
+
+    s.consensus_mode = "ADAPTIVE_PROVIDER";
+    s.consensus_secondary_provider = "apple_bridge";
+    await eng.setModel("openai_compatible");
+    assert.equal(s.primary_provider, "openai_compatible");
+    assert.ok(s.approved_providers.includes("openai_compatible"));
+    eng.persistence.clear();
+  } finally {
+    closeDb();
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+      else delete process.env[k];
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Audit D: uncertain IOC fallback preserves provisional trade with cb_fb clientOrderId and halts trading", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-auditd-"));
+  const prevDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  try {
+    closeDb();
+    initDb();
+    const s = new Settings();
+    s.maker_fallback_taker = true;
+    s.min_edge_r = 0;
+    s.max_spread_bp = 1000;
+    s.max_entry_slip_bp = 50;
+    const eng = new Engine(s, { persistenceDir: dir });
+
+    eng.privateClient = {
+      getPositions: async () => [],
+      placeOrder: async () => {
+        throw new BinanceError(-4116, "IOC timeout", { httpStatus: 504, retryable: true, uncertain: true });
+      },
+    } as any;
+    (eng as any).getVenueBbo = async () => ({ bid1: 50_000, ask1: 50_001 });
+
+    const tr = {
+      id: 101,
+      run_id: 1,
+      decision_id: 77,
+      symbol: "BTCUSDT",
+      side: "long",
+      position_side: "LONG",
+      mode: "strict",
+      status: "opening",
+      entry_mode: "maker",
+      opened_ts: Date.now() / 1000,
+      closed_ts: null,
+      ref_price: 50_000,
+      decision_price: 50_000,
+      entry_price: 50_000,
+      exit_price: null,
+      requested_qty: 0.1,
+      qty: 0,
+      notional: 0,
+      risk_usd: 10,
+      ev_r: 0.4,
+      sl_price: 49_900,
+      tp_price: 50_100,
+      exchange_sl_price: 49_900,
+      horizon_min: 30,
+      fees: 0,
+      pnl_usdt: null,
+      realized_pnl: null,
+      r_multiple: null,
+      r_mult: null,
+      close_reason: null,
+      entry_slip_bp: 0,
+      exit_slip_bp: null,
+      exit_fills: null,
+      entry_wait_ms: 0,
+      entry_latency_ms: 5,
+      sl_order_id: null,
+      tp_order_id: null,
+      reconciled: false,
+      protection_verified: false,
+      order_state: "submitting",
+      client_order_id: "cb_e77_orig",
+      order_id: null,
+    } as any;
+    eng.trades.push(tr);
+    const ok = await (eng as any).attemptMakerFallbackTaker(
+      tr,
+      { tickSize: "0.1", qtyStep: "0.001", minQty: 0.001, maxQty: 100, marketQtyStep: "0.001", marketMinQty: 0.001, marketMaxQty: 100, minNotional: 5, minPrice: 1, maxPrice: 1_000_000 },
+      (eng as any).killEpoch,
+      "maker_postonly_reject"
+    );
+    assert.equal(ok, false);
+    assert.equal(tr.status, "opening");
+    assert.equal(tr.order_state, "uncertain");
+    assert.match(String(tr.client_order_id), /^cb_fb77_/);
+    assert.match(String(eng.haltedReason), /Uncertain IOC fallback/);
+    eng.persistence.clear();
+  } finally {
+    closeDb();
+    if (prevDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Audit E: post-leverage maker->market fallback resizes order against MARKET_LOT_SIZE instead of LOT_SIZE", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-audite-"));
+  const prevDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  try {
+    closeDb();
+    initDb();
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    s.trading_enabled = true;
+    s.strategy_selection_enabled = false;
+    s.entry_mode = "maker";
+    s.maker_allow_market_fallback = true;
+    s.maker_max_book_age_s = 10;
+    s.max_spread_bp = 50;
+    s.risk_per_trade_pct = 1;
+    s.max_open_risk_pct = 10;
+    s.max_notional_usdt = 10_000;
+    s.max_symbol_exposure_usdt = 20_000;
+    s.max_leverage = 5;
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    (eng as any).reconciliationPending = false;
+    (eng as any).haltedReason = null;
+    eng.riskState.halt_origin = null;
+    (eng.feed as any).pollVenueTicker = async () => {};
+    eng.accountState = {
+      wallet: { equity: 10_000, available: 10_000, unrealized_pnl: 0 },
+      daily_pnl: 0,
+      positions: [],
+    } as any;
+    await eng.reconcileDailyAccounting({
+      total: 10_000,
+      available: 10_000,
+      equity: 10_000,
+      unrealized_pnl: 0,
+    });
+
+    const nowSec = Date.now() / 1000;
+    const st = eng.store.get("BTCUSDT");
+    st.ticker = { symbol: "BTCUSDT", lastPrice: "50000", markPrice: "50000", bid1Price: "50000", ask1Price: "50005" };
+    st.ticker_ts = nowSec;
+    st.testnet_ticker = { lastPrice: "50000", bid1Price: "50000", ask1Price: "50005" };
+    st.testnet_ticker_ts = nowSec;
+    st.bids = [[50_000, 10]];
+    st.asks = [[50_005, 10]];
+    st.book_ts = nowSec;
+
+    const mutableBbo = { bid1: 50_000, ask1: 50_005, bookAgeS: 1, source: "orderbook" as const };
+    let bboCalls = 0;
+    (eng as any).getVenueBboWithAge = async () => {
+      bboCalls++;
+      if (bboCalls === 1) return { bid1: 50_000, ask1: 50_005, bookAgeS: 1, source: "orderbook" };
+      if (bboCalls === 2) return mutableBbo;
+      return { bid1: 50_000, ask1: 51_000, bookAgeS: 100, source: "orderbook" };
+    };
+
+    const placedOrders: any[] = [];
+    eng.privateClient = {
+      getWalletBalance: async () => ({ total: 10_000, available: 10_000, equity: 10_000, unrealized_pnl: 0 }),
+      getWallet: async () => ({ total: 10_000, available: 10_000, equity: 10_000, unrealized_pnl: 0 }),
+      getIncomeHistory: async () => ({ complete: true, rows: [], warning: null }),
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getSymbolLeverageBracket: async () => ({ maxLeverage: 20, notionalCap: 1_000_000 }),
+      getLeverageBracket: async () => ({ maxLeverage: 20, notionalCap: 1_000_000 }),
+      setLeverage: async () => {
+        mutableBbo.bookAgeS = 999; // invalidates prevCheck right after setLeverage
+        return { leverage: 5 };
+      },
+      placeOrder: async (params: any) => {
+        placedOrders.push(params);
+        return { order_id: "o_mkt_1", status: "Filled", executed_qty: Number(params.qty), avg_price: 50_000 };
+      },
+      placeProtectiveOrders: async () => ({ slOrder: { order_id: "sl1" }, tpOrder: { order_id: "tp1" }, verified: true }),
+    } as any;
+    (eng as any).resolveLiveFilters = async () => ({
+      tickSize: "0.1",
+      qtyStep: "0.001",
+      minQty: 0.001,
+      maxQty: 100,
+      marketQtyStep: "0.1",
+      marketMinQty: 0.1,
+      marketMaxQty: 100,
+      minNotional: 5,
+      minPrice: 1,
+      maxPrice: 1_000_000,
+    });
+    (eng as any).applyLeverageBracket = async () => 5;
+
+    const dec: any = {
+      id: 88,
+      run_id: 1,
+      ts: nowSec,
+      symbol: "BTCUSDT",
+      decision_tf: "5",
+      model_provider: "gemini",
+      action: "long",
+      price: 50_000,
+      sl_bp: 160,
+      tp_bp: 200,
+      horizon_min: 30,
+      latency_ms: 10,
+      decision_json: { ev_long_r: 0.5, ev_short_r: -0.2, exploration: false, strategy_id: "test" },
+    };
+    await (eng as any).executeSignal(dec);
+    assert.equal(placedOrders.length, 1, `Expected order placement; diagnostics: ${JSON.stringify(eng.diagnostics.slice(0, 5))}`);
+    assert.equal(placedOrders[0].orderType, "Market");
+    // 100 / 0.016 = 6250 USDT / 50000 = 0.125 (maker LOT_SIZE 0.001) -> floored to MARKET_LOT_SIZE 0.1 step => "0.1"
+    assert.equal(placedOrders[0].qty, "0.1");
+    eng.persistence.clear();
+  } finally {
+    closeDb();
+    if (prevDir !== undefined) process.env.CALIBRAIN_DATA_DIR = prevDir;
+    else delete process.env.CALIBRAIN_DATA_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

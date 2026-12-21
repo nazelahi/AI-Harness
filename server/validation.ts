@@ -36,6 +36,7 @@ export interface ChronologicalSplitResult {
   validation: SplitSummary;
   oos: SplitSummary;
   overlapDetected: boolean;
+  warning?: string;
 }
 
 export interface PerformanceMetrics {
@@ -198,6 +199,11 @@ export function buildChronologicalSplits(
     rows,
   });
 
+  const warning =
+    valRows.length === 0 && n >= 3 && embargoSec > 0
+      ? `Embargo (${embargoSec}s) spans the entire validation window; validation split is empty`
+      : undefined;
+
   return {
     version: opts.version || "split-v1",
     datasetHash,
@@ -208,6 +214,7 @@ export function buildChronologicalSplits(
     validation: summarize("VALIDATION", valRows, purgedVal),
     oos: summarize("UNTOUCHED_OOS", oosRows, 0),
     overlapDetected,
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -423,7 +430,8 @@ export function applyMultipleTestingControls(
   sharpeRatio: number | null,
   sampleSize: number,
   nTrials: number,
-  baseAlpha = 0.05
+  baseAlpha = 0.05,
+  annualizationPeriods = 252
 ): MultipleTestingResult {
   const trials = Math.max(1, Math.floor(nTrials));
   const bonferroniAlpha = r4(baseAlpha / trials);
@@ -439,7 +447,8 @@ export function applyMultipleTestingControls(
   }
   // Bailey & López de Prado approximate expected max Sharpe penalty under null:
   // sqrt(2 * ln(nTrials) * (annualizationPeriods / sampleSize))
-  const penalty = trials > 1 ? Math.sqrt((2 * Math.log(trials)) * (252 / Math.max(1, sampleSize))) : 0;
+  const ann = Number.isFinite(annualizationPeriods) && annualizationPeriods > 0 ? annualizationPeriods : 252;
+  const penalty = trials > 1 ? Math.sqrt((2 * Math.log(trials)) * (ann / Math.max(1, sampleSize))) : 0;
   const deflated = r4(sharpeRatio - penalty);
   const warning = trials > 1 && deflated <= 0;
   return {

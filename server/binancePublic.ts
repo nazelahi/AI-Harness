@@ -126,6 +126,7 @@ export async function universeCandidates(universe: any[], selected: string[], th
     const u = bySym.get(sym) || {};
     const book = depthBySym.get(sym) || { ok: false, reason: "not checked" };
     const uType = String(main[sym] || u.asset_type || "crypto").toLowerCase();
+    const isLiveVenue = venueRest === MAINNET_REST;
     return {
       symbol: sym,
       base: sym.replace(/USDT$/, ""),
@@ -134,9 +135,12 @@ export async function universeCandidates(universe: any[], selected: string[], th
       last: u.last ?? null,
       asset_type: uType === "coin" ? "crypto" : uType,
       mainnet: sym in main,
+      venue_listed: sym in test,
+      // Legacy alias: reflects listing on the active order venue (venueRest).
       testnet: sym in test,
       depth: book,
-      testnet_book: book,
+      mainnet_book: isLiveVenue ? book : null,
+      testnet_book: isLiveVenue ? null : book,
       selected: selected.includes(sym),
       active: selected.includes(sym),
     };
@@ -207,6 +211,7 @@ export class BinancePublicFeed {
   decisionTf: string | null = null;
   private watchSymbol: string | null = null;
   private watchTf: string | null = null;
+  private clientWatches = new Map<string, { symbol: string; tf: string }>();
   private priceFallbackTimer: ReturnType<typeof setInterval> | null = null;
   private venueTickerTimer: ReturnType<typeof setInterval> | null = null;
   private priceFallbackBusy = false;
@@ -510,6 +515,37 @@ export class BinancePublicFeed {
     this.watchTf = tf;
   }
 
+  /** Track an individual WebSocket client's watched symbol/timeframe without overwriting other tabs. */
+  setClientWatch(clientId: string, symbol: string, tf: string) {
+    this.clientWatches.set(clientId, { symbol, tf });
+    this.watchSymbol = symbol;
+    this.watchTf = tf;
+  }
+
+  clearClientWatch(clientId: string) {
+    this.clientWatches.delete(clientId);
+  }
+
+  /** Update the venue REST endpoint and keep the 8s testnet ticker polling timer in sync. */
+  setVenueRest(venueRest: string) {
+    this.venueRest = venueRest;
+    this.syncVenueTickerTimer();
+  }
+
+  private syncVenueTickerTimer() {
+    if (this.venueTickerTimer) {
+      clearInterval(this.venueTickerTimer);
+      this.venueTickerTimer = null;
+    }
+    if (!this.stopped && this.venueRest !== MAINNET_REST) {
+      this.venueTickerTimer = setInterval(() => {
+        if (!this.stopped) {
+          void this.pollVenueTickers().catch((err) => this.reportError("venue_ticker_poll", err));
+        }
+      }, 8_000);
+    }
+  }
+
   /**
    * REST price fallback. On some networks the public websocket delivers only depth
    * events and no kline/ticker/trade events. When price-bearing WS events are
@@ -586,38 +622,46 @@ export class BinancePublicFeed {
             }
           }
         }
-        await Promise.all(
-          this.store.symbols.map(async (symbol) => {
-            const [oi, trades] = await Promise.all([
-              binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol }).catch((err) => { this.reportError("rest_poll", err); return null; }),
-              binanceGet(MAINNET_REST, "/fapi/v1/aggTrades", { symbol, limit: 100 }).catch((err) => { this.reportError("rest_poll", err); return null; }),
-            ]);
-            const st = this.store.get(symbol);
-            const oiQty = Number(oi?.openInterest);
-            if (Number.isFinite(oiQty) && oiQty > 0) {
-              const mark = Number(st.ticker.markPrice || st.ticker.lastPrice || 0);
-              st.ticker = { ...st.ticker, openInterest: oiQty, openInterestValue: mark > 0 ? oiQty * mark : st.ticker.openInterestValue };
-            }
-            if (Array.isArray(trades) && trades.length) {
-              const lastId = this.lastAggId.get(symbol) ?? 0;
-              let maxId = lastId;
-              for (const r of trades) {
-                const id = Number(r?.a);
-                if (!Number.isFinite(id) || id <= lastId) continue;
-                if (id > maxId) maxId = id;
-                const ts = Number(r?.T);
-                const px = Number(r?.p);
-                const qty = Number(r?.q);
-                if (!Number.isFinite(ts) || !Number.isFinite(px) || !Number.isFinite(qty) || px <= 0 || qty <= 0) continue;
-                st.addTrade(ts, r?.m ? "Sell" : "Buy", qty, px, 25_000);
+        const SYM_BATCH = 6;
+        for (let i = 0; i < this.store.symbols.length; i += SYM_BATCH) {
+          await Promise.all(
+            this.store.symbols.slice(i, i + SYM_BATCH).map(async (symbol) => {
+              const [oi, trades] = await Promise.all([
+                binanceGet(MAINNET_REST, "/fapi/v1/openInterest", { symbol }).catch((err) => { this.reportError("rest_poll", err); return null; }),
+                binanceGet(MAINNET_REST, "/fapi/v1/aggTrades", { symbol, limit: 100 }).catch((err) => { this.reportError("rest_poll", err); return null; }),
+              ]);
+              const st = this.store.get(symbol);
+              const oiQty = Number(oi?.openInterest);
+              if (Number.isFinite(oiQty) && oiQty > 0) {
+                const mark = Number(st.ticker.markPrice || st.ticker.lastPrice || 0);
+                st.ticker = { ...st.ticker, openInterest: oiQty, openInterestValue: mark > 0 ? oiQty * mark : st.ticker.openInterestValue };
               }
-              if (maxId > lastId) this.lastAggId.set(symbol, maxId);
-            }
-          })
-        );
+              if (Array.isArray(trades) && trades.length) {
+                const lastId = this.lastAggId.get(symbol) ?? 0;
+                let maxId = lastId;
+                for (const r of trades) {
+                  const id = Number(r?.a);
+                  if (!Number.isFinite(id) || id <= lastId) continue;
+                  if (id > maxId) maxId = id;
+                  const ts = Number(r?.T);
+                  const px = Number(r?.p);
+                  const qty = Number(r?.q);
+                  if (!Number.isFinite(ts) || !Number.isFinite(px) || !Number.isFinite(qty) || px <= 0 || qty <= 0) continue;
+                  st.addTrade(ts, r?.m ? "Sell" : "Buy", qty, px, 25_000);
+                }
+                if (maxId > lastId) this.lastAggId.set(symbol, maxId);
+              }
+            })
+          );
+        }
       }
       const pairs = new Map<string, { symbol: string; tf: string }>();
-      if (this.watchSymbol && this.watchTf && this.store.symbols.includes(this.watchSymbol)) {
+      for (const w of this.clientWatches.values()) {
+        if (w.symbol && w.tf && this.store.symbols.includes(w.symbol)) {
+          pairs.set(`${w.symbol}:${w.tf}`, { symbol: w.symbol, tf: w.tf });
+        }
+      }
+      if (this.clientWatches.size === 0 && this.watchSymbol && this.watchTf && this.store.symbols.includes(this.watchSymbol)) {
         pairs.set(`${this.watchSymbol}:${this.watchTf}`, { symbol: this.watchSymbol, tf: this.watchTf });
       }
       if (this.decisionTf) {
@@ -628,22 +672,26 @@ export class BinancePublicFeed {
           for (const tf of TIMEFRAMES) pairs.set(`${sym}:${tf}`, { symbol: sym, tf });
         }
       }
-      await Promise.all(
-        Array.from(pairs.values()).map(async ({ symbol, tf }) => {
-          const rows = await binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 2 }).catch((err) => { this.reportError("rest_poll", err); return null; });
-          if (!Array.isArray(rows) || !rows.length) return;
-          const st = this.store.get(symbol);
-          const bars = normalizeBinanceBars(rows, tf, Date.now());
-          for (const bar of bars) {
-            const res = st.upsertBar(tf, bar);
-            if (res.closedNewly) {
-              for (const cb of this.onBarClose) {
-                Promise.resolve(cb(symbol, tf, bar)).catch((err) => this.reportError(`bar_close_cb:${symbol}:${tf}`, err));
+      const pairList = Array.from(pairs.values());
+      const BATCH_SIZE = 6;
+      for (let i = 0; i < pairList.length; i += BATCH_SIZE) {
+        await Promise.all(
+          pairList.slice(i, i + BATCH_SIZE).map(async ({ symbol, tf }) => {
+            const rows = await binanceGet(MAINNET_REST, "/fapi/v1/klines", { symbol, interval: TF_TO_INTERVAL[tf], limit: 5 }).catch((err) => { this.reportError("rest_poll", err); return null; });
+            if (!Array.isArray(rows) || !rows.length) return;
+            const st = this.store.get(symbol);
+            const bars = normalizeBinanceBars(rows, tf, Date.now());
+            for (const bar of bars) {
+              const res = st.upsertBar(tf, bar);
+              if (res.closedNewly) {
+                for (const cb of this.onBarClose) {
+                  Promise.resolve(cb(symbol, tf, bar)).catch((err) => this.reportError(`bar_close_cb:${symbol}:${tf}`, err));
+                }
               }
             }
-          }
-        })
-      );
+          })
+        );
+      }
     } finally {
       this.priceFallbackBusy = false;
     }
@@ -658,17 +706,7 @@ export class BinancePublicFeed {
     this.priceFallbackTimer = setInterval(() => {
       void this.priceFallbackTick();
     }, 2000);
-    if (this.venueTickerTimer) {
-      clearInterval(this.venueTickerTimer);
-      this.venueTickerTimer = null;
-    }
-    if (this.venueRest !== MAINNET_REST) {
-      this.venueTickerTimer = setInterval(() => {
-        if (!this.stopped) {
-          void this.pollVenueTickers().catch((err) => this.reportError("venue_ticker_poll", err));
-        }
-      }, 8_000);
-    }
+    this.syncVenueTickerTimer();
 
     const tick = async () => {
       if (this.stopped) return;
@@ -754,9 +792,6 @@ export class BinancePublicFeed {
 
     this.store.ws_messages++;
     this.store.ws_last_msg = Date.now() / 1000;
-    if (data.e === "24hrTicker" || data.e === "aggTrade" || data.e === "kline") {
-      this.lastPriceMsgSec = this.store.ws_last_msg;
-    }
 
     if (data.e === "24hrTicker") {
       const sym = String(data.s || "");
@@ -766,6 +801,7 @@ export class BinancePublicFeed {
       if (!Number.isFinite(last) || last <= 0) return;
       const eventTime = Number(data.E || Date.now());
       if (eventTime > Date.now() + 120_000) return; // reject absurd future timestamp
+      this.lastPriceMsgSec = this.store.ws_last_msg;
       st.ticker = {
         ...st.ticker,
         lastPrice: last,
@@ -820,6 +856,7 @@ export class BinancePublicFeed {
       const side: "Buy" | "Sell" = data.m ? "Sell" : "Buy"; // m=true => buyer was maker => taker SELL
       st.addTrade(ts, side, qty, px, 25_000);
       if (Number.isFinite(px) && px > 0 && ts <= Date.now() + 120_000) {
+        this.lastPriceMsgSec = this.store.ws_last_msg;
         st.ticker = { ...st.ticker, lastPrice: px };
         st.ticker_ts = Date.now() / 1000;
       }
@@ -859,6 +896,7 @@ export class BinancePublicFeed {
       // fresh ticker evidence so a quiet aggTrade/ticker stream can't stale the gate.
       // Rejected stale/out-of-order bars must not overwrite ticker price/freshness.
       if (!res.staleIgnored && Number.isFinite(bar.c) && bar.c > 0) {
+        this.lastPriceMsgSec = this.store.ws_last_msg;
         st.ticker = { ...st.ticker, lastPrice: bar.c };
         st.ticker_ts = Date.now() / 1000;
       }

@@ -196,7 +196,11 @@ export function validateSevenQuestionForecast(
     warnings.push(`missing optional dimensions: ${missingOptional.join(", ")}`);
   }
 
-  const ok = missingCore.length === 0 && invalidValues.length === 0 && sumErrors.length === 0;
+  const ok =
+    missingCore.length === 0 &&
+    (!cfg.requireAllSevenDimensions || missingOptional.length === 0) &&
+    invalidValues.length === 0 &&
+    sumErrors.length === 0;
   return { ok, missingCore, missingOptional, invalidValues, sumErrors, warnings };
 }
 

@@ -48,9 +48,9 @@ function stripHtml(text: string): string {
     .replace(/&rdquo;|&ldquo;|&quot;/gi, '"')
     .replace(/&mdash;|&ndash;/gi, "-")
     .replace(/&hellip;/gi, "...")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -89,6 +89,7 @@ export class ContextFeed {
   private timer: ReturnType<typeof setInterval> | null = null;
   private macroTimer: ReturnType<typeof setInterval> | null = null;
   private macroBusy = false;
+  private newsBusy = false;
   onNews: ((item: any) => void | Promise<void>)[] = [];
   onUpdate: ((kind: "news" | "context") => void) | null = null;
 
@@ -99,6 +100,7 @@ export class ContextFeed {
   async fearGreed(): Promise<void> {
     try {
       const r = await fetch("https://api.alternative.me/fng/?limit=8", { headers: UA, signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data: any = await r.json();
       const rows = data?.data || [];
       if (rows.length) {
@@ -124,6 +126,7 @@ export class ContextFeed {
         try {
           const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?range=5d&interval=1h`;
           const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const data: any = await r.json();
           const closes: number[] = (data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close || []).filter(
             (c: any) => typeof c === "number" && Number.isFinite(c)
@@ -131,7 +134,9 @@ export class ContextFeed {
           if (closes.length >= 2) {
             const last = closes[closes.length - 1];
             const d1 = closes.length >= 8 ? closes[closes.length - 8] : closes[0];
-            out[name] = { last: Math.round(last * 1000) / 1000, chg_8h_pct: Math.round(100 * (last / d1 - 1) * 1000) / 1000 };
+            if (d1 > 0 && Number.isFinite(last)) {
+              out[name] = { last: Math.round(last * 1000) / 1000, chg_8h_pct: Math.round(100 * (last / d1 - 1) * 1000) / 1000 };
+            }
           }
         } catch (err: any) {
           this.store.recordError(`macro:${name}`, String(err?.message || err));
@@ -219,7 +224,11 @@ export class ContextFeed {
   async start(): Promise<void> {
     await Promise.all([this.fearGreed(), this.macro(), this.news(false)]);
     this.timer = setInterval(() => {
-      void this.news(true);
+      if (this.newsBusy) return;
+      this.newsBusy = true;
+      void this.news(true).finally(() => {
+        this.newsBusy = false;
+      });
     }, CONTEXT_INTERVALS.newsMs);
     this.macroTimer = setInterval(() => {
       if (this.macroBusy) return;

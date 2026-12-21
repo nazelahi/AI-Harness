@@ -48,6 +48,7 @@ export interface ProviderConfigurationStatus {
   state: "NOT_CONFIGURED" | "CONFIGURED" | "ERROR";
   reason: string | null;
   endpointHost: string | null;
+  endpointUrl?: string | null;
   allowLocalEndpoint: boolean;
   modelId: string;
 }
@@ -205,7 +206,8 @@ function deriveDirectionAndMetrics(
   parsed: Record<string, ParsedAnswer>,
   settings: Settings,
   slBp: number,
-  tpBp: number
+  tpBp: number,
+  costCtx: { liveSpreadBp?: number; fundingRateBpPer8h?: number; horizonMin?: number } = {}
 ): {
   direction: "LONG" | "SHORT" | "NEUTRAL";
   pUp: number;
@@ -216,11 +218,12 @@ function deriveDirectionAndMetrics(
   confidence: number | null;
   uncertainty: number | null;
 } {
-  const costs = computeCosts(settings);
+  const costsLong = computeCosts(settings, { ...costCtx, side: "long" });
+  const costsShort = computeCosts(settings, { ...costCtx, side: "short" });
   const lb = parsed.long_bracket?.probs;
   const sb = parsed.short_bracket?.probs;
-  const evLongR = lb ? bracketEv(lb, slBp, tpBp, costs) : null;
-  const evShortR = sb ? bracketEv(sb, slBp, tpBp, costs) : null;
+  const evLongR = lb ? bracketEv(lb, slBp, tpBp, costsLong) : null;
+  const evShortR = sb ? bracketEv(sb, slBp, tpBp, costsShort) : null;
   const bestEvR =
     evLongR != null && evShortR != null
       ? Math.max(evLongR, evShortR)
@@ -607,7 +610,19 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
       ];
       if (!integrity.ok) {
         schemaIssues.push(...integrityReasons);
-        throw new Error(`Forecast schema validation failed: ${schemaIssues.join("; ")}`);
+        const schemaMsg = `Forecast schema validation failed: ${schemaIssues.join("; ")}`;
+        const failedAt = this.nowFn();
+        this.healthState.totalFailures += 1;
+        this.healthState.consecutiveFailures += 1;
+        this.healthState.lastCheckedAt = failedAt;
+        this.healthState.lastFailureAt = failedAt;
+        this.healthState.lastSuccessfulInferenceAt = null;
+        this.healthState.verifiedAt = null;
+        this.healthState.expiresAt = null;
+        this.healthState.lastError = schemaMsg;
+        this.healthState.failureReason = schemaMsg;
+        this.healthState.state = "ERROR";
+        throw new Error(schemaMsg);
       }
       return {
         ok: true,
@@ -666,7 +681,7 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
         throw new Error(`Incomplete ${id.providerId} forecast schema: ${issues.join("; ")}`);
       }
       const integrityCheck = validateSevenQuestionForecast(parsed, {
-        requireAllSevenDimensions: Boolean(req.isTestInference && this.settings.require_all_seven_questions),
+        requireAllSevenDimensions: Boolean(req.isTestInference || this.settings.require_all_seven_questions),
       });
       if (!integrityCheck.ok) {
         const reasons = [
@@ -679,7 +694,13 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
 
       const slBp = req.slBp ?? 45;
       const tpBp = req.tpBp ?? 90;
-      const derived = deriveDirectionAndMetrics(parsed, this.settings, slBp, tpBp);
+      const rawSpread = req.state?.order_book?.spread_bp;
+      const rawFunding = req.state?.derivatives?.funding_rate_bp;
+      const derived = deriveDirectionAndMetrics(parsed, this.settings, slBp, tpBp, {
+        liveSpreadBp: typeof rawSpread === "number" && Number.isFinite(rawSpread) ? rawSpread : undefined,
+        fundingRateBpPer8h: typeof rawFunding === "number" && Number.isFinite(rawFunding) ? rawFunding : undefined,
+        horizonMin: req.horizonMin,
+      });
       const doneAt = this.nowFn();
       const latencyMs = rawRes.latencyMs > 0 ? rawRes.latencyMs : Math.max(1, doneAt - t0);
 
@@ -737,6 +758,7 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
       this.healthState.consecutiveFailures += 1;
       this.healthState.lastCheckedAt = doneAt;
       this.healthState.lastFailureAt = doneAt;
+      if (req.isTestInference) this.healthState.lastSuccessfulInferenceAt = null;
       this.healthState.latencyMs = latencyMs;
       this.healthState.lastError = msg;
       this.healthState.failureReason = msg;
@@ -1135,6 +1157,7 @@ export class OpenAiCompatibleProviderAdapter extends BaseProviderAdapter {
       state: "CONFIGURED",
       reason: null,
       endpointHost: syntax.hostname ?? null,
+      endpointUrl: syntax.url ?? baseUrl,
       allowLocalEndpoint: allowLocal,
       modelId,
     };
@@ -1246,6 +1269,7 @@ export class AppleBridgeProviderAdapter extends BaseProviderAdapter {
       state: "CONFIGURED",
       reason: null,
       endpointHost: syntax.hostname ?? null,
+      endpointUrl: syntax.url ?? bridgeUrl,
       allowLocalEndpoint: allowLocal,
       modelId: "apple-bridge",
     };
@@ -1351,18 +1375,32 @@ export class ProviderRegistry {
     const sId = sAdapter.getIdentity();
     const pCfg = pAdapter.getConfigurationStatus();
     const sCfg = sAdapter.getConfigurationStatus();
+    const normalizeEndpointKey = (url?: string | null, host?: string | null): string | null => {
+      const raw = String(url || "").trim();
+      if (raw) {
+        try {
+          const u = new URL(raw);
+          return `${u.origin}${u.pathname.replace(/\/+$/, "")}`.toLowerCase();
+        } catch {
+          return raw.replace(/\/+$/, "").toLowerCase();
+        }
+      }
+      return host ? host.toLowerCase() : null;
+    };
+    const pEndpointKey = normalizeEndpointKey(pCfg.endpointUrl, pCfg.endpointHost);
+    const sEndpointKey = normalizeEndpointKey(sCfg.endpointUrl, sCfg.endpointHost);
     if (
       pCfg.configured &&
       sCfg.configured &&
       pId.kind === sId.kind &&
-      pCfg.endpointHost &&
-      sCfg.endpointHost &&
-      pCfg.endpointHost === sCfg.endpointHost &&
+      pEndpointKey &&
+      sEndpointKey &&
+      pEndpointKey === sEndpointKey &&
       pId.modelId === sId.modelId
     ) {
       return {
         ok: false,
-        reason: `Duplicate model/endpoint identity between ${primaryId} and ${secondaryId} (${pCfg.endpointHost}/${pId.modelId})`,
+        reason: `Duplicate model/endpoint identity between ${primaryId} and ${secondaryId} (${pEndpointKey}/${pId.modelId})`,
       };
     }
     return { ok: true, reason: null };

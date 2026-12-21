@@ -22,13 +22,15 @@
           else if (p.indexOf("WIN") !== -1) d.add("electron-win");
         }
         try {
-          var t = localStorage.getItem("calibrain_theme") === "light" ? "light" : "dark";
+          var rawTheme = localStorage.getItem("calibrain_theme");
+          var t = rawTheme === "light" ? "light" : rawTheme === "crimson" ? "crimson" : "dark";
           document.documentElement.dataset.theme = t;
-          document.documentElement.style.colorScheme = t;
+          document.documentElement.style.colorScheme = t === "light" ? "light" : "dark";
           var m = document.querySelector('meta[name="theme-color"]');
-          if (m) m.setAttribute("content", t === "light" ? "#eef4f3" : "#002b36");
+          if (m) m.setAttribute("content", t === "light" ? "#eef4f3" : t === "crimson" ? "#0e4d5e" : "#002b36");
         } catch (e) {
           document.documentElement.dataset.theme = "dark";
+          document.documentElement.style.colorScheme = "dark";
         }
       })();
     </script>

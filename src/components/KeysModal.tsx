@@ -177,8 +177,8 @@ function GeminiCard({
   return (
     <AccordionCard
       logo={<ModelLogo provider="gemini" size={24} />}
-      title="Gemini AI"
-      subtitle={`Google · ${st.model_id || "gemini-3.5-flash-lite"}`}
+      title="Gemini API key"
+      subtitle="Google AI Studio credential"
       activeLabel={active ? "In use" : undefined}
       statusText={statusText}
       statusTone={statusTone}
@@ -243,6 +243,8 @@ function BinanceCard({
   const connObj = k?.binance || k?.bybit || {};
   const connected = active && !!connObj?.connected;
   const openTrades = Number(k?.open_trades || 0);
+  const unresolvedEmergencies = Number(k?.unresolved_emergencies || 0);
+  const switchBlocked = openTrades > 0 || unresolvedEmergencies > 0;
   const isMain = venue === "binance";
   const hasSaved = !!kv?.api_key?.set;
 
@@ -368,13 +370,15 @@ function BinanceCard({
           <button
             className="btn"
             type="button"
-            disabled={busy || !hasSaved || openTrades > 0}
+            disabled={busy || !hasSaved || switchBlocked}
             data-tip={
               !hasSaved
                 ? "Save keys for this venue first"
                 : openTrades > 0
                   ? `Close ${openTrades} open trade${openTrades === 1 ? "" : "s"} before switching venues`
-                  : "Switch execution to this venue"
+                  : unresolvedEmergencies > 0
+                    ? `Resolve ${unresolvedEmergencies} pending emergency failure${unresolvedEmergencies === 1 ? "" : "s"} before switching venues`
+                    : "Switch execution to this venue"
             }
             onClick={() => {
               setMsg(null);
@@ -387,7 +391,9 @@ function BinanceCard({
         <span className="muted">
           {openTrades > 0 && !active
             ? `Venue switch locked while ${openTrades} trade${openTrades === 1 ? "" : "s"} remain open.`
-            : `Checked live against ${isMain ? "Binance Futures" : "Testnet"} before saving.`}
+            : unresolvedEmergencies > 0 && !active
+              ? `Venue switch locked while ${unresolvedEmergencies} emergency failure${unresolvedEmergencies === 1 ? "" : "s"} remain unresolved.`
+              : `Checked live against ${isMain ? "Binance Futures" : "Testnet"} before saving.`}
         </span>
       </div>
       {confirmSwitch && !active && (
@@ -573,6 +579,62 @@ function healthBadgeTone(state: string): string {
   return "muted";
 }
 
+function healthLabel(state?: string): string {
+  switch (state) {
+    case "AVAILABLE": return "Ready";
+    case "CONFIGURED": return "Configured";
+    case "NOT_VERIFIED": return "Not verified";
+    case "NOT_CONFIGURED": return "Not set";
+    case "INITIALIZING": return "Starting";
+    case "DEGRADED": return "Degraded";
+    case "UNAVAILABLE": return "Unavailable";
+    case "PERMISSION_DENIED": return "Denied";
+    case "ERROR": return "Error";
+    default: return "Not verified";
+  }
+}
+
+function modeLabel(mode?: string): string {
+  switch (mode) {
+    case "DUAL_PROVIDER_REQUIRED": return "Dual check";
+    case "ADAPTIVE_PROVIDER": return "Adaptive";
+    case "SINGLE_PROVIDER": return "Single provider";
+    default: return "Single provider";
+  }
+}
+
+function providerShortLabel(id?: string): string {
+  switch (id) {
+    case "gemini": return "Gemini";
+    case "openai_compatible": return "OpenAI-Compatible";
+    case "apple_bridge": return "Apple Bridge";
+    case "apple": return "Apple Intelligence";
+    case "auto": return "Auto";
+    default: return id || "Auto";
+  }
+}
+
+const MODE_OPTIONS = [
+  {
+    id: "DUAL_PROVIDER_REQUIRED",
+    label: "Dual check",
+    desc: "Two AI models must agree before live trades.",
+    min: 2,
+  },
+  {
+    id: "ADAPTIVE_PROVIDER",
+    label: "Adaptive",
+    desc: "Uses two models when available, falls back to one if needed.",
+    min: 1,
+  },
+  {
+    id: "SINGLE_PROVIDER",
+    label: "Single model",
+    desc: "Runs on your primary model only.",
+    min: 1,
+  },
+] as const;
+
 function UniversalProvidersCard({
   openTrades,
   provSnap,
@@ -586,11 +648,12 @@ function UniversalProvidersCard({
 }) {
   const [primaryProvider, setPrimaryProvider] = useState<string>("gemini");
   const [secondaryMode, setSecondaryMode] = useState<string>("auto");
-  const [operatingMode, setOperatingMode] = useState<string>("DUAL_PROVIDER_REQUIRED");
-  const [approvedProviders, setApprovedProviders] = useState<string[]>(["gemini", "openai_compatible", "apple_bridge", "apple"]);
-  const [minProviders, setMinProviders] = useState<number>(2);
-  const [allowSingleLive, setAllowSingleLive] = useState<boolean>(false);
+  const [operatingMode, setOperatingMode] = useState<string>("SINGLE_PROVIDER");
+  const [approvedProviders, setApprovedProviders] = useState<string[]>(["gemini"]);
+  const [minProviders, setMinProviders] = useState<number>(1);
+  const [allowSingleLive, setAllowSingleLive] = useState<boolean>(true);
   const [confirmWeaken, setConfirmWeaken] = useState<boolean>(false);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   const [geminiModel, setGeminiModel] = useState<string>("");
   const [secBaseUrl, setSecBaseUrl] = useState<string>("");
@@ -610,10 +673,10 @@ function UniversalProvidersCard({
     if (!provSnap) return;
     setPrimaryProvider(provSnap.primaryProvider || "gemini");
     setSecondaryMode(provSnap.secondaryMode || "auto");
-    setOperatingMode(provSnap.operatingMode || "DUAL_PROVIDER_REQUIRED");
-    setApprovedProviders(Array.isArray(provSnap.approvedProviders) ? provSnap.approvedProviders : ["gemini"]);
-    setMinProviders(Number(provSnap.minProviders || 2));
-    setAllowSingleLive(Boolean(provSnap.allowSingleProviderLive));
+    setOperatingMode(provSnap.operatingMode || "SINGLE_PROVIDER");
+    setApprovedProviders(Array.isArray(provSnap.approvedProviders) ? provSnap.approvedProviders : [provSnap.primaryProvider || "gemini"]);
+    setMinProviders(Number(provSnap.minProviders || 1));
+    setAllowSingleLive(provSnap.allowSingleProviderLive !== false);
     setConfirmWeaken(false);
 
     const byId = Object.fromEntries((provSnap.providers || []).map((p: any) => [p.identity?.providerId, p]));
@@ -625,22 +688,54 @@ function UniversalProvidersCard({
     setBridgeAllowLocal(Boolean(byId.apple_bridge?.configuration?.details?.allowLocalEndpoint));
   }, [provSnap]);
 
-  const savedOperatingMode = provSnap?.operatingMode || "DUAL_PROVIDER_REQUIRED";
-  const savedAllowSingleLive = Boolean(provSnap?.allowSingleProviderLive);
+  const savedOperatingMode = provSnap?.operatingMode || "SINGLE_PROVIDER";
+  const savedAllowSingleLive = provSnap?.allowSingleProviderLive !== false;
   const isWeakeningAuth =
     (savedOperatingMode === "DUAL_PROVIDER_REQUIRED" && operatingMode !== "DUAL_PROVIDER_REQUIRED") ||
     (savedOperatingMode === "ADAPTIVE_PROVIDER" && operatingMode === "SINGLE_PROVIDER") ||
     (!savedAllowSingleLive && allowSingleLive);
 
+  const locked = busyAction !== null || openTrades > 0;
+  const activeModeMeta = MODE_OPTIONS.find((m) => m.id === operatingMode) || MODE_OPTIONS[0];
+  const needsSecondProvider = operatingMode !== "SINGLE_PROVIDER";
+  const showOpenAIFieldsInline =
+    primaryProvider === "openai_compatible" || (needsSecondProvider && secondaryMode === "openai_compatible");
+  const showBridgeFieldsInline =
+    primaryProvider === "apple_bridge" || (needsSecondProvider && secondaryMode === "apple_bridge");
+  const showGeminiFieldInline =
+    primaryProvider === "gemini" || (needsSecondProvider && secondaryMode === "gemini");
+
   const toggleApproved = (id: string) => {
     setApprovedProviders((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const selectMode = (nextMode: string, defaultMin: number) => {
+    setOperatingMode(nextMode);
+    setMinProviders(defaultMin);
+    setConfirmWeaken(false);
+    if (nextMode !== "SINGLE_PROVIDER") {
+      setApprovedProviders((prev) => {
+        const nextSet = new Set(prev);
+        nextSet.add(primaryProvider);
+        if (nextSet.size < 2) {
+          const secondCandidate =
+            secondaryMode !== "auto" && secondaryMode !== primaryProvider
+              ? secondaryMode
+              : primaryProvider === "gemini"
+                ? "openai_compatible"
+                : "gemini";
+          nextSet.add(secondCandidate);
+        }
+        return Array.from(nextSet);
+      });
+    }
   };
 
   const handleSave = async () => {
     if (isWeakeningAuth && !confirmWeaken) {
       setMsg({
         ok: false,
-        text: "Explicitly check the confirmation box before weakening consensus or enabling single-provider live trading.",
+        text: "Please check the confirmation box before reducing consensus checks.",
       });
       return;
     }
@@ -667,7 +762,7 @@ function UniversalProvidersCard({
       setSecApiKeyInput("");
       setBridgeTokenInput("");
       setConfirmWeaken(false);
-      setMsg({ ok: true, text: `Saved provider settings (${operatingMode}). Stale consensus caches cleared.` });
+      setMsg({ ok: true, text: `Saved (${modeLabel(operatingMode)}).` });
       onRefresh();
     } catch (e: any) {
       setMsg({ ok: false, text: String(e?.message || e) });
@@ -684,8 +779,8 @@ function UniversalProvidersCard({
       setTestResults((prev) => ({ ...prev, [id]: { kind: "connectivity", ...r } }));
       setMsg(
         r.ok
-          ? { ok: true, text: `${r.identity?.providerName || id} connectivity verified (${r.health?.state}, ${r.health?.latencyMs ?? "—"} ms).` }
-          : { ok: false, text: `${r.identity?.providerName || id}: ${r.health?.lastError || r.health?.state || "Connectivity check failed"}` }
+          ? { ok: true, text: `${r.identity?.providerName || id} connected (${r.health?.latencyMs ?? "—"} ms).` }
+          : { ok: false, text: `${r.identity?.providerName || id}: ${r.health?.lastError || healthLabel(r.health?.state)}` }
       );
       onRefresh();
     } catch (e: any) {
@@ -703,8 +798,8 @@ function UniversalProvidersCard({
       setTestResults((prev) => ({ ...prev, [id]: { kind: "inference", ...r } }));
       setMsg(
         r.ok
-          ? { ok: true, text: `${r.providerName || id} (${r.modelId || "default"}) isolated test inference passed (${r.latencyMs} ms, schema valid).` }
-          : { ok: false, text: `${r.providerName || id} test inference failed (${r.state}): ${r.error || "invalid forecast"}` }
+          ? { ok: true, text: `${r.providerName || id} is ready (${r.latencyMs} ms).` }
+          : { ok: false, text: `${r.providerName || id} test failed: ${r.error || healthLabel(r.state)}` }
       );
       onRefresh();
     } catch (e: any) {
@@ -721,130 +816,200 @@ function UniversalProvidersCard({
   );
   const allCalRows = [...calRows, ...extraCalRows];
 
-  const availableCount = providerList.filter((p) => p.health?.state === "AVAILABLE").length;
-  const statusText = `${savedOperatingMode} · ${availableCount}/${providerList.length || 0} verified`;
-  const statusTone = availableCount >= 2 ? "ok" : availableCount >= 1 ? "warn" : "bad";
+  const activeProviderEntry = providerList.find((p) => p.identity?.providerId === primaryProvider);
+  const visibleProviders = needsSecondProvider ? providerList : (activeProviderEntry ? [activeProviderEntry] : providerList.slice(0, 1));
+  const availableCount = visibleProviders.filter((p) => p.health?.state === "AVAILABLE").length;
+  const activeReady = activeProviderEntry?.health?.state === "AVAILABLE";
+  const statusText = needsSecondProvider
+    ? `${availableCount}/${visibleProviders.length || 0} ready`
+    : activeReady
+      ? "Ready"
+      : healthLabel(activeProviderEntry?.health?.state);
+  const statusTone = needsSecondProvider
+    ? (availableCount >= 2 ? "ok" : availableCount >= 1 ? "warn" : "bad")
+    : (activeReady ? "ok" : activeProviderEntry?.health?.state === "CONFIGURED" ? "warn" : "bad");
+  const subtitle = needsSecondProvider
+    ? `${providerShortLabel(provSnap?.primaryProvider || "gemini")} + ${providerShortLabel(provSnap?.secondaryMode || provSnap?.secondaryProvider || "auto")} · ${modeLabel(savedOperatingMode)}`
+    : `${providerShortLabel(primaryProvider)} · single provider`;
+
+  const renderOpenAIFields = () => (
+    <div className="keys-inline-group">
+      <div className="keys-inline-title">OpenAI-Compatible (Ollama / LM Studio / API)</div>
+      <div className="keys-grid2">
+        <label className="fld">
+          Endpoint URL
+          <input
+            type="text"
+            value={secBaseUrl}
+            onChange={(e) => setSecBaseUrl(e.target.value)}
+            placeholder="http://127.0.0.1:11434/v1"
+            disabled={locked}
+          />
+        </label>
+        <label className="fld">
+          Model ID
+          <input
+            type="text"
+            value={secModel}
+            onChange={(e) => setSecModel(e.target.value)}
+            placeholder="qwen2.5:14b"
+            disabled={locked}
+          />
+        </label>
+      </div>
+      <div className="keys-grid2" style={{ marginTop: 8 }}>
+        <label className="fld">
+          API key (optional for local)
+          <SecretInput
+            value={secApiKeyInput}
+            onChange={setSecApiKeyInput}
+            placeholder="Leave blank to keep existing key"
+            disabled={locked}
+          />
+        </label>
+        <div className="keys-check-align">
+          <label className="keys-check">
+            <input
+              type="checkbox"
+              checked={secAllowLocal}
+              onChange={(e) => setSecAllowLocal(e.target.checked)}
+              disabled={locked}
+            />
+            <span>Allow local address</span>
+          </label>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderBridgeFields = () => (
+    <div className="keys-inline-group">
+      <div className="keys-inline-title">Apple Intelligence Remote Bridge</div>
+      <div className="keys-grid2">
+        <label className="fld">
+          Bridge URL
+          <input
+            type="text"
+            value={bridgeUrl}
+            onChange={(e) => setBridgeUrl(e.target.value)}
+            placeholder="https://mac-studio.tailnet.ts.net:8787"
+            disabled={locked}
+          />
+        </label>
+        <label className="fld">
+          Bearer token (optional)
+          <SecretInput
+            value={bridgeTokenInput}
+            onChange={setBridgeTokenInput}
+            placeholder="Leave blank to keep existing token"
+            disabled={locked}
+          />
+        </label>
+      </div>
+      <div className="keys-prov-checkrow">
+        <label className="keys-check">
+          <input
+            type="checkbox"
+            checked={bridgeAllowLocal}
+            onChange={(e) => setBridgeAllowLocal(e.target.checked)}
+            disabled={locked}
+          />
+          <span>Allow local network address</span>
+        </label>
+      </div>
+    </div>
+  );
 
   return (
     <AccordionCard
       logo={<Activity size={18} strokeWidth={1.8} />}
-      title="AI Providers & Consensus Settings"
-      subtitle={`Primary: ${provSnap?.primaryProvider || "gemini"} · Secondary: ${provSnap?.secondaryProvider || "auto"} · Mode: ${savedOperatingMode}`}
+      title={needsSecondProvider ? "AI Providers & Consensus" : "AI Provider"}
+      subtitle={subtitle}
       statusText={statusText}
       statusTone={statusTone}
       defaultOpen={true}
     >
-      <p>
-        Configure independent AI providers, operating modes, endpoints, and isolated runtime checks. Credentials alone stay{" "}
-        <b>CONFIGURED</b> until live test inference verifies schema compliance.
-      </p>
-
-      {/* Operating Mode & Role Selection */}
-      <div className="keys-prov-section">
-        <div className="keys-grid2">
+      {/* Simple single-provider selector */}
+      <div className="keys-simple-block">
+        <div className={needsSecondProvider ? "keys-grid2" : ""}>
           <label className="fld">
-            Primary provider
+            {needsSecondProvider ? "Primary model" : "Active AI model"}
             <select
               value={primaryProvider}
-              onChange={(e) => setPrimaryProvider(e.target.value)}
-              disabled={busyAction !== null || openTrades > 0}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPrimaryProvider(next);
+                if (!needsSecondProvider) {
+                  setApprovedProviders([next]);
+                  setMinProviders(1);
+                } else {
+                  setApprovedProviders((prev) => {
+                    const nextSet = new Set(prev);
+                    nextSet.add(next);
+                    if (nextSet.size < 2) {
+                      const secondCandidate =
+                        secondaryMode !== "auto" && secondaryMode !== next
+                          ? secondaryMode
+                          : next === "gemini"
+                            ? "openai_compatible"
+                            : "gemini";
+                      nextSet.add(secondCandidate);
+                    }
+                    return Array.from(nextSet);
+                  });
+                }
+              }}
+              disabled={locked}
             >
               <option value="gemini">Google Gemini</option>
               <option value="openai_compatible">OpenAI-Compatible (Ollama / LM Studio / API)</option>
-              <option value="apple_bridge">Apple Intelligence Remote Bridge</option>
-              <option value="apple">Apple Intelligence (Native macOS)</option>
+              <option value="apple_bridge">Apple Remote Bridge</option>
+              <option value="apple">Apple Intelligence (macOS)</option>
             </select>
           </label>
-          <label className="fld">
-            Secondary provider
-            <select
-              value={secondaryMode}
-              onChange={(e) => setSecondaryMode(e.target.value)}
-              disabled={busyAction !== null || openTrades > 0 || operatingMode === "SINGLE_PROVIDER"}
-            >
-              <option value="auto">Auto (OpenAI-Compat → Bridge → Apple)</option>
-              <option value="openai_compatible">OpenAI-Compatible (Ollama / LM Studio / API)</option>
-              <option value="apple_bridge">Apple Intelligence Remote Bridge</option>
-              <option value="apple">Apple Intelligence (Native macOS)</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="keys-grid2" style={{ marginTop: 10 }}>
-          <label className="fld">
-            Operating mode
-            <select
-              value={operatingMode}
-              onChange={(e) => {
-                setOperatingMode(e.target.value);
-                setConfirmWeaken(false);
-              }}
-              disabled={busyAction !== null || openTrades > 0}
-            >
-              <option value="DUAL_PROVIDER_REQUIRED">DUAL_PROVIDER_REQUIRED (Strict 2-provider gate)</option>
-              <option value="ADAPTIVE_PROVIDER">ADAPTIVE_PROVIDER (Approved runtime fallback)</option>
-              <option value="SINGLE_PROVIDER">SINGLE_PROVIDER (No dual consensus claimed)</option>
-            </select>
-          </label>
-          <label className="fld">
-            Minimum required providers
-            <select
-              value={minProviders}
-              onChange={(e) => setMinProviders(Number(e.target.value))}
-              disabled={busyAction !== null || openTrades > 0 || operatingMode === "SINGLE_PROVIDER"}
-            >
-              <option value={2}>2 distinct healthy providers</option>
-              <option value={1}>1 approved healthy provider</option>
-            </select>
-          </label>
-        </div>
-
-        {/* Approved providers */}
-        <div className="keys-prov-checkrow">
-          <span className="muted" style={{ fontSize: 12 }}>Approved providers:</span>
-          {[
-            { id: "gemini", label: "Gemini" },
-            { id: "openai_compatible", label: "OpenAI-Compatible" },
-            { id: "apple_bridge", label: "Apple Bridge" },
-            { id: "apple", label: "Apple Native" },
-          ].map((item) => (
-            <label key={item.id} className="keys-check">
-              <input
-                type="checkbox"
-                checked={approvedProviders.includes(item.id)}
-                onChange={() => toggleApproved(item.id)}
-                disabled={busyAction !== null || openTrades > 0}
-              />
-              <span>{item.label}</span>
+          {needsSecondProvider && (
+            <label className="fld">
+              Second model
+              <select
+                value={secondaryMode}
+                onChange={(e) => setSecondaryMode(e.target.value)}
+                disabled={locked}
+              >
+                <option value="auto">Auto (best available)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai_compatible">OpenAI-Compatible (Ollama / LM Studio / API)</option>
+                <option value="apple_bridge">Apple Remote Bridge</option>
+                <option value="apple">Apple Intelligence (macOS)</option>
+              </select>
             </label>
-          ))}
+          )}
         </div>
 
-        {/* Live Single Provider Permission */}
-        <div className="keys-prov-checkrow">
-          <label className="keys-check">
-            <input
-              type="checkbox"
-              checked={allowSingleLive}
-              onChange={(e) => {
-                setAllowSingleLive(e.target.checked);
-                setConfirmWeaken(false);
-              }}
-              disabled={busyAction !== null || openTrades > 0}
-            />
-            <span>Permit single-provider live entries (still requires calibration, EV, risk &amp; integrity gates)</span>
-          </label>
-        </div>
+        {/* Show only the fields relevant to the chosen model(s) */}
+        {showGeminiFieldInline && (
+          <div className="keys-inline-group">
+            <label className="fld">
+              Gemini model
+              <input
+                type="text"
+                value={geminiModel}
+                onChange={(e) => setGeminiModel(e.target.value)}
+                placeholder="gemini-3.5-flash-lite"
+                disabled={locked}
+              />
+            </label>
+          </div>
+        )}
+        {showOpenAIFieldsInline && renderOpenAIFields()}
+        {showBridgeFieldsInline && renderBridgeFields()}
 
         {isWeakeningAuth && (
-          <div className="keys-confirm danger" style={{ marginTop: 8 }}>
+          <div className="keys-confirm danger" style={{ marginTop: 10 }}>
             <div className="keys-confirm-text">
               <AlertTriangle size={15} />
               <div>
-                <b>Confirm Weakening Live Authorization</b>
-                <span>
-                  Switching away from DUAL_PROVIDER_REQUIRED or enabling single-provider live trading reduces independent verification.
-                </span>
+                <b>Confirm reduced consensus check</b>
+                <span>Fewer independent models will verify live trades before entry.</span>
               </div>
             </div>
             <label className="keys-check" style={{ fontWeight: 600 }}>
@@ -854,218 +1019,244 @@ function UniversalProvidersCard({
                 onChange={(e) => setConfirmWeaken(e.target.checked)}
                 disabled={busyAction !== null}
               />
-              <span>I confirm weakening authorization</span>
+              <span>I confirm this change</span>
             </label>
           </div>
         )}
-      </div>
 
-      {/* Model & Endpoint Configuration */}
-      <div className="keys-prov-section" style={{ marginTop: 12 }}>
-        <div className="keys-grid2">
-          <label className="fld">
-            Gemini model ID
-            <input
-              type="text"
-              value={geminiModel}
-              onChange={(e) => setGeminiModel(e.target.value)}
-              placeholder="gemini-3.5-flash-lite"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-          <label className="fld">
-            OpenAI-Compatible model ID (Ollama / LM Studio / API)
-            <input
-              type="text"
-              value={secModel}
-              onChange={(e) => setSecModel(e.target.value)}
-              placeholder="qwen2.5:14b"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-        </div>
-
-        <div className="keys-grid2" style={{ marginTop: 8 }}>
-          <label className="fld">
-            OpenAI-Compatible endpoint URL
-            <input
-              type="text"
-              value={secBaseUrl}
-              onChange={(e) => setSecBaseUrl(e.target.value)}
-              placeholder="http://127.0.0.1:11434/v1"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-          <label className="fld">
-            OpenAI-Compatible API key (optional for Ollama)
-            <SecretInput
-              value={secApiKeyInput}
-              onChange={setSecApiKeyInput}
-              placeholder="Leave blank to keep existing key"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-        </div>
-        <div className="keys-prov-checkrow">
-          <label className="keys-check">
-            <input
-              type="checkbox"
-              checked={secAllowLocal}
-              onChange={(e) => setSecAllowLocal(e.target.checked)}
-              disabled={busyAction !== null || openTrades > 0}
-            />
-            <span>Allow explicit local/private endpoint (e.g. Ollama localhost:11434 / LM Studio :1234)</span>
-          </label>
-        </div>
-
-        <div className="keys-grid2" style={{ marginTop: 8 }}>
-          <label className="fld">
-            Apple Remote Bridge URL (optional)
-            <input
-              type="text"
-              value={bridgeUrl}
-              onChange={(e) => setBridgeUrl(e.target.value)}
-              placeholder="https://mac-studio.tailnet.ts.net:8787"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-          <label className="fld">
-            Apple Bridge bearer token (optional)
-            <SecretInput
-              value={bridgeTokenInput}
-              onChange={setBridgeTokenInput}
-              placeholder="Leave blank to keep existing token"
-              disabled={busyAction !== null || openTrades > 0}
-            />
-          </label>
-        </div>
-        <div className="keys-prov-checkrow">
-          <label className="keys-check">
-            <input
-              type="checkbox"
-              checked={bridgeAllowLocal}
-              onChange={(e) => setBridgeAllowLocal(e.target.checked)}
-              disabled={busyAction !== null || openTrades > 0}
-            />
-            <span>Allow local/private network access for Apple Bridge</span>
-          </label>
-        </div>
-
-        <div className="keyactions" style={{ marginTop: 10 }}>
+        <div className="keyactions" style={{ marginTop: 12 }}>
           <button
             className="btn primary"
             type="button"
-            disabled={busyAction !== null || openTrades > 0}
+            disabled={locked}
             onClick={handleSave}
           >
-            {busyAction === "save" ? "Validating & saving…" : "Save provider configuration"}
+            {busyAction === "save" ? "Saving…" : "Save settings"}
           </button>
-          <span className="muted">
-            {openTrades > 0
-              ? `Close ${openTrades} open trade(s) before changing provider settings.`
-              : "Endpoints checked against SSRF & metadata rules."}
-          </span>
+          {openTrades > 0 && (
+            <span className="muted">Close {openTrades} open trade(s) before changing providers.</span>
+          )}
         </div>
       </div>
 
-      {/* Live Provider Health & Isolated Test Controls */}
-      <div className="keys-prov-list">
-        {providerList.map((p: any) => {
-          const id = p.identity?.providerId || "";
-          const health = p.health || {};
-          const cfg = p.configuration || {};
-          const lastTest = testResults[id];
-          return (
-            <div key={id} className="keys-prov-card">
-              <div className="keys-prov-top">
-                <ModelLogo provider={id} size={20} />
-                <div style={{ flex: 1, minWidth: 160 }}>
-                  <b>
-                    {p.identity?.providerName || id}{" "}
-                    <span className="muted mono" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                      {p.identity?.modelId || "no model"}
-                    </span>
-                  </b>
-                  <div className="muted mono" style={{ fontSize: 11 }}>
-                    role:{p.role} · cfg:{cfg.status || "NOT_CONFIGURED"}
-                    {health.latencyMs != null ? ` · ${Math.round(health.latencyMs)}ms` : ""}
-                    {health.lastSuccessAt ? ` · ok ${age(Math.max(0, (Date.now() - health.lastSuccessAt) / 1000))} ago` : ""}
+      {/* Compact provider status rows */}
+      {visibleProviders.length > 0 && (
+        <div className="keys-prov-list">
+          {visibleProviders.map((p: any) => {
+            const id = p.identity?.providerId || "";
+            const health = p.health || {};
+            const lastTest = testResults[id];
+            const errLine = health.lastError || lastTest?.error || "";
+            const metaParts = [
+              p.identity?.modelId || "",
+              health.latencyMs != null ? `${Math.round(health.latencyMs)} ms` : "",
+              health.lastSuccessAt ? `checked ${age(Math.max(0, (Date.now() - health.lastSuccessAt) / 1000))} ago` : "",
+            ].filter(Boolean);
+            return (
+              <div key={id} className="keys-prov-card">
+                <div className="keys-prov-top">
+                  <ModelLogo provider={id} size={18} />
+                  <div className="keys-prov-info">
+                    <b>{p.identity?.providerName || providerShortLabel(id)}</b>
+                    {metaParts.length > 0 && (
+                      <span className="muted mono">{metaParts.join(" · ")}</span>
+                    )}
                   </div>
+                  <span className={`keys-prov-state ${healthBadgeTone(health.state)}`}>
+                    {healthLabel(health.state)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busyAction !== null}
+                    onClick={() => runInfTest(id)}
+                  >
+                    <FlaskConical size={11} aria-hidden="true" />
+                    {busyAction === `inf:${id}` ? "Testing…" : "Test"}
+                  </button>
                 </div>
-                <span className={`mono ${healthBadgeTone(health.state)}`} style={{ fontSize: 11.5, fontWeight: 700 }}>
-                  {health.state || "NOT_VERIFIED"}
-                </span>
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={busyAction !== null}
-                  onClick={() => runConnTest(id)}
-                >
-                  <RefreshCw size={11} className={busyAction === `conn:${id}` ? "spin" : ""} aria-hidden="true" />
-                  {busyAction === `conn:${id}` ? "Testing…" : "Test Conn"}
-                </button>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  disabled={busyAction !== null}
-                  onClick={() => runInfTest(id)}
-                >
-                  <FlaskConical size={11} aria-hidden="true" />
-                  {busyAction === `inf:${id}` ? "Inferring…" : "Test Inference"}
-                </button>
+                {errLine && (
+                  <div className="keys-prov-err">{errLine}</div>
+                )}
               </div>
-              {(health.lastError || cfg.reason || lastTest?.error) && (
-                <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>
-                  {health.lastError || lastTest?.error || cfg.reason}
+            );
+          })}
+        </div>
+      )}
+
+      {/* Collapsible Advanced settings for power users */}
+      <div className="keys-adv-wrap">
+        <button
+          type="button"
+          className="keys-adv-toggle"
+          aria-expanded={showAdvanced}
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
+          {showAdvanced ? <ChevronDown size={14} strokeWidth={1.8} /> : <ChevronRight size={14} strokeWidth={1.8} />}
+          <span>Advanced settings &amp; calibration</span>
+        </button>
+
+        {showAdvanced && (
+          <div className="keys-adv-body">
+            <div className="keys-prov-section">
+              <div className="keys-inline-title" style={{ marginBottom: 8 }}>Provider mode (optional)</div>
+              <div className="keys-mode-row" role="radiogroup" aria-label="Consensus mode" style={{ marginBottom: 8 }}>
+                {MODE_OPTIONS.map((opt) => {
+                  const active = operatingMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`keys-mode-btn${active ? " on" : ""}`}
+                      disabled={locked}
+                      onClick={() => selectMode(opt.id, opt.min)}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="keys-simple-desc" style={{ marginBottom: 10 }}>{activeModeMeta.desc}</p>
+              <div className="keys-grid2">
+                <label className="fld">
+                  Minimum healthy models
+                  <select
+                    value={minProviders}
+                    onChange={(e) => setMinProviders(Number(e.target.value))}
+                    disabled={locked || !needsSecondProvider}
+                  >
+                    <option value={2}>2 models</option>
+                    <option value={1}>1 model</option>
+                  </select>
+                </label>
+                <div className="keys-check-align">
+                  <label className="keys-check">
+                    <input
+                      type="checkbox"
+                      checked={allowSingleLive}
+                      onChange={(e) => {
+                        setAllowSingleLive(e.target.checked);
+                        setConfirmWeaken(false);
+                      }}
+                      disabled={locked}
+                    />
+                    <span>Allow single-model live entries</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="keys-prov-checkrow">
+                <span className="muted" style={{ fontSize: 12 }}>Allowed:</span>
+                {[
+                  { id: "gemini", label: "Gemini" },
+                  { id: "openai_compatible", label: "OpenAI-Compatible" },
+                  { id: "apple_bridge", label: "Apple Bridge" },
+                  { id: "apple", label: "Apple Native" },
+                ].map((item) => (
+                  <label key={item.id} className="keys-check">
+                    <input
+                      type="checkbox"
+                      checked={approvedProviders.includes(item.id)}
+                      onChange={() => toggleApproved(item.id)}
+                      disabled={locked}
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            {(!showGeminiFieldInline || !showOpenAIFieldsInline || !showBridgeFieldsInline) && (
+              <div className="keys-prov-section">
+                <div className="keys-inline-title" style={{ marginBottom: 8 }}>Other provider endpoints</div>
+                {!showGeminiFieldInline && (
+                  <div style={{ marginBottom: 10 }}>
+                    <label className="fld">
+                      Gemini model
+                      <input
+                        type="text"
+                        value={geminiModel}
+                        onChange={(e) => setGeminiModel(e.target.value)}
+                        placeholder="gemini-3.5-flash-lite"
+                        disabled={locked}
+                      />
+                    </label>
+                  </div>
+                )}
+                {!showOpenAIFieldsInline && renderOpenAIFields()}
+                {!showBridgeFieldsInline && renderBridgeFields()}
+              </div>
+            )}
+
+            {providerList.length > 0 && (
+              <div className="keys-prov-section">
+                <div className="keys-inline-title" style={{ marginBottom: 8 }}>Quick connection checks</div>
+                <div className="keys-adv-checks">
+                  {providerList.map((p: any) => {
+                    const id = p.identity?.providerId || "";
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className="btn sm"
+                        disabled={busyAction !== null}
+                        onClick={() => runConnTest(id)}
+                      >
+                        <RefreshCw size={11} className={busyAction === `conn:${id}` ? "spin" : ""} aria-hidden="true" />
+                        {busyAction === `conn:${id}` ? "Checking…" : providerShortLabel(id)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="keys-prov-section">
+              <div className="keys-adv-cal-head">
+                <b>Model calibration</b>
+                <span className="muted mono">
+                  min {calSnap?.minCalibrationSamples ?? 20} samples · required live: {calSnap?.requireCalibrationForLive ? "yes" : "no"}
+                </span>
+              </div>
+              {allCalRows.length === 0 ? (
+                <div className="muted" style={{ fontSize: 12 }}>No calibration records yet.</div>
+              ) : (
+                <div className="keys-cal-table mono">
+                  <div className="keys-cal-row keys-cal-head">
+                    <span>Provider / Model</span>
+                    <span>Samples</span>
+                    <span>Status</span>
+                    <span>Acc / Brier</span>
+                    <span>ECE</span>
+                  </div>
+                  {allCalRows.map((row: any) => {
+                    const st = row.stats || row;
+                    const cal = Boolean(row.calibrated);
+                    const n = Number(row.sampleSize ?? st?.sampleSize ?? 0);
+                    const acc = st?.directionAccuracy != null ? `${Math.round(st.directionAccuracy * 100)}%` : "—";
+                    const brier = st?.brierScore != null ? Number(st.brierScore).toFixed(3) : "—";
+                    const ece = st?.calibrationError != null ? Number(st.calibrationError).toFixed(3) : "—";
+                    return (
+                      <div key={row.calibrationKey} className="keys-cal-row">
+                        <span title={row.calibrationKey}>
+                          {row.providerId} · {row.modelId || "(legacy)"}
+                        </span>
+                        <span>
+                          {n}/{row.minRequired ?? calSnap?.minCalibrationSamples ?? 20}
+                        </span>
+                        <span className={cal ? "up" : "amb"}>{cal ? "ready" : row.status || "collecting"}</span>
+                        <span>
+                          {acc} / {brier}
+                        </span>
+                        <span>{ece}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
-          );
-        })}
-      </div>
-
-      {/* Model-Specific Out-of-Sample Calibration */}
-      <div className="keys-prov-section" style={{ marginTop: 12 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-          <b style={{ fontSize: 12.5 }}>Model-Specific Empirical Calibration (Strictly Isolated)</b>
-          <span className="muted mono" style={{ fontSize: 11 }}>
-            Min samples: {calSnap?.minCalibrationSamples ?? 20} · Live req: {calSnap?.requireCalibrationForLive ? "YES" : "NO"}
-          </span>
-        </div>
-        {allCalRows.length === 0 ? (
-          <div className="muted" style={{ fontSize: 12 }}>No calibration records yet.</div>
-        ) : (
-          <div className="keys-cal-table mono">
-            <div className="keys-cal-row keys-cal-head">
-              <span>Provider / Model</span>
-              <span>Samples</span>
-              <span>Status</span>
-              <span>Acc / Brier</span>
-              <span>ECE</span>
-            </div>
-            {allCalRows.map((row: any) => {
-              const st = row.stats || row;
-              const cal = Boolean(row.calibrated);
-              const n = Number(row.sampleSize ?? st?.sampleSize ?? 0);
-              const acc = st?.directionAccuracy != null ? `${Math.round(st.directionAccuracy * 100)}%` : "—";
-              const brier = st?.brierScore != null ? Number(st.brierScore).toFixed(3) : "—";
-              const ece = st?.calibrationError != null ? Number(st.calibrationError).toFixed(3) : "—";
-              return (
-                <div key={row.calibrationKey} className="keys-cal-row">
-                  <span title={row.calibrationKey}>
-                    {row.providerId} · {row.modelId || "(legacy untagged)"}
-                  </span>
-                  <span>
-                    {n}/{row.minRequired ?? calSnap?.minCalibrationSamples ?? 20}
-                  </span>
-                  <span className={cal ? "up" : "amb"}>{cal ? "calibrated" : row.status || "insufficient"}</span>
-                  <span>
-                    {acc} / {brier}
-                  </span>
-                  <span>{ece}</span>
-                </div>
-              );
-            })}
           </div>
         )}
       </div>
@@ -1132,6 +1323,7 @@ export function KeysModal({
   const binance = k?.binance || k?.bybit || {};
   const isLiveVenue = binance.venue === "binance";
   const openTrades = Number(k?.open_trades || 0);
+  const unresolvedEmergencies = Number(k?.unresolved_emergencies || 0);
 
   const authLabel =
     auth.mode === "env_token"
@@ -1146,7 +1338,7 @@ export function KeysModal({
     <Dialog className="keys keys-sheet">
       <div className="ph">
         <PhIcon code="KEYS" />
-        API keys, AI providers &amp; vault security
+        API keys, AI provider &amp; vault security
         <span className="ph-r">AES-256-GCM encrypted local vault</span>
       </div>
       {err ? (
@@ -1163,8 +1355,8 @@ export function KeysModal({
           <div className="keys-hero">
             <div className="keys-hcard">
               <div className="keys-htop">
-                <span>{primaryTitle} · {provSnap?.operatingMode || "DUAL_PROVIDER_REQUIRED"}</span>
-                <b className={healthBadgeTone(primaryState)}>{primaryState}</b>
+                <span>{primaryTitle}</span>
+                <b className={healthBadgeTone(primaryState)}>{healthLabel(primaryState)}</b>
               </div>
               <div className="keys-hmain">
                 {primaryModelName}
@@ -1203,10 +1395,12 @@ export function KeysModal({
                 <ShieldCheck size={14} className="up" style={{ verticalAlign: -2, marginRight: 5 }} />
                 Encrypted at rest
               </div>
-              <div className={`keys-hsub${openTrades > 0 ? " amb" : ""}`}>
+              <div className={`keys-hsub${openTrades > 0 || unresolvedEmergencies > 0 ? " amb" : ""}`}>
                 {openTrades > 0
                   ? `${openTrades} open trade${openTrades === 1 ? "" : "s"} — config locked`
-                  : "0 open trades — safe to modify"}
+                  : unresolvedEmergencies > 0
+                    ? `${unresolvedEmergencies} unresolved emergenc${unresolvedEmergencies === 1 ? "y" : "ies"} — venue switch locked`
+                    : "0 open trades — safe to modify"}
               </div>
             </div>
           </div>
@@ -1218,7 +1412,11 @@ export function KeysModal({
               calSnap={calSnap}
               onRefresh={saved}
             />
-            <GeminiCard k={k} active={primaryId === "gemini"} onSaved={saved} />
+            {(primaryId === "gemini" ||
+              (provSnap?.operatingMode !== "SINGLE_PROVIDER" &&
+                (provSnap?.secondaryMode === "gemini" || provSnap?.secondaryMode === "auto"))) && (
+              <GeminiCard k={k} active={primaryId === "gemini"} onSaved={saved} />
+            )}
             <BinanceCard
               venue="binance"
               k={k}

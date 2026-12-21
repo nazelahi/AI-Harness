@@ -16,6 +16,7 @@ export interface TradeAccountingLike {
   symbol: string;
   side: "long" | "short";
   status: string;
+  order_state?: string | null;
   mode?: string;
   opened_ts: number;
   closed_ts: number | null;
@@ -332,6 +333,7 @@ export function computeAccountingLedger(
   opts: {
     runId?: number | null;
     runStartedTs?: number | null;
+    runEndedTs?: number | null;
     incomeComplete?: boolean;
     nowSec?: number;
   } = {}
@@ -397,7 +399,7 @@ export function computeAccountingLedger(
       symRow.commissions_usdt = roundUsd(symRow.commissions_usdt + fin.commissions_usdt, 4);
       symRow.funding_usdt = roundUsd(symRow.funding_usdt + fin.funding_usdt, 4);
       symRow.net_pnl_usdt = roundUsd(symRow.net_pnl_usdt + fin.net_pnl_usdt, 4);
-    } else if (t.status === "open" || t.status === "opening") {
+    } else if (t.status === "open" || t.status === "opening" || t.order_state === "uncertain") {
       openTrades++;
       // Open trades can already have accumulated partial closes, entry commissions, and accrued funding
       botPartial += fin.partial_realized_pnl_usdt;
@@ -417,6 +419,7 @@ export function computeAccountingLedger(
   }
 
   const minTimeSec = opts.runStartedTs != null ? opts.runStartedTs - 5 : -Infinity;
+  const maxTimeSec = opts.runEndedTs != null ? opts.runEndedTs + 5 : Infinity;
   let exGross = 0;
   let exComm = 0;
   let exFunding = 0;
@@ -426,6 +429,7 @@ export function computeAccountingLedger(
   for (const row of incomeLedger || []) {
     const timeSec = Number(row.time) > 1e12 ? Number(row.time) / 1000 : Number(row.time);
     if (Number.isFinite(minTimeSec) && timeSec < minTimeSec) continue;
+    if (Number.isFinite(maxTimeSec) && timeSec > maxTimeSec) continue;
     ledgerCount++;
     const type = normalizeIncomeType(row.income_type);
     const val = Number(row.income) || 0;
@@ -462,7 +466,7 @@ export function computeAccountingLedger(
     exchange_net_realized_pnl_usdt: roundUsd(accountedExNet, 4),
     manual_net_realized_pnl_usdt: roundUsd(manualNet, 4),
     open_unrealized_pnl_usdt: roundUsd(openUnrealized, 4),
-    total_bot_pnl_with_unrealized_usdt: roundUsd(botNet + openUnrealized, 4),
+    total_bot_pnl_with_unrealized_usdt: roundUsd(botNet + accountedOpenDelta + openUnrealized, 4),
     unreconciled_trades_count: unreconciledCount,
     reconciliation_gap_usdt: roundUsd(reconciliationGap, 4),
     income_complete: opts.incomeComplete ?? false,

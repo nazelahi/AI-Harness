@@ -2,7 +2,7 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, post } from "@/lib/api";
 import { loadMonitor, loadNews, loadOverview, selectSymbol, selectTf } from "@/lib/data";
-import { setState, openConfirm, safeHref, showNotice, useModelLabel, useStore, useVenue, venueOf } from "@/lib/store";
+import { getState, setState, openConfirm, safeHref, showNotice, useModelLabel, useStore, useVenue, venueOf } from "@/lib/store";
 import { age, cssVar, decimalsOf, dt, fx, hhmm, hhmmss, isNum, px, sg, short, TFL, ud, usd } from "@/lib/format";
 import { IndicatorsMenu, PerfPanel, PriceChart } from "./Charts";
 import { ChartTypeSwitch } from "./CaliTerrain";
@@ -10,6 +10,7 @@ import { NeuralCorePanel } from "./NeuralCore";
 import { ask, setPosCap, useNow } from "./TopBar";
 import { baseOf, CoinLogo, ExpandBtn, ModelLogo, Ph, PhIcon, Seg, Sym } from "./ui";
 import { COIN_LOGOS } from "@/lib/coins";
+import { useTheme, type ThemeMode } from "@/lib/theme";
 import { ChevronDown, ChevronUp, CircleCheck, CircleSlash, Loader2, Minus, Radar, RotateCw, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
 
 
@@ -1145,9 +1146,13 @@ function squarify(items: any[], x: number, y: number, w: number, h: number): Nod
   if (row.length) lay(row, rect);
   return out;
 }
-function heat(p: number, scale = 6) {
-  // diverging: coral-red <- Solarized teal-slate -> mint-teal, saturates at ±scale; signed label carries exact value
-  const t = Math.min(Math.abs(p) / scale, 1), n = [10, 56, 68], g = [28, 172, 136], r = [204, 74, 72], c = p >= 0 ? g : r;
+function heat(p: number, scale = 6, theme: ThemeMode = "dark") {
+  // diverging: coral/crimson-red <- neutral theme base -> emerald/mint, saturates at ±scale
+  const t = Math.min(Math.abs(p) / scale, 1);
+  const n = theme === "crimson" ? [14, 72, 88] : [10, 56, 68];
+  const g = theme === "crimson" ? [24, 186, 146] : [28, 172, 136];
+  const r = theme === "crimson" ? [218, 66, 94] : [204, 74, 72];
+  const c = p >= 0 ? g : r;
   return `rgb(${n.map((v, i) => Math.round(v + (c[i] - v) * Math.pow(t, 0.72))).join(",")})`;
 }
 type MapSize = "40" | "100" | "200" | "0";
@@ -1156,6 +1161,7 @@ const MAP_SIZES: { v: MapSize; label: string }[] = [{ v: "40", label: "40" }, { 
 
 /** Treemap of mainnet USDT perps: area ∝ √(24h turnover), colour = 24h change or funding rate, coin logo + AI signal overlay. */
 function MarketMap({ visible }: { visible: boolean }) {
+  const [theme] = useTheme();
   const host = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [pick, setPick] = useState<MapSize | null>(null);
@@ -1243,7 +1249,7 @@ function MarketMap({ visible }: { visible: boolean }) {
         }
       >
         <span className="drag-handle" title="Drag header to swap panel">⠿</span>
-        <span data-tip="Tile size ∝ √24h turnover · Color = 24h % or Funding · Teal border = bot markets">{title}</span>
+        <span data-tip="Tile size ∝ √24h turnover · Color = 24h % or Funding · Accent border = bot markets">{title}</span>
       </Ph>
 
       <div className="map-sub">
@@ -1305,7 +1311,7 @@ function MarketMap({ visible }: { visible: boolean }) {
               const sig = mine ? latest?.[r.symbol] : null;
               const hasSig = sig && (sig.action === "long" || sig.action === "short");
               const fundPct = isNum(r.funding) ? Number(r.funding) * 100 : null;
-              const fillColor = metric === "funding" ? heat(fundPct ?? 0, 0.05) : heat(r.pct24h, 6);
+              const fillColor = metric === "funding" ? heat(fundPct ?? 0, 0.05, theme) : heat(r.pct24h, 6, theme);
               const valLabel = metric === "funding" ? sg(fundPct, 3, "%") : sg(r.pct24h, 2, "%");
               return (
                 <g
@@ -1388,7 +1394,7 @@ function MarketMap({ visible }: { visible: boolean }) {
           <i className="map-grad" />
           <span>{metric === "funding" ? "+0.05%" : "+6%"}</span>
         </div>
-        <span className="muted">Teal outline = bot · Click tile to inspect</span>
+        <span className="muted">Accent outline = bot · Click tile to inspect</span>
       </div>
     </>
   );
@@ -1472,19 +1478,20 @@ function BookPanel() {
   const bids = b.bids as [number, number][], asks = b.asks as [number, number][];
   const bb = bids[0][0], ba = asks[0][0], mid = (bb + ba) / 2, spr = (10000 * (ba - bb)) / mid;
   const levels = [...asks.slice(0, levelsN).map((l) => ["ask", ...l] as const), ...bids.slice(0, levelsN).map((l) => ["bid", ...l] as const)];
-  const maxLvl = Math.max(...levels.map(([, p, q]) => p * q));
+  const maxLvl = Math.max(0, ...levels.map(([, p, q]) => p * q));
   let ca = 0, cb2 = 0;
   const askRows = asks.slice(0, levelsN).map(([p, q]) => ({ p, q, n: p * q, c: (ca += p * q) }));
   const bidRows = bids.slice(0, levelsN).map(([p, q]) => ({ p, q, n: p * q, c: (cb2 += p * q) }));
   const allBid = bids.reduce((a, [p, q]) => a + p * q, 0), allAsk = asks.reduce((a, [p, q]) => a + p * q, 0);
-  const imb = (allBid - allAsk) / (allBid + allAsk);
+  const totalDepth = allBid + allAsk;
+  const imb = totalDepth > 0 ? (allBid - allAsk) / totalDepth : 0;
   const Row = ({ side, r }: { side: "ask" | "bid"; r: { p: number; q: number; n: number; c: number } }) => {
-    const wall = r.n >= maxLvl * 0.999 && levels.length > 2;
+    const wall = maxLvl > 0 && r.n >= maxLvl * 0.999 && levels.length > 2;
     return (
-      <tr className={side} data-tip={`${side === "ask" ? "Ask" : "Bid"} ${fx(r.p, d)} · ${r.q.toLocaleString("en-US", { maximumFractionDigits: 4 })} · $${usd(r.n)}\n${(((r.p - mid) / mid) * 1e4).toFixed(1)} bp from mid · cumulative $${usd(r.c)}`}>
+      <tr className={side} data-tip={`${side === "ask" ? "Ask" : "Bid"} ${fx(r.p, d)} · ${r.q.toLocaleString("en-US", { maximumFractionDigits: 4 })} · $${usd(r.n)}\n${mid > 0 ? (((r.p - mid) / mid) * 1e4).toFixed(1) : "0.0"} bp from mid · cumulative $${usd(r.c)}`}>
         <td className={side === "ask" ? "dn" : "up"}>{fx(r.p, d)}</td>
         <td className="r">{r.q.toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
-        <td className="r lvl">{wall && <span className="wall">wall</span>}{usd(r.n)}<span className="bar" style={{ width: `${((100 * r.n) / maxLvl).toFixed(1)}%` }} /></td>
+        <td className="r lvl">{wall && <span className="wall">wall</span>}{usd(r.n)}<span className="bar" style={{ width: `${maxLvl > 0 ? ((100 * r.n) / maxLvl).toFixed(1) : "0.0"}%` }} /></td>
         <td className="r muted">{usd(r.c)}</td>
       </tr>
     );
@@ -1576,7 +1583,8 @@ function NewsPanel() {
     setAnalyzing(true);
     try {
       const r: any = await post("/api/news/analyze", {});
-      setState({ news: { headlines: r.headlines || newsState.headlines, forecasts: r.forecasts || newsState.forecasts } });
+      const latestNews = getState().news;
+      setState({ news: { headlines: r.headlines || latestNews.headlines, forecasts: r.forecasts || latestNews.forecasts } });
       if (r.forecasts?.length) setFilter("rated");
     } catch (e: any) {
       showNotice("Headline analysis failed", String(e?.message || e), "bad");

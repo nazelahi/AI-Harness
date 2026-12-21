@@ -1,5 +1,6 @@
 // Served on the same origin (Express + Vite/static UI + /ws on port 3000).
 import { setState } from "./store";
+import { INITIAL_NEURAL_CORE_STATE } from "./neuralCore";
 
 export const API_BASE = "";
 
@@ -126,6 +127,13 @@ export async function logoutSession() {
     ov: null,
     mon: null,
     mkt: null,
+    decisions: [],
+    latest: {},
+    news: { headlines: [], forecasts: [] },
+    perf: {},
+    neuralCore: INITIAL_NEURAL_CORE_STATE,
+    ticks: {},
+    book: null,
     auth: { ...s.auth, authenticated: s.auth.local },
   }));
 }

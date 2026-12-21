@@ -989,7 +989,7 @@ export function evaluateConsensus(
       } else {
         authorized = true;
         allowPaperOnly = !policy.isLiveVenue;
-        integrityImpact = "caution";
+        integrityImpact = "none";
       }
     } else if (canonicalMode === "DUAL_PROVIDER_REQUIRED" || policy.fallbackPolicy === "require_dual_consensus") {
       status = "PROVIDER_FAILURE";
@@ -1071,7 +1071,7 @@ export function evaluateConsensus(
       fallbackTriggered,
       fallbackReason,
       directionAgreement: null,
-      consensusDirection: only.direction,
+      consensusDirection: authorized ? only.direction : "flat",
       probabilityDisagreement: null,
       maxProbDisagreement: policy.maxProbDisagreement,
       evDisagreementR: null,
@@ -1187,10 +1187,10 @@ export function evaluateConsensus(
     if (integrityImpact === "none") integrityImpact = "none";
     reasons.push("both providers neutral (NEUTRAL consensus — no directional trade)");
   } else if (hasOpposite) {
-    status = "DISAGREEMENT";
+    if (status !== "PROVIDER_FAILURE") status = "DISAGREEMENT";
     authorized = false;
-    allowPaperOnly = true;
-    integrityImpact = "restricted";
+    if (status !== "PROVIDER_FAILURE") allowPaperOnly = true;
+    if (integrityImpact !== "invalid") integrityImpact = "restricted";
     reasons.push(`provider direction disagreement (${usable.map((u) => `${u.provider}=${u.direction}`).join(", ")})`);
   } else if (hasMixedFlat) {
     if (status !== "PROVIDER_FAILURE") status = "PARTIAL_AGREEMENT";

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { refreshAuthStatus } from "@/lib/api";
 import { connectSocket, loadDecisions, loadMarket, loadMonitor, loadNeuralCoreSnapshot, loadNews, loadOverview, loadPerf } from "@/lib/data";
-import { setState, useStore } from "@/lib/store";
+import { getState, setState, useStore } from "@/lib/store";
 import { Alerts, AppHeader, ControlBar, StatusLine } from "./TopBar";
 import { AuthGate } from "./AuthGate";
 import { MonitorView } from "./Monitor";
@@ -13,14 +13,25 @@ import { Tip } from "./Tip";
 import { setExpanded } from "./ui";
 import { MacOSToastContainer } from "./MacOSToasts";
 
-/** Polls only what has no push channel; everything that moves arrives over /ws. */
-function every(ms: number, fn: () => Promise<unknown>, isCancelled: () => boolean) {
-  const run = () => {
-    if (!isCancelled() && !document.hidden) fn().catch(() => {});
+/** Polls only what has no push channel or falls back when /ws is disconnected. */
+function every(
+  ms: number,
+  fn: () => Promise<unknown>,
+  isCancelled: () => boolean,
+  opts: { skipWhenWs?: boolean; wsMs?: number } = {}
+) {
+  let lastRunAt = Date.now();
+  const run = (force = false) => {
+    if (isCancelled() || document.hidden) return;
+    const wsConnected = getState().socket.connected;
+    if (opts.skipWhenWs && wsConnected) return;
+    if (!force && wsConnected && opts.wsMs && Date.now() - lastRunAt < opts.wsMs) return;
+    lastRunAt = Date.now();
+    fn().catch(() => {});
   };
-  const id = setInterval(run, ms);
+  const id = setInterval(() => run(false), ms);
   const onVisibility = () => {
-    if (!document.hidden) run();
+    if (!document.hidden) run(true);
   };
   document.addEventListener("visibilitychange", onVisibility);
   return () => {
@@ -74,12 +85,12 @@ export default function Terminal() {
       if (cancelled) return;
       stop = [
         connectSocket(),
-        every(10_000, loadOverview, isCancelled), // settings, budgets, labelled count (account itself is pushed)
-        every(5_000, loadMonitor, isCancelled), // universe map, macro, tape, headlines, sparklines (ticks are pushed)
+        every(10_000, loadOverview, isCancelled, { wsMs: 30_000 }), // settings, budgets (account/settings push via /ws)
+        every(5_000, loadMonitor, isCancelled, { wsMs: 20_000 }), // universe map, macro, sparklines (ticks/context push via /ws)
         every(10_000, loadMarket, isCancelled), // state preview + derivatives block (candles/book are pushed)
         every(30_000, loadPerf, isCancelled),
-        every(15_000, loadNews, isCancelled),
-        every(60_000, loadDecisions, isCancelled), // labels land in the background
+        every(15_000, loadNews, isCancelled, { wsMs: 45_000 }),
+        every(60_000, loadDecisions, isCancelled, { skipWhenWs: true }), // decision/probe/labels all push via /ws
       ];
     })();
 

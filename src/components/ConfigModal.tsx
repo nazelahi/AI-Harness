@@ -4,7 +4,7 @@ import { AlertTriangle, Brain, CheckCircle2, RotateCcw, Search } from "lucide-re
 import { api, post } from "@/lib/api";
 import { loadOverview } from "@/lib/data";
 import { fx } from "@/lib/format";
-import { setState } from "@/lib/store";
+import { setState, useStore } from "@/lib/store";
 import { Switch } from "./ui";
 
 type CfgField = {
@@ -24,6 +24,7 @@ type ConfigContext = {
   bracket_mode?: "vol" | "atr";
   entry_mode?: "maker" | "taker";
   open_trades?: number;
+  unresolved_emergencies?: number;
 };
 
 const INACTIVE_REASONS: Record<string, (d: Record<string, any>, ctx: ConfigContext | null) => string | null> = {
@@ -77,7 +78,7 @@ function RiskEnvelopeCard({ draft }: { draft: Record<string, any> }) {
       </div>
       <svg viewBox={`0 0 ${W} 68`} width="100%" className="strat-svg" aria-label="Risk allocation bar">
         <rect x={6} y={16} width={W - 12} height={18} rx={5} fill="rgba(148,163,184,0.1)" stroke="rgba(148,163,184,0.22)" />
-        <rect x={6} y={16} width={Math.max(4, openW)} height={18} rx={5} fill="rgba(45,212,191,0.18)" stroke="rgba(45,212,191,0.45)" />
+        <rect x={6} y={16} width={Math.max(4, openW)} height={18} rx={5} fill="var(--accent-soft)" stroke="var(--line-hi)" />
         {Array.from({ length: slotCount }).map((_, i) => {
           const sx = 8 + i * ((riskTrade / scaleMax) * (W - 12));
           if (sx + 2 > 6 + openW) return null;
@@ -180,6 +181,7 @@ export function ConfigModal({
   const [q, setQ] = useState("");
   const [activeGroup, setActiveGroup] = useState<string>("all");
   const [onlyChanged, setOnlyChanged] = useState(false);
+  const kairos = useStore((s) => s.ov?.kairos);
   const [confirmVenue, setConfirmVenue] = useState(false);
   const [keys, setKeys] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -241,7 +243,10 @@ export function ConfigModal({
 
   const venueChange = changed.find((f) => f.restart);
   const openTrades = Number(context?.open_trades || 0);
+  const unresolvedEmergencies = Number(context?.unresolved_emergencies || 0);
   const venueBlockedByOpen = !!venueChange && openTrades > 0;
+  const venueBlockedByEmergency = !!venueChange && unresolvedEmergencies > 0;
+  const venueBlocked = venueBlockedByOpen || venueBlockedByEmergency;
   const hasFieldErrors = changed.some((f) => !!fieldErrors[f.k]);
 
   const allGroups = [...new Set(meta.map((f) => f.group))];
@@ -254,7 +259,7 @@ export function ConfigModal({
   const visibleGroups = [...new Set(shown.map((f) => f.group))];
 
   const apply = async (confirmedVenue = false) => {
-    if (hasFieldErrors || venueBlockedByOpen) return;
+    if (hasFieldErrors || venueBlocked) return;
     const body: Record<string, any> = {};
     changed.forEach((f) => {
       body[f.k] = f.kind === "float" || f.kind === "int" ? Number(draft[f.k]) : draft[f.k];
@@ -344,7 +349,13 @@ export function ConfigModal({
           <div className="cfg-kleft">
             <Brain size={17} strokeWidth={1.7} style={{ color: "var(--accent-hi)", flex: "none" }} />
             <span>
-              <b>Gemini API Key:</b> {keys?.gemini?.set ? `Saved (${keys.gemini.hint})` : "Not configured"} · Strategy &amp; brackets are under <b>Strategy</b>.
+              <b>Active AI Provider ({kairos?.label || kairos?.provider || "Gemini"}):</b>{" "}
+              {kairos?.provider === "gemini" || !kairos?.provider
+                ? keys?.gemini?.set ? `Saved (${keys.gemini.hint})` : "Not configured"
+                : kairos?.configured
+                  ? `Ready${kairos?.model ? ` (${kairos.model})` : ""}`
+                  : "Not configured"}{" "}
+              · Strategy &amp; brackets are under <b>Strategy</b>.
             </span>
           </div>
           <div className="cfg-kactions">
@@ -457,8 +468,14 @@ export function ConfigModal({
           <button
             className="btn primary"
             type="button"
-            disabled={busy || !changed.length || hasFieldErrors || venueBlockedByOpen}
-            data-tip={venueBlockedByOpen ? `Close ${openTrades} open bot trade(s) before switching venue` : undefined}
+            disabled={busy || !changed.length || hasFieldErrors || venueBlocked}
+            data-tip={
+              venueBlockedByOpen
+                ? `Close ${openTrades} open bot trade(s) before switching venue`
+                : venueBlockedByEmergency
+                  ? `Resolve ${unresolvedEmergencies} pending emergency failure(s) before switching venue`
+                  : undefined
+            }
             onClick={() => apply(false)}
           >
             {busy ? "Saving…" : venueChange ? "Switch venue and apply" : "Apply"}

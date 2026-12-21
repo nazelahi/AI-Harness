@@ -58,12 +58,18 @@ export function setChartType(t: ChartType) {
   if (t !== "candles") loadReadings().catch(() => {});
 }
 
-let inflight = false, again = false;
-export async function loadReadings() {
+let inflightSymbol: string | null = null, again = false, againForce = false;
+export async function loadReadings(force = false) {
   const sym = getState().symbol;
   if (!sym) return;
-  if (inflight) { again = true; return; }
-  inflight = true;
+  if (inflightSymbol) {
+    if (force || sym !== inflightSymbol) {
+      again = true;
+      if (force) againForce = true;
+    }
+    return;
+  }
+  inflightSymbol = sym;
   set({ loading: true });
   try {
     const d = await api<Readings>(`/api/readings?symbol=${sym}&limit=400`);
@@ -71,9 +77,14 @@ export async function loadReadings() {
   } catch (e: any) {
     set({ error: String(e?.message || e) });
   } finally {
-    inflight = false;
+    inflightSymbol = null;
     set({ loading: false });
-    if (again) { again = false; loadReadings().catch(() => {}); }
+    if (again) {
+      const nextForce = againForce;
+      again = false;
+      againForce = false;
+      loadReadings(nextForce).catch(() => {});
+    }
   }
 }
 let t: ReturnType<typeof setTimeout> | undefined;
@@ -83,7 +94,7 @@ export function onReadingEvent(symbol: string) {
   clearTimeout(t);
   t = setTimeout(() => {
     t = undefined;
-    loadReadings().catch(() => {});
+    loadReadings(true).catch(() => {});
   }, 400);
 }
 export async function startBackfill(bars?: number) {
@@ -91,7 +102,7 @@ export async function startBackfill(bars?: number) {
   if (!sym) return;
   const res = await post<any>("/api/readings/backfill", { symbol: sym, bars });
   if (res?.ok === false) throw new Error(res.error || "backfill refused");
-  await loadReadings();
+  await loadReadings(true);
 }
 export function clearReadings() {
   if (t) {

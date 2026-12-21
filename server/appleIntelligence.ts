@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 export type NativeResult = { ok: boolean; text: string | null; error: string | null };
 
@@ -14,14 +15,14 @@ function getRuntimeRequire(): NodeRequire {
   if (typeof require === "function") {
     return require;
   }
-  return createRequire(path.resolve(process.cwd(), "package.json"));
+  return createRequire(import.meta.url);
 }
 
 function moduleBaseDir(): string {
   if (typeof __dirname === "string" && __dirname) {
     return __dirname;
   }
-  return process.cwd();
+  return path.dirname(fileURLToPath(import.meta.url));
 }
 
 let cachedNative: NativeModule | null | undefined;

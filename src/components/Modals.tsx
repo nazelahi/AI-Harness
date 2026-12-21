@@ -166,7 +166,22 @@ function DecisionModal({ d }: { d: any }) {
             <div><dt>Provider</dt><dd className="mono">{v.provider}{v.model ? ` (${v.model})` : ""}</dd></div>
             <div><dt>Fallback</dt><dd className="mono">{v.fallbackOccurred ? `Yes: ${v.fallbackReason || "fallback"}` : "No"}</dd></div>
             <div><dt>Latency</dt><dd className="mono">{v.latencyMs != null ? `${Math.round(v.latencyMs)} ms` : "—"}</dd></div>
-            <div><dt>Consensus</dt><dd className="mono">{v.consensusPerformed ? "Executed" : "Not executed (single-provider)"}</dd></div>
+            <div><dt>{v.consensusPerformed ? "Consensus" : "AI mode"}</dt><dd className="mono">{v.consensusPerformed ? "Executed" : "Single provider"}</dd></div>
+            {d.decision_json?.strategy_post_ai_evaluation && (
+              <div>
+                <dt>Post-AI check</dt>
+                <dd
+                  className={`mono ${
+                    d.decision_json.strategy_post_ai_evaluation.selection_status === "SELECTED" ? "up" : "dn"
+                  }`}
+                >
+                  {d.decision_json.strategy_post_ai_evaluation.selection_status}
+                  {d.decision_json.strategy_post_ai_evaluation.proposed_direction
+                    ? ` · ${String(d.decision_json.strategy_post_ai_evaluation.proposed_direction).toUpperCase()}`
+                    : ""}
+                </dd>
+              </div>
+            )}
           </dl>
         </div>
         <div className="nc-insp-col">
@@ -235,9 +250,10 @@ function HelpModal() {
   const rows: [string, string][] = [
     ["BTC · ETH · SOL …", "Load a symbol into chart, model signal, book and stats"], ["ASK", "Ask the active model now for the loaded symbol (1 request)"],
     ["PRB", "Ask + repeat & mirror consistency probes (4 requests)"], ["1M 5M 15M 1H 4H", "Chart timeframe (view only)"],
-    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Gemini or on-device Apple Intelligence (macOS 26+) powers all bar-close and manual forecasts"],
+    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Open API keys & AI provider settings (Gemini, OpenAI-compatible, Apple Intelligence)"],
     ["UNIV", "Choose the symbols the bot watches and trades"], ["STRAT", "Strategy: brackets, entries, mirror averaging, triggers, filters, sizing"],
     ["CONFIG · VENUE", "Every other setting: venue (Binance Futures / Testnet), costs, risk, gates, execution, model budget"],
+    ["THEME · DARK · LIGHT · CYAN", "Cycle or switch between Dark, Light, and Deep Cyan themes"],
     ["MON EVAL VALID TRD NEWS LOG", "Switch screen (F1 F2 F6 F3 F4 F5)"], ["KEYS · HELP", "API keys · this list"], ["/", "Focus the symbol / command field from anywhere"],
   ];
   return (
@@ -284,13 +300,17 @@ function TfModal({ tf }: { tf: string }) {
           <Row k="" a={"Now: " + cur.label.toLowerCase()} b={"New: " + nxt.label.toLowerCase()} />
           <Row k="Model asked" a={`every ${cur.label} close`} b={`every ${nxt.label} close`} />
           <Row k="Max hold / time-stop" a={hrs(cur.horizon_minutes)} b={hrs(nxt.horizon_minutes)} />
-          <Row k="Stop sized from" a={`${cur.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)`} b={`${nxt.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)`} />
+          <Row
+            k="Stop sized from"
+            a={st.bracket_mode === "atr" ? `${cur.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${cur.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
+            b={st.bracket_mode === "atr" ? `${nxt.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${nxt.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
+          />
           <Row k="Model requests / hour" a={`~${cur.required_rph}`} b={`~${nxt.required_rph}`} />
           <Row k="Input tokens / hour" a={tok(cur.required_rph)} b={tok(nxt.required_rph)} />
         </div>
         <p className="muted" style={{ margin: "8px 0 0" }}>Takes effect at the next {nxt.label} bar close. Open positions keep their original time-stop. Every decision is stamped with its timeframe, so EVAL can compare them separately. Saved to settings.</p>
         {over && <div className="warnbox"><b className="amb">Budget.</b> {nxt.label} needs ~{nxt.required_rph} requests/hour but the cap is {budget}. With the current cap, about {Math.round(100 * (1 - budget / nxt.required_rph))}% of bars would be skipped.</div>}
-        {tf === "1" && <div className="warnbox"><b className="amb">1m note.</b> The model typically answers in a few seconds, so 1m entries land shortly into the next bar, and the 40bp stop floor means fees are ~0.37R per trade.</div>}
+        {tf === "1" && <div className="warnbox"><b className="amb">1m note.</b> The model typically answers in a few seconds, so 1m entries land shortly into the next bar, and the {st.bracket_mode === "atr" ? st.min_sl_bp : (st.min_sl_bp_vol ?? st.min_sl_bp)}bp stop floor means fees take a larger share of R per trade.</div>}
         {err && <div className="keymsg bad">{err}</div>}
       </div>
       <div className="keyactions" style={{ margin: "8px 10px" }}>
@@ -330,11 +350,9 @@ function UniverseModal() {
   const [q, setQ] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [restarting, setRestarting] = useState(false);
   useEffect(() => {
     api("/api/universe").then((x) => { setU(x); setSel(x.selected); }).catch((e) => setErr(e.message));
   }, []);
-  if (restarting) return <div className="restarting">Restarting with {sel.length} markets, reconnecting…</div>;
   const toggle = (sym: string) => setSel((cur) => (cur.includes(sym) ? cur.filter((x) => x !== sym) : cur.length >= (u?.max_symbols ?? 30) ? cur : [...cur, sym]));
   const need = u ? Math.round(sel.length * u.rph_per_symbol) : 0;
   const over = u && need > u.budget_per_hour;
@@ -348,12 +366,7 @@ function UniverseModal() {
     setBusy(true);
     setErr(null);
     try {
-      const r: any = await post("/api/symbols", { symbols: sel, raise_budget: raise });
-      if (r?.restarting) {
-        setRestarting(true);
-        waitForRestart(setErr);
-        return;
-      }
+      await post("/api/symbols", { symbols: sel, raise_budget: raise });
       await refreshAllViews();
       setState({ modal: null, cmdHint: `Markets updated (${sel.length} active)` });
     } catch (e: any) {
@@ -385,15 +398,17 @@ function UniverseModal() {
             <thead><tr><th /><th>Symbol</th><th className="r">24h turnover $</th><th className="r">24h</th><th>{venue.isLive ? "Futures" : "Testnet"}</th><th className="r">{venue.isLive ? "Mainnet" : "Testnet"} bid / ask ≤20bp $</th><th className="r">Spread bp</th><th>Note</th></tr></thead>
             <tbody>
               {rows.map((c: any) => {
-                const on = sel.includes(c.symbol), b = venue.isLive ? c.mainnet_book : c.testnet_book;
-                const can = c.mainnet && c.testnet;
+                const on = sel.includes(c.symbol);
+                const b = (venue.isLive ? c.mainnet_book : c.testnet_book) || c.depth;
+                const venueListed = Boolean(c.venue_listed ?? c.testnet);
+                const can = c.mainnet && venueListed;
                 return (
                   <tr key={c.symbol} className={`click ${on ? "on sel" : ""}`} onClick={() => can && toggle(c.symbol)} style={can ? undefined : { opacity: 0.55, cursor: "not-allowed" }}>
                     <td><input type="checkbox" readOnly checked={on} disabled={!can} /></td>
                     <td className="sym"><Sym symbol={c.symbol} /></td>
                     <td className="r">{usd(c.turnover24h)}</td>
                     <td className={`r ${ud(c.pct24h)}`}>{sg(c.pct24h, 2, "%")}</td>
-                    <td>{(venue.isLive ? c.mainnet : c.testnet) ? <span className="tag long">listed</span> : <span className="tag err">not listed</span>}</td>
+                    <td>{(venue.isLive ? c.mainnet : venueListed) ? <span className="tag long">listed</span> : <span className="tag err">not listed</span>}</td>
                     <td className="r">{b?.ok ? `${usd(b.bid_usd_20bp)} / ${usd(b.ask_usd_20bp)}` : b ? <span className="muted">{b.reason}</span> : "—"}</td>
                     <td className="r">{b?.ok ? fx(b.spread_bp, 2) : "—"}</td>
                     <td>{c.asset_type !== "crypto" && <span className="tag amb" data-tip={`Listed as a ${c.asset_type} perp: tracks a market with trading hours.`}>{String(c.asset_type).toUpperCase()}</span>} {b?.ok && b.thin ? <span className="tag part" data-tip={`Less than one max-size order ($${usd(u.thin_depth_usd)}) rests within 20bp on one side: entries will be partly filled`}>THIN BOOK</span> : ""}</td>

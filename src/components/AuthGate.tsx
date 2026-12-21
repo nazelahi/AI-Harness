@@ -25,6 +25,16 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
 
   const pinInputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
+  const claimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearClaimTimer = useCallback(() => {
+    if (claimTimerRef.current) {
+      clearTimeout(claimTimerRef.current);
+      claimTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearClaimTimer, [clearClaimTimer]);
 
   useEffect(() => {
     if (mode === "env_token") {
@@ -82,10 +92,12 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
       setErr(null);
 
       if (isClaim) {
+        clearClaimTimer();
         if (claimStep === "enter") {
           setPin(digits);
           if (digits.length === 4) {
-            setTimeout(() => {
+            claimTimerRef.current = setTimeout(() => {
+              claimTimerRef.current = null;
               setClaimStep("confirm");
               setConfirmPin("");
             }, 130);
@@ -94,7 +106,8 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
           setConfirmPin(digits);
           if (digits.length === 4) {
             if (digits !== pin) {
-              setTimeout(() => {
+              claimTimerRef.current = setTimeout(() => {
+                claimTimerRef.current = null;
                 setErr("PINs do not match — re-enter confirmation.");
                 setConfirmPin("");
               }, 120);
@@ -111,19 +124,21 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
         void submitValue(digits, false);
       }
     },
-    [claimStep, cooldown, isClaim, pin, submitValue]
+    [claimStep, clearClaimTimer, cooldown, isClaim, pin, submitValue]
   );
 
   const pressKey = useCallback(
     (k: (typeof KEYPAD)[number]) => {
       if (busy || cooldown > 0) return;
       if (k === "CLR") {
+        clearClaimTimer();
         setErr(null);
         if (isClaim && claimStep === "confirm") setConfirmPin("");
         else setPin("");
         return;
       }
       if (k === "DEL") {
+        clearClaimTimer();
         setErr(null);
         if (isClaim && claimStep === "confirm") {
           if (confirmPin.length > 0) setConfirmPin(confirmPin.slice(0, -1));
@@ -140,7 +155,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
         setActiveDigits(activePin + k);
       }
     },
-    [activePin, busy, claimStep, confirmPin, cooldown, isClaim, setActiveDigits]
+    [activePin, busy, claimStep, clearClaimTimer, confirmPin, cooldown, isClaim, setActiveDigits]
   );
 
   const submitPassphrase = async (e: FormEvent) => {
@@ -207,6 +222,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                     type="button"
                     className="pin-link ml-auto"
                     onClick={() => {
+                      clearClaimTimer();
                       setClaimStep("enter");
                       setConfirmPin("");
                       setPin("");
@@ -313,9 +329,11 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 className="pin-link"
                 onClick={() => {
                   setUsePin4(false);
-                  setErr(null);
+                  if (cooldown <= 0) setErr(null);
                   setPin("");
                   setConfirmPin("");
+                  setPasscode("");
+                  setConfirm("");
                   setClaimStep("enter");
                 }}
               >
@@ -338,7 +356,11 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 type="password"
                 autoComplete={isClaim ? "new-password" : "current-password"}
                 value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
+                disabled={busy || cooldown > 0}
+                onChange={(e) => {
+                  setPasscode(e.target.value);
+                  if (err && cooldown <= 0) setErr(null);
+                }}
                 placeholder={isClaim ? "Minimum 8 characters" : "Enter passcode"}
                 autoFocus
               />
@@ -350,15 +372,23 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                   type="password"
                   autoComplete="new-password"
                   value={confirm}
-                  onChange={(e) => setConfirm(e.target.value)}
+                  disabled={busy || cooldown > 0}
+                  onChange={(e) => {
+                    setConfirm(e.target.value);
+                    if (err && cooldown <= 0) setErr(null);
+                  }}
                   placeholder="Re-enter passcode"
                 />
               </label>
             )}
-            {err && <div className="keymsg bad" role="alert">{err}</div>}
+            {err && (
+              <div className="keymsg bad" role="alert">
+                {cooldown > 0 ? `Too many failed attempts — retry in ${cooldown}s` : err}
+              </div>
+            )}
             <div className="keyactions" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <button className="btn primary" type="submit" disabled={busy || cooldown > 0}>
-                {busy ? "Verifying…" : isClaim ? "Claim & unlock terminal" : "Unlock terminal"}
+                {busy ? "Verifying…" : cooldown > 0 ? `Locked (${cooldown}s)` : isClaim ? "Claim & unlock terminal" : "Unlock terminal"}
               </button>
               {mode !== "env_token" && (
                 <button
@@ -366,9 +396,12 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                   className="pin-link"
                   onClick={() => {
                     setUsePin4(true);
-                    setErr(null);
+                    if (cooldown <= 0) setErr(null);
                     setPasscode("");
                     setConfirm("");
+                    setPin("");
+                    setConfirmPin("");
+                    setClaimStep("enter");
                   }}
                 >
                   Use 4-digit PIN keypad

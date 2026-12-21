@@ -208,17 +208,29 @@ export function computeCorrelationMatrix(
   );
 
   // If BTCUSDT isn't tracked or lacked overlap, re-align just the requested symbols for the matrix
+  let matrixUsedTf = usedTf;
   let matrixReturns = returnsBySymbol;
   let matrixSampleBars = sampleBars;
   let matrixSufficient = sufficient;
   if (!sufficient && uniq.length > 0 && allWithBtc.length !== uniq.length) {
     const fallback = computeAlignedReturns(store, uniq, tf, lookbackBars);
     if (fallback.sampleBars > sampleBars) {
+      matrixUsedTf = fallback.tf;
       matrixReturns = fallback.returnsBySymbol;
       matrixSampleBars = fallback.sampleBars;
       matrixSufficient = fallback.sufficient;
     }
   }
+
+  const tfToMin = (t: string): number => {
+    const raw = String(t || "").trim().toLowerCase();
+    if (raw === "d" || raw === "1d") return 1440;
+    if (raw.endsWith("h")) return (Number(raw.slice(0, -1)) || 1) * 60;
+    if (raw.endsWith("m")) return Number(raw.slice(0, -1)) || 1;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 5;
+  };
+  const effectiveHorizonBars = Math.max(1, (horizonBars * tfToMin(tf)) / tfToMin(matrixUsedTf));
 
   const n = uniq.length;
   const matrix: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
@@ -228,11 +240,11 @@ export function computeCorrelationMatrix(
   const btcAligned = matrixReturns.get("BTCUSDT");
   const btcAlignedVar = btcAligned && btcAligned.length >= 10 ? covariance(btcAligned, btcAligned) : 0;
 
-  const scaleH = Math.sqrt(Math.max(1, horizonBars));
+  const scaleH = Math.sqrt(effectiveHorizonBars);
   for (let i = 0; i < n; i++) {
     const sym = uniq[i];
     const ri = matrixReturns.get(sym);
-    const fallbackBars = !ri || ri.length < 10 ? store.get(sym).closedBars(usedTf).slice(-(lookbackBars + 1)) : null;
+    const fallbackBars = !ri || ri.length < 10 ? store.get(sym).closedBars(matrixUsedTf).slice(-(lookbackBars + 1)) : null;
     const retsForVol =
       ri && ri.length >= 5
         ? ri
@@ -248,7 +260,7 @@ export function computeCorrelationMatrix(
     } else if (ri && btcAligned && btcAligned.length >= 15 && btcAlignedVar > 1e-12 && ri.length >= 15) {
       btcBeta[sym] = round(Math.max(-2, Math.min(3.5, covariance(ri, btcAligned) / btcAlignedVar)), 3);
     } else {
-      const pair = computeAlignedReturns(store, [sym, "BTCUSDT"], usedTf, lookbackBars);
+      const pair = computeAlignedReturns(store, [sym, "BTCUSDT"], matrixUsedTf, lookbackBars);
       const rSym = pair.returnsBySymbol.get(sym);
       const rBtc = pair.returnsBySymbol.get("BTCUSDT");
       const pairVar = rBtc && rBtc.length >= 15 ? covariance(rBtc, rBtc) : 0;
@@ -275,7 +287,7 @@ export function computeCorrelationMatrix(
 
   return {
     symbols: uniq,
-    timeframe: usedTf,
+    timeframe: matrixUsedTf,
     lookback_bars: lookbackBars,
     sample_bars: matrixSampleBars,
     sufficient_history: matrixSufficient,

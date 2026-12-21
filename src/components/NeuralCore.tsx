@@ -35,6 +35,7 @@ import {
   Play,
   Search,
   Sparkles,
+  X,
   Zap,
 } from "lucide-react";
 import { useTheme } from "@/lib/theme";
@@ -48,22 +49,31 @@ type NodePos = {
 };
 
 const SVG_W = 1164;
-const SVG_H = 140;
+const SVG_H = 148;
 const CORE_X = 372;
-const CORE_Y = 62;
+const CORE_Y = 66;
+
+const PHASE_GROUPS = [
+  { label: "INGEST", x: 107 },
+  { label: "INTELLIGENCE", x: 372 },
+  { label: "VALIDATION", x: 676 },
+  { label: "EXECUTION", x: 1004 },
+] as const;
+
+const PHASE_DIVIDERS = [228, 504, 842] as const;
 
 const NODES: NodePos[] = [
-  { stage: "MARKET_DATA", x: 52, y: 62, label: "Market Data", r: 16 },
-  { stage: "FEATURE_ENGINE", x: 162, y: 62, label: "Features", r: 16 },
-  { stage: "AI_GEMINI", x: 300, y: 26, label: "Gemini AI", r: 14.5 },
-  { stage: "AI_APPLE", x: 300, y: 94, label: "Apple Intel", r: 14.5 },
-  { stage: "AI_CONSENSUS", x: 444, y: 62, label: "Consensus", r: 15.5 },
-  { stage: "FORECAST_INTEGRITY", x: 564, y: 62, label: "Integrity", r: 16 },
-  { stage: "QUANT_ANALYSIS", x: 676, y: 62, label: "Quant EV", r: 16 },
-  { stage: "STRATEGY_SELECTION", x: 786, y: 62, label: "Strategy", r: 15.5 },
-  { stage: "RISK_AUTHORIZATION", x: 896, y: 62, label: "Risk Gate", r: 15.5 },
-  { stage: "FINAL_DECISION", x: 1004, y: 62, label: "Decision", r: 18 },
-  { stage: "EXECUTION", x: 1112, y: 62, label: "Execution", r: 16 },
+  { stage: "MARKET_DATA", x: 52, y: 66, label: "Market Data", r: 15.5 },
+  { stage: "FEATURE_ENGINE", x: 162, y: 66, label: "Features", r: 15.5 },
+  { stage: "AI_GEMINI", x: 300, y: 32, label: "Gemini AI", r: 14 },
+  { stage: "AI_APPLE", x: 300, y: 100, label: "Apple Intel", r: 14 },
+  { stage: "AI_CONSENSUS", x: 444, y: 66, label: "Consensus", r: 15 },
+  { stage: "FORECAST_INTEGRITY", x: 564, y: 66, label: "Integrity", r: 15.5 },
+  { stage: "QUANT_ANALYSIS", x: 676, y: 66, label: "Quant EV", r: 15.5 },
+  { stage: "STRATEGY_SELECTION", x: 786, y: 66, label: "Strategy", r: 15.5 },
+  { stage: "RISK_AUTHORIZATION", x: 896, y: 66, label: "Risk Gate", r: 15.5 },
+  { stage: "FINAL_DECISION", x: 1004, y: 66, label: "Decision", r: 17.5 },
+  { stage: "EXECUTION", x: 1112, y: 66, label: "Execution", r: 15.5 },
 ];
 
 type EdgeDef = {
@@ -74,17 +84,17 @@ type EdgeDef = {
 };
 
 const EDGES: EdgeDef[] = [
-  { id: "md-fe", from: "MARKET_DATA", to: "FEATURE_ENGINE", d: "M 68 62 C 98 62, 118 62, 146 62" },
-  { id: "fe-gem", from: "FEATURE_ENGINE", to: "AI_GEMINI", d: "M 178 57 C 218 48, 246 26, 285.5 26" },
-  { id: "fe-app", from: "FEATURE_ENGINE", to: "AI_APPLE", d: "M 178 67 C 218 76, 246 94, 285.5 94" },
-  { id: "gem-con", from: "AI_GEMINI", to: "AI_CONSENSUS", d: "M 314.5 26 C 362 26, 392 53, 428.5 59" },
-  { id: "app-con", from: "AI_APPLE", to: "AI_CONSENSUS", d: "M 314.5 94 C 362 94, 392 71, 428.5 65" },
-  { id: "con-int", from: "AI_CONSENSUS", to: "FORECAST_INTEGRITY", d: "M 459.5 62 C 492 62, 518 62, 548 62" },
-  { id: "int-q", from: "FORECAST_INTEGRITY", to: "QUANT_ANALYSIS", d: "M 580 62 C 608 62, 632 62, 660 62" },
-  { id: "q-st", from: "QUANT_ANALYSIS", to: "STRATEGY_SELECTION", d: "M 692 62 C 720 62, 744 62, 770.5 62" },
-  { id: "st-r", from: "STRATEGY_SELECTION", to: "RISK_AUTHORIZATION", d: "M 801.5 62 C 830 62, 854 62, 880.5 62" },
-  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", d: "M 911.5 62 C 938 62, 960 62, 986 62" },
-  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 1022 62 C 1048 62, 1070 62, 1096 62" },
+  { id: "md-fe", from: "MARKET_DATA", to: "FEATURE_ENGINE", d: "M 67.5 66 C 98 66, 116 66, 146.5 66" },
+  { id: "fe-gem", from: "FEATURE_ENGINE", to: "AI_GEMINI", d: "M 177.5 61 C 218 52, 246 32, 286 32" },
+  { id: "fe-app", from: "FEATURE_ENGINE", to: "AI_APPLE", d: "M 177.5 71 C 218 80, 246 100, 286 100" },
+  { id: "gem-con", from: "AI_GEMINI", to: "AI_CONSENSUS", d: "M 314 32 C 362 32, 392 57, 429 63" },
+  { id: "app-con", from: "AI_APPLE", to: "AI_CONSENSUS", d: "M 314 100 C 362 100, 392 75, 429 69" },
+  { id: "con-int", from: "AI_CONSENSUS", to: "FORECAST_INTEGRITY", d: "M 459 66 C 492 66, 518 66, 548.5 66" },
+  { id: "int-q", from: "FORECAST_INTEGRITY", to: "QUANT_ANALYSIS", d: "M 579.5 66 C 608 66, 632 66, 660.5 66" },
+  { id: "q-st", from: "QUANT_ANALYSIS", to: "STRATEGY_SELECTION", d: "M 691.5 66 C 720 66, 744 66, 770.5 66" },
+  { id: "st-r", from: "STRATEGY_SELECTION", to: "RISK_AUTHORIZATION", d: "M 801.5 66 C 830 66, 854 66, 880.5 66" },
+  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", d: "M 911.5 66 C 938 66, 960 66, 986.5 66" },
+  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 1021.5 66 C 1048 66, 1070 66, 1096.5 66" },
 ];
 
 const STAGE_STATUS_OPTIONS: Array<{ value: NeuralCoreStatus; label: string }> = [
@@ -189,6 +199,28 @@ function healthToneClass(state: string | undefined | null): string {
   }
 }
 
+function compactModeLabel(providers: NeuralCoreProviderAvailability | null): string | null {
+  if (!providers) return null;
+  if (providers.operatingMode === "SINGLE_PROVIDER" || providers.consensusEnabled === false) return "Single AI";
+  if (providers.operatingMode === "ADAPTIVE_PROVIDER") return "Adaptive";
+  return "Dual AI";
+}
+
+function compactHealthLabel(state: string | undefined | null): string {
+  switch (state) {
+    case "AVAILABLE": return "Ready";
+    case "CONFIGURED": return "Configured";
+    case "INITIALIZING": return "Init";
+    case "NOT_VERIFIED": return "Unverified";
+    case "DEGRADED": return "Degraded";
+    case "UNAVAILABLE": return "Offline";
+    case "PERMISSION_DENIED": return "Denied";
+    case "ERROR": return "Error";
+    case "NOT_CONFIGURED": return "Unset";
+    default: return state ? state.replace(/_/g, " ") : "Unknown";
+  }
+}
+
 function isOfflineHealth(state: string | undefined | null): boolean {
   return state === "NOT_CONFIGURED" || state === "UNAVAILABLE" || state === "PERMISSION_DENIED" || state === "ERROR";
 }
@@ -242,39 +274,36 @@ function awaitingStageMessage(
 ): string {
   if (stage === "AI_APPLE" || stage === "AI_SECONDARY") {
     if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) {
-      return "Single-provider operating mode active; no secondary provider required.";
+      return "Bypassed in single-provider mode";
     }
     const sec = providers?.secondary;
     const label = sec?.label || providers?.apple.label || "Secondary AI";
     if (sec?.available || (!sec && providers?.apple.available)) {
-      return `Awaiting next ${label} cycle.`;
+      return `Ready · ${label}`;
     }
     if (sec?.runtimeHealth === "CONFIGURED") {
-      return `${label} is configured (${sec.model || "model set"}) — run Test Inference or wait for next cycle to verify.`;
+      return `Configured (${sec.model || "default"}) · unverified`;
     }
-    return sec?.lastError || sec?.reason || providers?.apple.reason || `${label} unavailable.`;
+    return sec?.lastError || sec?.reason || providers?.apple.reason || `${label} unavailable`;
   }
   if (stage === "AI_GEMINI" || stage === "AI_PRIMARY") {
     const p1 = providers?.primary;
     const label = p1?.providerName || providers?.gemini.label || "Primary AI";
     if (p1?.available || (!p1 && providers?.gemini.available)) {
-      return `Awaiting next ${label} cycle.`;
+      return `Ready · ${label}`;
     }
     if (p1?.runtimeHealth === "CONFIGURED") {
-      return `${label} is configured (${p1.modelId || "default model"}) — run Test Inference or wait for next cycle to verify.`;
+      return `Configured (${p1.modelId || "default"}) · unverified`;
     }
-    return p1?.lastError || p1?.reason || providers?.gemini.reason || `${label} not configured.`;
+    return p1?.lastError || p1?.reason || providers?.gemini.reason || `${label} not configured`;
   }
   if (stage === "AI_CONSENSUS") {
     if (status === "not_executed") {
-      return providers?.consensusNote || "Single-provider inference active; dual-provider consensus was not executed.";
+      return "Bypassed · single provider";
     }
-    return "Not reached in this cycle yet.";
+    return "Awaiting cycle";
   }
-  if (stage === "STRATEGY_SELECTION") {
-    return "Awaiting deterministic Strategy Registry evaluation for this cycle.";
-  }
-  return "Awaiting live event for this stage.";
+  return "Awaiting cycle";
 }
 
 function NodeIcon({ stage, color, status }: { stage: NeuralCoreStage; color: string; status: NeuralCoreStatus }) {
@@ -371,6 +400,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const now = useNow(1000);
   const [theme] = useTheme();
   const isLight = theme === "light";
+  const isCrimson = theme === "crimson";
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -396,7 +426,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const [reducedMotion, setReducedMotion] = useState(false);
   const [tickPulseKey, setTickPulseKey] = useState(0);
 
-  // Neural Core Pro state (declared unconditionally at the top level of the component)
   const [activeTab, setActiveTab] = useState<"live" | "history" | "explain" | "telemetry" | "cycles">("live");
   const [eventQuery, setEventQuery] = useState("");
   const [stageFilter, setStageFilter] = useState("");
@@ -519,7 +548,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const askingThis = Boolean(activeSym && (asking === activeSym || neural.inflightSymbols.includes(activeSym)));
   const animEnabled = !collapsed && motionOn && !hidden && inView && !reducedMotion && pageVisible;
 
-  // Genuine WebSocket market-tick pulse on MARKET_DATA -> FEATURE_ENGINE
   useEffect(() => {
     const ts = tick?.ts ?? 0;
     if (ts > 0 && ts !== lastTickTsRef.current && ts - lastTickTsRef.current >= 900) {
@@ -581,7 +609,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       if (!socketConnected) return "Offline";
       if (tickerAge != null && tickerAge > 15) return "Stale " + Math.round(tickerAge) + "s";
       if (livePrice != null && isNum(livePrice)) return px(livePrice);
-      return "Streaming";
+      return "Live";
     }
     if (stage === "FEATURE_ENGINE") {
       const reg = (ev?.metadata?.regime as string | undefined) || (mkt?.symbol === activeSym ? mkt?.state_preview?.meta?.regime : undefined);
@@ -590,27 +618,26 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     if (stage === "AI_GEMINI") {
       const p1 = providers?.primary;
       const rh = p1?.runtimeHealth || providers?.gemini?.runtimeHealth;
-      if (st === "unavailable") return rh === "NOT_CONFIGURED" ? "Not set" : rh || "Unavailable";
-      if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
+      if (st === "unavailable") return compactHealthLabel(rh);
+      if (st === "processing") return (liveElapsed || "Running");
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
-      if (rh === "AVAILABLE") return p1?.latencyMs != null ? `${Math.round(p1.latencyMs)}ms` : "Available";
-      if (rh === "CONFIGURED") return "Configured";
-      if (rh === "NOT_VERIFIED") return "Not verified";
-      return stageStatusDisplay(st);
+      if (rh === "AVAILABLE") return p1?.latencyMs != null ? `${Math.round(p1.latencyMs)}ms` : "Ready";
+      return compactHealthLabel(rh);
     }
     if (stage === "AI_APPLE") {
-      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Off (Single)";
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Unused";
       const sec = providers?.secondary;
       const rh = sec?.runtimeHealth || providers?.apple?.runtimeHealth;
-      if (st === "unavailable") return rh === "NOT_CONFIGURED" ? "Not set" : rh || "Unavailable";
-      if (st === "processing") return ("Analyzing " + (liveElapsed || "")).trim();
+      if (st === "unavailable") return compactHealthLabel(rh);
+      if (st === "processing") return (liveElapsed || "Running");
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
-      if (rh === "AVAILABLE") return sec?.latencyMs != null ? `${Math.round(sec.latencyMs)}ms` : "Available";
-      if (rh === "CONFIGURED") return "Configured";
-      if (rh === "NOT_VERIFIED") return "Not verified";
-      return stageStatusDisplay(st);
+      if (rh === "AVAILABLE") return sec?.latencyMs != null ? `${Math.round(sec.latencyMs)}ms` : "Ready";
+      return compactHealthLabel(rh);
     }
-    if (stage === "AI_CONSENSUS") return st === "not_executed" ? "Not run" : stageStatusDisplay(st);
+    if (stage === "AI_CONSENSUS") {
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Bypass";
+      return st === "not_executed" ? "Bypass" : stageStatusDisplay(st);
+    }
     if (stage === "FORECAST_INTEGRITY") return ev?.integrityState || stageStatusDisplay(st);
     if (stage === "QUANT_ANALYSIS") return ev?.expectedValue != null ? (ev.expectedValue >= 0 ? "+" : "") + ev.expectedValue.toFixed(2) + "R" : stageStatusDisplay(st);
     if (stage === "STRATEGY_SELECTION") {
@@ -618,7 +645,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       const elig = ev?.metadata?.eligible_count;
       const regN = ev?.metadata?.registered_count;
       if (statusTxt === "SELECTED" && elig != null && regN != null) return `${elig}/${regN} elig`;
-      if (statusTxt === "NO_ELIGIBLE_STRATEGY") return "None elig";
+      if (statusTxt === "NO_ELIGIBLE_STRATEGY") return "None";
       if (statusTxt === "NO_COMPETITIVE_EDGE") return "No edge";
       return stageStatusDisplay(st);
     }
@@ -627,7 +654,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       const ordStatus = ev?.metadata?.order_status || ev?.metadata?.mode;
       return ordStatus ? String(ordStatus).replace(/_/g, " ") : stageStatusDisplay(st);
     }
-    if (st === "processing" && liveElapsed) return ("Running " + liveElapsed).trim();
+    if (st === "processing" && liveElapsed) return liveElapsed;
     return stageStatusDisplay(st);
   };
 
@@ -663,15 +690,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const cycleMs = activeSummary
     ? (activeSummary.durationMs ?? (matchingLatestDec && isNum(matchingLatestDec.latency_ms) ? Math.round(Number(matchingLatestDec.latency_ms)) : null))
     : (matchingLatestDec && isNum(matchingLatestDec.latency_ms) ? Math.round(Number(matchingLatestDec.latency_ms)) : null);
-  const modeLabel = providers
-    ? providers.operatingMode === "SINGLE_PROVIDER"
-      ? "SINGLE_PROVIDER"
-      : providers.operatingMode === "ADAPTIVE_PROVIDER"
-        ? "ADAPTIVE_PROVIDER"
-        : providers.consensusEnabled
-          ? "DUAL_PROVIDER_REQUIRED"
-          : "SINGLE_PROVIDER"
-    : null;
+  const modeShort = compactModeLabel(providers);
 
   const engineStatusLabel = !neural.connected && !socketConnected
     ? "Offline"
@@ -701,7 +720,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               ? "nc-verdict-blocked"
               : "nc-verdict-neutral";
 
-  // Real-time processing: which stage is currently running (if any)
   let activeStageInfo: { stage: NeuralCoreStage; index: number; event: NeuralCoreEvent | null } | null = null;
   for (let i = 0; i < NODES.length; i++) {
     if (nodeStatuses[NODES[i].stage] === "processing") {
@@ -717,12 +735,21 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       ? Math.round((Object.values(activeSummary.stages).filter((e) => e && e.status !== "processing" && e.status !== "waiting" && e.status !== "idle").length / NODES.length) * 100)
       : 0;
 
-  const traceMaxDur = useMemo(
-    () => Math.max(1, ...NODES.map((n) => activeSummary?.stages[n.stage]?.durationMs ?? 0)),
-    [activeSummary]
-  );
+  const visibleProviders = useMemo(() => {
+    if (!providers?.allProviders?.length) return [];
+    return providers.allProviders.filter((p) => {
+      if (providers.operatingMode === "SINGLE_PROVIDER" || providers.consensusEnabled === false) {
+        return p.consensusParticipation === "primary";
+      }
+      return (
+        p.consensusParticipation === "primary" ||
+        p.consensusParticipation === "secondary" ||
+        p.configured ||
+        p.consensusParticipation === "approved"
+      );
+    });
+  }, [providers]);
 
-  // Central neural core color reflects live pipeline state
   const coreBlocked =
     nodeStatuses.FORECAST_INTEGRITY === "blocked" ||
     nodeStatuses.FORECAST_INTEGRITY === "failed" ||
@@ -732,14 +759,13 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     nodeStatuses.FINAL_DECISION === "rejected";
   const coreAuthorized = nodeStatuses.FINAL_DECISION === "authorized" || nodeStatuses.FINAL_DECISION === "paper_only";
   const coreColor = anyProcessing
-    ? (isLight ? "#0369a1" : "#38bdf8")
+    ? (isLight ? "#0369a1" : isCrimson ? "#67e8f9" : "#38bdf8")
     : coreBlocked
-      ? (isLight ? "#c92a2a" : "#f46b65")
+      ? (isLight ? "#c92a2a" : isCrimson ? "#fb7185" : "#f46b65")
       : coreAuthorized
-        ? (isLight ? "#087f5b" : "#2ee0a5")
-        : (isLight ? "#0d7a72" : "#2dd4bf");
+        ? (isLight ? "#087f5b" : isCrimson ? "#2ee0a5" : "#2ee0a5")
+        : (isLight ? "#0d7a72" : isCrimson ? "#22d3ee" : "#2dd4bf");
 
-  // ---- Decision X-Ray: fetch the raw persisted decision (real fields only)
   const explainDecisionId = activeSummary?.persistedDecisionId ?? matchingLatestDec?.id ?? null;
   const explanation = useMemo(() => {
     if (!rawDecision || explainDecisionId == null || Number(rawDecision.id) !== explainDecisionId) return null;
@@ -780,7 +806,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     };
   }, [expanded, activeTab, explainDecisionId, rawDecision]);
 
-  // ---- Durable event history loading (SQLite-backed, survives restarts)
   async function loadHistoryPage(cursor?: { beforeTs: number; beforeSeq: number } | null) {
     if (!activeSym) return;
     setHistoryLoading(true);
@@ -818,7 +843,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded, activeTab, activeSym, historyCursor]);
 
-  // History tab shows live + persisted events merged, or the locked decision only
   const lockedDecisionEvents = useMemo(() => {
     if (!selectedDecisionId || !activeSummary) return [];
     const fromMerged = mergedSymbolEvents.filter((e) => e.decisionId === activeSummary.decisionId);
@@ -876,7 +900,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // ---- Real telemetry computed from loaded events and decision cycles
   const telemetry = useMemo(() => {
     const events = mergedSymbolEvents;
     const cutoff = now - 60000;
@@ -897,7 +920,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       const max = samples.length ? Math.max(...samples) : null;
       return { stage: n.stage, label: n.label, count: samples.length, avg, max };
     });
-    const maxAvg = Math.max(0, ...stageStats.map((s) => s.avg ?? 0));
     const slowest = [...stageStats].filter((s) => s.avg != null).sort((a, b) => (b.avg as number) - (a.avg as number))[0] || null;
     const providerCounts: Record<string, number> = {};
     for (const e of events) {
@@ -914,7 +936,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       p95Latency,
       latencySamples: latencies.length,
       stageStats,
-      maxAvg,
       slowest,
       providerCounts,
     };
@@ -928,10 +949,10 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     <section
       ref={panelRef}
       className={"nc-panel" + (collapsed ? " nc-collapsed" : "") + (expanded && !collapsed ? " nc-expanded" : "") + (anyProcessing ? " nc-processing" : "")}
-      aria-label="Real-Time Neural Core"
+      aria-label="Neural Core"
       data-testid="neural-core-panel"
     >
-      {/* Zone 1: Clean 3-Part Header */}
+      {/* Clean 3-Zone Header */}
       <div
         className="nc-head"
         onClick={(e) => {
@@ -943,21 +964,18 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
           <span className="nc-brand-wrap">
             <Sparkles size={14} strokeWidth={1.8} className={"nc-brand-ic" + (anyProcessing ? " nc-brand-live" : "")} aria-hidden="true" />
             <span className="nc-title">Neural Core</span>
-            <span className="nc-pro-badge">PRO</span>
           </span>
           <span className="nc-divider-v" aria-hidden="true" />
           <span className="nc-sym mono">{activeSym ? short(activeSym) : "—"}</span>
-          {livePrice != null && (
-            <span className="nc-price mono">{px(livePrice)}</span>
-          )}
+          {livePrice != null && <span className="nc-price mono">{px(livePrice)}</span>}
           {pct24 != null && (
             <span className={"nc-pct mono " + (Number(pct24) >= 0 ? "up" : "dn")}>{sg(pct24, 2, "%")}</span>
           )}
         </div>
 
-        {collapsed && (
-          <div className="nc-head-mid mono nc-hide-sm">
-            {anyProcessing ? (
+        <div className="nc-head-mid mono nc-hide-sm">
+          {collapsed ? (
+            anyProcessing ? (
               <span className="nc-head-analyzing">
                 <Loader2 size={11} className="spin" aria-hidden="true" />
                 <span>Analyzing…</span>
@@ -973,12 +991,28 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     <span className={intClass}>{finalIntegrity}</span>
                   </>
                 )}
+                <span className="nc-sep nc-hide-md" aria-hidden="true">·</span>
+                <span className={"nc-hide-md " + (engineStatusLabel === "Active" ? "nc-txt-teal" : "dn")}>{engineStatusLabel}</span>
               </>
-            )}
-            <span className="nc-sep nc-hide-md" aria-hidden="true">·</span>
-            <span className={"nc-hide-md " + (engineStatusLabel === "Active" ? "nc-txt-teal" : "dn")}>{engineStatusLabel}</span>
-          </div>
-        )}
+            )
+          ) : (
+            <span className="nc-head-status nc-hide-md">
+              <span className={engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}>{engineStatusLabel}</span>
+              {modeShort && (
+                <>
+                  <span className="nc-sep" aria-hidden="true">·</span>
+                  <span className="muted">{modeShort}</span>
+                </>
+              )}
+              {selectedDecisionId && activeSummary && (
+                <>
+                  <span className="nc-sep" aria-hidden="true">·</span>
+                  <span className="nc-txt-teal">Locked #{activeSummary.decisionId.slice(-6)}</span>
+                </>
+              )}
+            </span>
+          )}
+        </div>
 
         <div className="nc-head-right">
           {!collapsed && (
@@ -988,17 +1022,18 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 className={"nc-btn" + (motionOn ? " is-on" : "")}
                 onClick={toggleMotion}
                 aria-pressed={motionOn}
-                data-tip={motionOn ? "Pause neural animations" : "Resume neural animations"}
+                aria-label={motionOn ? "Pause pipeline motion" : "Resume pipeline motion"}
+                data-tip={motionOn ? "Pause animations" : "Resume animations"}
               >
                 {motionOn ? <Pause size={11} aria-hidden="true" /> : <Play size={11} aria-hidden="true" />}
-                <span className="nc-hide-md">{motionOn ? "Live FX" : "Paused"}</span>
+                <span className="nc-hide-md">Motion</span>
               </button>
               <button
                 type="button"
                 className="nc-btn nc-btn-accent"
                 disabled={!!asking || !activeSym}
                 onClick={() => ask(false)}
-                data-tip="Run live forecast pipeline now"
+                data-tip="Run forecast pipeline"
               >
                 {askingThis ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Zap size={11} aria-hidden="true" />}
                 <span>{askingThis ? "Running" : "Run"}</span>
@@ -1014,10 +1049,9 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   setExpanded((x) => !x);
                 }}
                 aria-expanded={expanded}
-                data-tip="Open Neural Core Pro views"
               >
                 {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                <span className="nc-hide-sm">Pro</span>
+                <span className="nc-hide-sm">Details</span>
               </button>
             </div>
           )}
@@ -1026,20 +1060,20 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             className="nc-btn"
             onClick={toggleCollapsed}
             aria-expanded={!collapsed}
-            aria-label={collapsed ? "Expand Neural Core panel" : "Collapse Neural Core panel"}
+            aria-label={collapsed ? "Expand Neural Core" : "Collapse Neural Core"}
           >
             {collapsed ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronUp size={12} aria-hidden="true" />}
-            <span>{collapsed ? "Expand" : "Hide"}</span>
+            <span>{collapsed ? "Show" : "Hide"}</span>
           </button>
         </div>
       </div>
 
-      {/* Organized 2-Column Command Body */}
+      {/* Main Command Body */}
       {!collapsed && (
         <>
           <div className="nc-body">
-            {/* Primary Bay: Horizontal Neural Pipeline + Central Neural Core Visualization */}
-            <div className="nc-canvas-bay" role="region" aria-label="AI signal processing pipeline">
+            {/* Left Bay: Grouped 11-Node Pipeline + Unified Telemetry Line */}
+            <div className="nc-canvas-bay" role="region" aria-label="Signal processing pipeline">
               <div className="nc-canvas-inner">
                 <svg
                   className={"nc-svg" + (animEnabled ? " nc-anim" : "")}
@@ -1049,30 +1083,25 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   aria-label="Neural pipeline visualization"
                 >
                   <defs>
-                    <radialGradient id="nc-chamber-glow" cx="50%" cy="50%" r="50%">
-                      <stop offset="0%" stopColor="var(--accent-hi)" stopOpacity="0.22" />
-                      <stop offset="52%" stopColor="var(--accent)" stopOpacity="0.08" />
-                      <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
-                    </radialGradient>
                     <radialGradient id="nc-core-halo" cx="50%" cy="50%" r="50%">
-                      <stop offset="0%" stopColor={coreColor} stopOpacity="0.46" />
-                      <stop offset="44%" stopColor={coreColor} stopOpacity="0.16" />
+                      <stop offset="0%" stopColor={coreColor} stopOpacity="0.4" />
+                      <stop offset="50%" stopColor={coreColor} stopOpacity="0.12" />
                       <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
                     </radialGradient>
                     <radialGradient id="nc-core-orb" cx="38%" cy="34%" r="68%">
-                      <stop offset="0%" stopColor="#f0fdfa" stopOpacity="0.98" />
-                      <stop offset="42%" stopColor={coreColor} stopOpacity="0.86" />
-                      <stop offset="100%" stopColor={coreColor} stopOpacity="0.34" />
+                      <stop offset="0%" stopColor={isCrimson ? "#ebfbff" : "#f0fdfa"} stopOpacity="0.98" />
+                      <stop offset="44%" stopColor={coreColor} stopOpacity="0.86" />
+                      <stop offset="100%" stopColor={coreColor} stopOpacity="0.32" />
                     </radialGradient>
                     <filter id="nc-glow-soft" x="-45%" y="-45%" width="190%" height="190%">
-                      <feGaussianBlur stdDeviation="2.4" result="blur" />
+                      <feGaussianBlur stdDeviation="2.2" result="blur" />
                       <feMerge>
                         <feMergeNode in="blur" />
                         <feMergeNode in="SourceGraphic" />
                       </feMerge>
                     </filter>
                     <filter id="nc-glow-core" x="-90%" y="-90%" width="280%" height="280%">
-                      <feGaussianBlur stdDeviation="4.2" result="blur" />
+                      <feGaussianBlur stdDeviation="3.8" result="blur" />
                       <feMerge>
                         <feMergeNode in="blur" />
                         <feMergeNode in="SourceGraphic" />
@@ -1080,123 +1109,95 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     </filter>
                   </defs>
 
-                  {/* Subtle AI Intelligence Chamber framing Gemini / Apple / Consensus */}
-                  <g transform="translate(372, 60)">
-                    <ellipse rx="126" ry="54" fill="url(#nc-chamber-glow)" className={animEnabled ? "nc-core-breathe" : undefined} />
-                    <ellipse
-                      rx="118"
-                      ry="50"
-                      fill="none"
-                      stroke={isLight ? "rgba(13,122,114,0.2)" : "rgba(45,212,191,0.11)"}
+                  {/* Phase group headers & subtle structural dividers */}
+                  {PHASE_GROUPS.map((g) => (
+                    <text
+                      key={g.label}
+                      x={g.x}
+                      y={12}
+                      textAnchor="middle"
+                      fill="var(--muted)"
+                      opacity="0.62"
+                      fontSize="8.2"
+                      fontWeight="600"
+                      letterSpacing="0.14em"
+                      fontFamily="var(--sans)"
+                    >
+                      {g.label}
+                    </text>
+                  ))}
+                  {PHASE_DIVIDERS.map((dx) => (
+                    <line
+                      key={dx}
+                      x1={dx}
+                      y1={18}
+                      x2={dx}
+                      y2={128}
+                      stroke={isLight ? "rgba(13,84,88,0.12)" : isCrimson ? "rgba(34,211,238,0.16)" : "rgba(45,212,191,0.1)"}
                       strokeWidth="0.9"
-                      strokeDasharray="3 6"
+                      strokeDasharray="2 5"
                     />
-                  </g>
+                  ))}
 
-                  {/* Rotating holographic core centered behind provider split */}
-                  <g transform="translate(300, 60)">
-                    <circle
-                      r="46"
-                      fill="none"
-                      stroke={isLight ? "rgba(13,122,114,0.22)" : "rgba(45,212,191,0.15)"}
-                      strokeWidth="0.85"
-                      strokeDasharray="2 7"
-                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}
-                    />
-                    <circle
-                      r="34"
-                      fill="none"
-                      stroke={isLight ? "rgba(3,105,161,0.26)" : "rgba(56,189,248,0.22)"}
-                      strokeWidth="1"
-                      strokeDasharray="14 20"
-                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}
-                    />
-                  </g>
-
-                  {/* Ambient horizontal guide rails split clear of the AI branch chamber */}
-                  <line
-                    x1="32"
-                    y1="62"
-                    x2="146"
-                    y2="62"
-                    stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
-                    strokeWidth="1"
-                    strokeDasharray={animEnabled ? "14 28" : "2 6"}
-                    className={animEnabled ? "nc-edge-flow-slow" : undefined}
-                  />
-                  <line
-                    x1="460"
-                    y1="62"
-                    x2="1028"
-                    y2="62"
-                    stroke={isLight ? "rgba(13,84,88,0.13)" : "rgba(45,212,191,0.09)"}
-                    strokeWidth="1"
-                    strokeDasharray={animEnabled ? "14 28" : "2 6"}
-                    className={animEnabled ? "nc-edge-flow-slow" : undefined}
-                  />
-
-                  {/* Central Neural Core: halo, rings and neuron ring behind the conduits */}
+                  {/* Central Neural Core Orb */}
                   <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} data-testid="neural-core-orb" aria-hidden="true">
-                    <circle r="50" fill="url(#nc-core-halo)" className={animEnabled ? "nc-core-halo-pulse" : undefined} />
+                    <circle r="42" fill="url(#nc-core-halo)" className={animEnabled ? "nc-core-halo-pulse" : undefined} />
                     <circle
-                      r="33"
+                      r="29"
                       fill="none"
                       stroke={coreColor}
-                      strokeOpacity="0.36"
+                      strokeOpacity="0.34"
                       strokeWidth="0.9"
                       strokeDasharray="2 6"
                       className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}
                     />
                     <circle
-                      r="25"
+                      r="21"
                       fill="none"
                       stroke={coreColor}
-                      strokeOpacity="0.3"
+                      strokeOpacity="0.28"
                       strokeWidth="0.8"
-                      strokeDasharray="10 16"
+                      strokeDasharray="10 14"
                       className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}
                     />
                     <g className={animEnabled ? (anyProcessing ? "nc-neuron-ring nc-neuron-fast" : "nc-neuron-ring") : undefined}>
-                      {Array.from({ length: 8 }).map((_, i) => {
-                        const a = (i / 8) * Math.PI * 2;
+                      {Array.from({ length: 6 }).map((_, i) => {
+                        const a = (i / 6) * Math.PI * 2;
                         return (
                           <circle
                             key={i}
-                            cx={Math.cos(a) * 35}
-                            cy={Math.sin(a) * 27}
-                            r={i % 2 === 0 ? 1.9 : 1.3}
+                            cx={Math.cos(a) * 30}
+                            cy={Math.sin(a) * 24}
+                            r={i % 2 === 0 ? 1.7 : 1.2}
                             fill={coreColor}
-                            opacity={i % 2 === 0 ? 0.82 : 0.46}
+                            opacity={i % 2 === 0 ? 0.8 : 0.45}
                           />
                         );
                       })}
                     </g>
-                    {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => (
-                      <line key={deg} x1="0" y1="0" x2="16" y2="0" transform={"rotate(" + deg + ")"} stroke={coreColor} strokeOpacity={anyProcessing ? "0.36" : "0.2"} strokeWidth="0.7" />
-                    ))}
                   </g>
 
-                  {/* Honest single-provider bypass directly into Integrity when consensus did not run */}
+                  {/* Single-provider bypass path */}
                   {isSingleBypass && (() => {
                     const bypassPath =
                       nodeStatuses.AI_GEMINI === "completed"
-                        ? "M 314.5 26 C 408 8, 496 14, 551 52"
-                        : "M 314.5 94 C 408 124, 496 118, 551 72";
+                        ? "M 314 32 C 408 14, 496 20, 549 56"
+                        : "M 314 100 C 408 128, 496 122, 549 76";
                     const bypassBlocked =
                       nodeStatuses.FORECAST_INTEGRITY === "blocked" || nodeStatuses.FORECAST_INTEGRITY === "failed";
                     const bypassPulse = nodeStatuses.FORECAST_INTEGRITY === "processing";
                     const bypassStroke = bypassBlocked
-                      ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
+                      ? (isLight ? "rgba(201,42,42,0.78)" : isCrimson ? "rgba(251,113,133,0.85)" : "rgba(244,107,101,0.72)")
                       : bypassPulse
-                        ? (isLight ? "rgba(3,105,161,0.92)" : "rgba(56,189,248,0.92)")
-                        : (isLight ? "rgba(13,122,114,0.76)" : "rgba(45,212,191,0.72)");
+                        ? (isLight ? "rgba(3,105,161,0.92)" : isCrimson ? "rgba(103,232,249,0.94)" : "rgba(56,189,248,0.92)")
+                        : (isLight ? "rgba(13,122,114,0.76)" : isCrimson ? "rgba(34,211,238,0.84)" : "rgba(45,212,191,0.72)");
                     return (
                       <g>
                         <path
                           d={bypassPath}
                           fill="none"
                           stroke={bypassStroke}
-                          strokeWidth={bypassPulse ? 2 : 1.6}
+                          strokeWidth={bypassPulse ? 2 : 1.55}
                           strokeDasharray={animEnabled && !bypassBlocked ? "6 5" : undefined}
                           className={animEnabled && !bypassBlocked ? (bypassPulse ? "nc-edge-flow-fast" : "nc-edge-flow") : undefined}
                           data-edge="single-bypass"
@@ -1204,16 +1205,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         />
                         {animEnabled && !bypassBlocked && (
                           <circle
-                            r={bypassPulse ? 3 : 2.5}
-                            fill={bypassPulse ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
+                            r={bypassPulse ? 2.8 : 2.3}
+                            fill={bypassPulse ? (isLight ? "#0284c7" : isCrimson ? "#a5f3fc" : "#7dd3fc") : (isLight ? "#0d7a72" : isCrimson ? "#67e8f9" : "#5eead4")}
                             filter={isLight ? undefined : "url(#nc-glow-soft)"}
                           >
                             <animateMotion dur={bypassPulse ? "1.15s" : "2.6s"} repeatCount="indefinite" path={bypassPath} />
-                          </circle>
-                        )}
-                        {animEnabled && bypassBlocked && (
-                          <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
-                            <animateMotion dur="2.5s" repeatCount="indefinite" path={bypassPath} />
                           </circle>
                         )}
                       </g>
@@ -1235,16 +1231,16 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     const isMarketFeed = edge.id === "md-fe";
                     const liveFeed = isMarketFeed && socketConnected && !isFeedStale;
                     const stroke = blocked
-                      ? (isLight ? "rgba(201,42,42,0.78)" : "rgba(244,107,101,0.72)")
+                      ? (isLight ? "rgba(201,42,42,0.78)" : isCrimson ? "rgba(251,113,133,0.85)" : "rgba(244,107,101,0.72)")
                       : state === "active"
-                        ? (isLight ? "rgba(13,122,114,0.88)" : "rgba(45,212,191,0.82)")
+                        ? (isLight ? "rgba(13,122,114,0.88)" : isCrimson ? "rgba(34,211,238,0.88)" : "rgba(45,212,191,0.82)")
                         : state === "pulse"
-                          ? (isLight ? "rgba(3,105,161,0.92)" : "rgba(56,189,248,0.92)")
+                          ? (isLight ? "rgba(3,105,161,0.92)" : isCrimson ? "rgba(103,232,249,0.94)" : "rgba(56,189,248,0.92)")
                           : liveFeed
-                            ? (isLight ? "rgba(13,122,114,0.62)" : "rgba(45,212,191,0.52)")
+                            ? (isLight ? "rgba(13,122,114,0.62)" : isCrimson ? "rgba(34,211,238,0.6)" : "rgba(45,212,191,0.52)")
                             : inactive
-                              ? (isLight ? "rgba(103,129,137,0.34)" : "rgba(91,125,133,0.26)")
-                              : (isLight ? "rgba(13,84,88,0.28)" : "rgba(45,212,191,0.24)");
+                              ? (isLight ? "rgba(103,129,137,0.3)" : isCrimson ? "rgba(92,155,173,0.3)" : "rgba(91,125,133,0.24)")
+                              : (isLight ? "rgba(13,84,88,0.26)" : isCrimson ? "rgba(34,211,238,0.28)" : "rgba(45,212,191,0.22)");
                     const animateFlow = animEnabled && !inactive && !blocked;
                     const showBead = animEnabled && !inactive && !blocked && (state === "pulse" || liveFeed || state === "active");
                     const beadDur = state === "pulse" ? "1.15s" : liveFeed ? "2.3s" : "3s";
@@ -1255,7 +1251,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           d={edge.d}
                           fill="none"
                           stroke={stroke}
-                          strokeWidth={state === "pulse" ? 2.2 : state === "active" ? 1.75 : liveFeed ? 1.55 : 1.15}
+                          strokeWidth={state === "pulse" ? 2.1 : state === "active" ? 1.7 : liveFeed ? 1.5 : 1.1}
                           strokeDasharray={inactive ? "3 4" : animateFlow ? "6 7" : undefined}
                           className={
                             animateFlow
@@ -1271,8 +1267,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         />
                         {showBead && (
                           <circle
-                            r={state === "pulse" ? 3 : 2.1}
-                            fill={state === "pulse" ? (isLight ? "#0284c7" : "#7dd3fc") : (isLight ? "#0d7a72" : "#5eead4")}
+                            r={state === "pulse" ? 2.8 : 2}
+                            fill={state === "pulse" ? (isLight ? "#0284c7" : isCrimson ? "#a5f3fc" : "#7dd3fc") : (isLight ? "#0d7a72" : isCrimson ? "#67e8f9" : "#5eead4")}
                             filter={isLight ? undefined : "url(#nc-glow-soft)"}
                           >
                             <animateMotion dur={beadDur} begin={(idx * 0.22).toFixed(2) + "s"} repeatCount="indefinite" path={edge.d} />
@@ -1281,51 +1277,39 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         {animEnabled && isMarketFeed && tickPulseKey > 0 && (
                           <circle
                             key={"tk-" + tickPulseKey}
-                            r="3.2"
-                            fill={isLight ? "#0f766e" : "#99f6e4"}
+                            r="3"
+                            fill={isLight ? "#0f766e" : isCrimson ? "#cffafe" : "#99f6e4"}
                             filter={isLight ? undefined : "url(#nc-glow-soft)"}
                           >
                             <animateMotion dur="0.72s" fill="freeze" path={edge.d} />
                             <animate attributeName="opacity" from="1" to="0" dur="0.72s" fill="freeze" />
                           </circle>
                         )}
-                        {animEnabled && blocked && (
-                          <circle r="2" fill={isLight ? "#c92a2a" : "#f46b65"} opacity="0.88">
-                            <animateMotion dur="2.5s" repeatCount="indefinite" path={edge.d} />
-                          </circle>
-                        )}
                       </g>
                     );
                   })}
 
-                  {/* Central Neural Core orb (above conduits, below nodes) */}
+                  {/* Central Neural Core Orb Core */}
                   <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} aria-hidden="true">
                     <circle
-                      r="15.5"
+                      r="14"
                       fill="url(#nc-core-orb)"
                       stroke={coreColor}
-                      strokeWidth={anyProcessing ? 2 : 1.35}
+                      strokeWidth={anyProcessing ? 1.8 : 1.25}
                       filter={!isLight ? "url(#nc-glow-core)" : undefined}
                       className={animEnabled && anyProcessing ? "nc-core-orb-pulse" : undefined}
                     />
                     <circle
-                      r="7.4"
-                      fill="none"
-                      stroke={isLight ? "rgba(13,122,114,0.5)" : "rgba(236,254,255,0.55)"}
-                      strokeWidth="0.8"
-                      strokeDasharray="2 3"
-                    />
-                    <circle
-                      r="5.8"
-                      fill={isLight ? "#ffffff" : "#f0fdfa"}
-                      opacity={isLight ? 0.92 : 0.86}
+                      r="5.2"
+                      fill={isLight ? "#ffffff" : isCrimson ? "#ebfbff" : "#f0fdfa"}
+                      opacity={isLight ? 0.92 : 0.88}
                       className={animEnabled ? "nc-core-inner-pulse" : undefined}
                     />
                     <polygon
-                      points="0,-10 10,0 0,10 -10,0"
+                      points="0,-9 9,0 0,9 -9,0"
                       fill="none"
-                      stroke={isLight ? "#0d7a72" : "#ecfeff"}
-                      strokeWidth="1.1"
+                      stroke={isLight ? "#0d7a72" : isCrimson ? "#a5f3fc" : "#ecfeff"}
+                      strokeWidth="1.05"
                       opacity={0.85}
                       className={
                         animEnabled
@@ -1337,7 +1321,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     />
                   </g>
 
-                  {/* Multi-layered Glass Pipeline Nodes with Crisp Inline Icons */}
+                  {/* 11 Interactive Stage Nodes */}
                   {NODES.map((n) => {
                     const st = nodeStatuses[n.stage];
                     const tone = statusTone(st);
@@ -1365,16 +1349,13 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         }}
                       >
                         {showPulseRing && (
-                          <circle r={n.r + 6} fill="none" stroke={color} strokeWidth="1.4" className="nc-node-pulse" />
+                          <circle r={n.r + 5.5} fill="none" stroke={color} strokeWidth="1.4" className="nc-node-pulse" />
                         )}
                         {animEnabled && n.stage === "MARKET_DATA" && !isFeedStale && tickPulseKey > 0 && (
-                          <circle key={"mr-" + tickPulseKey} r={n.r + 2} fill="none" stroke={isLight ? "#0d7a72" : "#5eead4"} strokeWidth="1.3" className="nc-tick-ripple" />
-                        )}
-                        {animEnabled && (st === "completed" || st === "authorized" || (n.stage === "MARKET_DATA" && socketConnected && !isFeedStale)) && (
-                          <circle r={n.r + 4} fill="none" stroke={color} strokeWidth="0.9" className="nc-node-ambient-breathe" />
+                          <circle key={"mr-" + tickPulseKey} r={n.r + 2} fill="none" stroke={isLight ? "#0d7a72" : isCrimson ? "#22d3ee" : "#5eead4"} strokeWidth="1.2" className="nc-tick-ripple" />
                         )}
                         <circle
-                          r={n.r + 5.5}
+                          r={n.r + 5}
                           fill="none"
                           stroke="var(--accent-hi)"
                           strokeWidth="1.1"
@@ -1388,99 +1369,19 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           strokeDasharray={isUnavailable ? "3 3" : undefined}
                           filter={!isLight && (st === "authorized" || st === "processing" || st === "completed") ? "url(#nc-glow-soft)" : undefined}
                         />
-                        {!isUnavailable && (
-                          <circle r={n.r - 3.2} fill="none" stroke={color} strokeWidth="0.6" opacity="0.28" />
-                        )}
                         <NodeIcon stage={n.stage} color={isUnavailable ? "var(--faint)" : color} status={st} />
-                        <text y={n.r + 11.5} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
+                        <text y={n.r + 11} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
                           {getDynamicNodeLabel(n, providers)}
                         </text>
-                        <text y={n.r + 22} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.4" fontFamily="var(--mono)">
-                          {nodeSub(n.stage).slice(0, 15)}
+                        <text y={n.r + 21.5} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.3" fontFamily="var(--mono)">
+                          {nodeSub(n.stage).slice(0, 14)}
                         </text>
                       </g>
                     );
                   })}
                 </svg>
 
-                {/* Dynamic AI Provider Stage Bar (truthful runtime health, model, latency, error, mode) */}
-                {providers && (
-                  <div className="nc-prov-bar" aria-label="Configured AI providers and runtime health">
-                    <span className="nc-prov-mode mono" title={providers.consensusNote || ""}>
-                      {providers.operatingMode || (providers.consensusEnabled ? "DUAL_PROVIDER_REQUIRED" : "SINGLE_PROVIDER")}
-                    </span>
-                    {(providers.allProviders && providers.allProviders.length > 0
-                      ? providers.allProviders.filter(
-                          (p) =>
-                            p.consensusParticipation === "primary" ||
-                            p.consensusParticipation === "secondary" ||
-                            p.configured ||
-                            p.consensusParticipation === "approved"
-                        )
-                      : []
-                    ).map((p) => (
-                      <span
-                        key={p.providerId}
-                        className="nc-prov-item mono"
-                        title={[
-                          `${p.providerName} (${p.providerId})`,
-                          p.modelId ? `Model: ${p.modelId}` : "",
-                          `Config: ${p.configurationStatus}`,
-                          `Health: ${p.runtimeHealth}`,
-                          `Role: ${p.consensusParticipation}`,
-                          p.latencyMs != null ? `Latency: ${Math.round(p.latencyMs)}ms` : "",
-                          p.lastSuccessfulInferenceAt
-                            ? `Last ok: ${age(Math.max(0, (now - p.lastSuccessfulInferenceAt) / 1000))} ago`
-                            : "No verified inference yet",
-                          p.lastError ? `Error: ${p.lastError}` : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      >
-                        <span className="nc-prov-name">{compactProviderLabel(p.providerName, p.providerId)}</span>
-                        {p.modelId && <span className="nc-prov-model muted">{p.modelId}</span>}
-                        <span className="nc-prov-sep">—</span>
-                        <span className={healthToneClass(p.runtimeHealth)}>{p.runtimeHealth}</span>
-                        {p.latencyMs != null && <span className="muted">{Math.round(p.latencyMs)}ms</span>}
-                        {p.lastSuccessfulInferenceAt != null && (
-                          <span className="muted">{age(Math.max(0, (now - p.lastSuccessfulInferenceAt) / 1000))}</span>
-                        )}
-                        {p.lastError && <span className="dn nc-prov-err">{p.lastError}</span>}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {/* Real-time processing strip: live stage, elapsed timer, progress and latest event */}
-                <div className={"nc-live-strip" + (anyProcessing ? " is-active" : "")} aria-live="polite">
-                  <span className={"nc-live-dot" + (anyProcessing ? " is-hot" : activeSym ? " is-on" : "")} aria-hidden="true" />
-                  {activeStageInfo ? (
-                    <>
-                      <span className="nc-live-k">Processing</span>
-                      <span className="nc-live-stage mono">{formatStageShortLabel(activeStageInfo.stage, providers)}</span>
-                      <span className="nc-live-elapsed mono">
-                        {activeStageInfo.event ? fmtDurMs(Math.max(0, now - activeStageInfo.event.timestamp)) : "live"}
-                      </span>
-                      <span className="nc-live-bar" aria-hidden="true">
-                        <i style={{ width: liveProgressPct + "%" }} />
-                      </span>
-                      <span className="nc-live-msg" title={liveLatestEvent?.message || ""}>
-                        {liveLatestEvent?.message || "Pipeline processing…"}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="nc-live-k">Latest</span>
-                      <span className="nc-live-stage mono">{liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage, providers) : "Idle"}</span>
-                      <span className={"nc-live-msg" + (liveLatestEvent ? "" : " is-empty")} title={liveLatestEvent?.message || ""}>
-                        {liveLatestEvent ? liveLatestEvent.message : "Waiting for the next pipeline event…"}
-                      </span>
-                      <span className="nc-live-rate mono">{eventsPerMin}/min</span>
-                    </>
-                  )}
-                </div>
-
-                {/* Compact Mobile Step Grid (replaces SVG <= 780px to avoid horizontal scrolling) */}
+                {/* Mobile Compact Stage Grid */}
                 <div className="nc-mobile-steps" role="list" aria-label="Pipeline stages">
                   {NODES.map((n) => {
                     const st = nodeStatuses[n.stage];
@@ -1501,39 +1402,105 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     );
                   })}
                 </div>
+
+                {/* Single Unified Telemetry Bar (replaces stacked provider + live strips) */}
+                <div className={"nc-status-strip" + (anyProcessing ? " is-active" : "")} aria-live="polite">
+                  <div className="nc-status-left">
+                    <span className={"nc-live-dot" + (anyProcessing ? " is-hot" : activeSym ? " is-on" : "")} aria-hidden="true" />
+                    {activeStageInfo ? (
+                      <>
+                        <span className="nc-live-stage mono">{formatStageShortLabel(activeStageInfo.stage, providers)}</span>
+                        <span className="nc-live-elapsed mono">
+                          {activeStageInfo.event ? fmtDurMs(Math.max(0, now - activeStageInfo.event.timestamp)) : "live"}
+                        </span>
+                        <span className="nc-live-bar" aria-hidden="true">
+                          <i style={{ width: liveProgressPct + "%" }} />
+                        </span>
+                        {liveLatestEvent?.message && (
+                          <span className="nc-live-msg" title={liveLatestEvent.message}>
+                            {liveLatestEvent.message}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span className="nc-live-stage mono">
+                          {liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage, providers) : "Idle"}
+                        </span>
+                        <span className={"nc-live-msg" + (liveLatestEvent ? "" : " is-empty")} title={liveLatestEvent?.message || ""}>
+                          {liveLatestEvent ? liveLatestEvent.message : "Awaiting cycle"}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="nc-status-right mono">
+                    {visibleProviders.map((p, idx) => (
+                      <span
+                        key={p.providerId}
+                        className="nc-prov-inline"
+                        title={[
+                          `${p.providerName} (${p.providerId})`,
+                          p.modelId ? `Model: ${p.modelId}` : "",
+                          `Health: ${p.runtimeHealth}`,
+                          p.latencyMs != null ? `Latency: ${Math.round(p.latencyMs)}ms` : "",
+                          p.lastSuccessfulInferenceAt
+                            ? `Verified: ${age(Math.max(0, (now - p.lastSuccessfulInferenceAt) / 1000))} ago`
+                            : "Unverified",
+                          p.lastError ? `Error: ${p.lastError}` : "",
+                        ].filter(Boolean).join(" · ")}
+                      >
+                        {idx > 0 && <span className="nc-sep" aria-hidden="true">·</span>}
+                        <span className="nc-prov-name">{compactProviderLabel(p.providerName, p.providerId)}</span>
+                        <span className={healthToneClass(p.runtimeHealth)}>{compactHealthLabel(p.runtimeHealth)}</span>
+                        {p.latencyMs != null && <span className="muted">{Math.round(p.latencyMs)}ms</span>}
+                        {p.lastError && <span className="dn nc-prov-err">{p.lastError}</span>}
+                      </span>
+                    ))}
+                    <span className="nc-sep" aria-hidden="true">·</span>
+                    <span className="muted">{eventsPerMin}/m</span>
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* Right Bay: Clean Organized 2x2 Signal Verdict Card */}
+            {/* Right Rail: Structured Signal Verdict */}
             <aside
               className={"nc-verdict-bay " + verdictTone + (isSignalStale ? " nc-stale" : "")}
               data-decision={finalDir}
               data-stale={isSignalStale ? "1" : "0"}
-              aria-label="Signal verdict summary"
+              aria-label="Signal verdict"
             >
-              <div className="nc-kpi-grid">
+              <div className="nc-verdict-hero">
                 <div className="nc-kpi">
-                  <span className="nc-kpi-l">Signal</span>
-                  <b className={"nc-kpi-v mono " + dirClass}>{finalDir}</b>
+                  <span className="nc-kpi-l">Action</span>
+                  <b className={"nc-verdict-dir mono " + dirClass}>{finalDir}</b>
                 </div>
-                <div className="nc-kpi">
+                <div className="nc-kpi nc-kpi-right">
                   <span className="nc-kpi-l">Net EV</span>
-                  <b className={"nc-kpi-v mono " + evClass}>
+                  <b className={"nc-verdict-ev mono " + evClass}>
                     {finalNetEv != null ? (finalNetEv >= 0 ? "+" : "") + fx(finalNetEv, 2) + "R" : "—"}
                   </b>
                 </div>
+              </div>
+
+              <div className="nc-verdict-metrics">
                 <div className="nc-kpi">
-                  <span className="nc-kpi-l">Confidence</span>
+                  <span className="nc-kpi-l">Conf</span>
                   <b className="nc-kpi-v mono">{finalConf != null ? Math.round(finalConf * 100) + "%" : "—"}</b>
                 </div>
                 <div className="nc-kpi">
                   <span className="nc-kpi-l">Integrity</span>
                   <b className={"nc-kpi-v mono " + intClass}>{finalIntegrity || "—"}</b>
                 </div>
+                <div className="nc-kpi nc-kpi-right">
+                  <span className="nc-kpi-l">Cycle</span>
+                  <b className="nc-kpi-v mono">{cycleMs != null ? fmtDurMs(cycleMs) : "—"}</b>
+                </div>
               </div>
 
               <div className="nc-verdict-foot">
-                <span className="nc-foot-meta mono muted" title={isSignalStale ? "Signal is older than 15 minutes" : undefined}>
+                <span className="nc-foot-meta mono muted" title={isSignalStale ? "Older than 15m" : undefined}>
                   <span className={engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}>{engineStatusLabel}</span>
                   {" · "}
                   {signalAgeSec != null
@@ -1541,10 +1508,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     : tickerAge != null
                       ? "feed " + Math.round(tickerAge) + "s"
                       : socketConnected
-                        ? "waiting"
-                        : "offline"}
-                  {cycleMs != null ? " · " + (cycleMs >= 1000 ? (cycleMs / 1000).toFixed(1) + "s" : cycleMs + "ms") : ""}
-                  {modeLabel ? " · " + modeLabel : ""}
+                        ? "Ready"
+                        : "Offline"}
                 </span>
                 {finalPersistedId != null && (
                   <button type="button" className="nc-inspect-btn" onClick={handleOpenInspector}>
@@ -1556,7 +1521,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             </aside>
           </div>
 
-          {/* Contextual Stage Inspector Strip (appears only on click) */}
+          {/* Contextual Stage Inspector (appears on node click) */}
           {inspectedStage && (
             <div className="nc-stage-detail" role="region" aria-label={formatStageShortLabel(inspectedStage, providers) + " details"}>
               <div className="nc-detail-row">
@@ -1568,7 +1533,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 {inspectedEvent?.durationMs != null && (
                   <>
                     <span className="nc-sep" aria-hidden="true">·</span>
-                    <span className="mono muted">{inspectedEvent.durationMs} ms</span>
+                    <span className="mono muted">{fmtDurMs(inspectedEvent.durationMs)}</span>
                   </>
                 )}
                 {inspectedEvent?.provider && (
@@ -1580,17 +1545,15 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 <span className="nc-detail-inline-msg muted">
                   {inspectedEvent?.message || awaitingStageMessage(inspectedStage, nodeStatuses[inspectedStage], providers)}
                 </span>
-                {selectedStage && (
-                  <button type="button" className="nc-btn nc-detail-close" onClick={() => setSelectedStage(null)}>
-                    Close
-                  </button>
-                )}
+                <button type="button" className="nc-btn nc-sm nc-detail-close" onClick={() => setSelectedStage(null)} aria-label="Close stage details">
+                  <X size={11} aria-hidden="true" />
+                </button>
               </div>
-              {selectedStage && inspectedEvent?.metadata && Object.keys(inspectedEvent.metadata).length > 0 && (
+              {inspectedEvent?.metadata && Object.keys(inspectedEvent.metadata).length > 0 && (
                 <div className="nc-detail-meta mono">
                   {Object.entries(inspectedEvent.metadata).slice(0, 10).map(([k, v]) => (
                     <span key={k}>
-                      <i className="muted">{k.replace(/_/g, " ")}:</i>{" "}
+                      <span className="muted">{k.replace(/_/g, " ")}:</span>{" "}
                       {Array.isArray(v)
                         ? v.length
                           ? v.join(", ")
@@ -1605,10 +1568,10 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             </div>
           )}
 
-          {/* Expanded Lower Section: Neural Core Pro Dashboard */}
+          {/* Expanded Details Drawer */}
           {expanded && (
             <div className="nc-expanded-wrap">
-              <div className="nc-tabs-bar" role="tablist" aria-label="Neural Core Pro views">
+              <div className="nc-tabs-bar" role="tablist" aria-label="Neural Core details">
                 <button
                   type="button"
                   role="tab"
@@ -1617,20 +1580,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   onClick={() => setActiveTab("live")}
                 >
                   <Activity size={13} aria-hidden="true" />
-                  <span>Live Trace ({symbolEvents.length})</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "history"}
-                  className={`nc-tab-btn${activeTab === "history" ? " is-on" : ""}`}
-                  onClick={() => setActiveTab("history")}
-                >
-                  <History size={13} aria-hidden="true" />
-                  <span>
-                    Event History ({mergedSymbolEvents.length}
-                    {historyTotal > mergedSymbolEvents.length ? ` / ${historyTotal}` : ""})
-                  </span>
+                  <span>Trace</span>
+                  {symbolEvents.length > 0 && <span className="nc-tab-cnt mono">{symbolEvents.length}</span>}
                 </button>
                 <button
                   type="button"
@@ -1640,17 +1591,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   onClick={() => setActiveTab("explain")}
                 >
                   <Sparkles size={13} aria-hidden="true" />
-                  <span>Decision X-Ray</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "telemetry"}
-                  className={`nc-tab-btn${activeTab === "telemetry" ? " is-on" : ""}`}
-                  onClick={() => setActiveTab("telemetry")}
-                >
-                  <Cpu size={13} aria-hidden="true" />
-                  <span>Telemetry</span>
+                  <span>X-Ray</span>
                 </button>
                 <button
                   type="button"
@@ -1660,12 +1601,34 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   onClick={() => setActiveTab("cycles")}
                 >
                   <Layers size={13} aria-hidden="true" />
-                  <span>Cycles ({cycles.length})</span>
+                  <span>Cycles</span>
+                  {cycles.length > 0 && <span className="nc-tab-cnt mono">{cycles.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "history"}
+                  className={`nc-tab-btn${activeTab === "history" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("history")}
+                >
+                  <History size={13} aria-hidden="true" />
+                  <span>History</span>
+                  {mergedSymbolEvents.length > 0 && <span className="nc-tab-cnt mono">{mergedSymbolEvents.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "telemetry"}
+                  className={`nc-tab-btn${activeTab === "telemetry" ? " is-on" : ""}`}
+                  onClick={() => setActiveTab("telemetry")}
+                >
+                  <Cpu size={13} aria-hidden="true" />
+                  <span>Latency</span>
                 </button>
                 <span className="grow" />
                 {selectedDecisionId && (
                   <button type="button" className="nc-btn nc-sm" onClick={() => setSelectedDecisionId(null)}>
-                    Clear Decision Lock
+                    Clear Lock
                   </button>
                 )}
               </div>
@@ -1673,14 +1636,13 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               {activeTab === "live" && (
                 <div className="nc-pane nc-pane-full">
                   <div className="nc-pane-h">
-                    <b>Live Pipeline Trace · {activeSym ? short(activeSym) : "—"}</b>
+                    <b>Stage Breakdown</b>
                     <span className="muted mono">
                       {activeStageInfo
-                        ? `Running ${formatStageShortLabel(activeStageInfo.stage, providers)}`
+                        ? formatStageShortLabel(activeStageInfo.stage, providers)
                         : activeSummary
-                          ? "Cycle idle"
-                          : "No cycle yet"}
-                      {activeSummary ? ` · ${activeSummary.decisionId}` : ""}
+                          ? activeSummary.decisionId.slice(-12)
+                          : "No active cycle"}
                     </span>
                   </div>
                   <div className="nc-trace-grid">
@@ -1700,7 +1662,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           <span className="nc-trace-dur mono">{dur != null ? fmtDurMs(dur) : "—"}</span>
                           <span className="nc-trace-msg" title={msg}>{msg}</span>
                           <span className="nc-trace-meta mono muted">
-                            {ev?.provider ? ev.provider : ""}
+                            {ev?.provider || ""}
                             {ev?.confidence != null ? ` ${Math.round(ev.confidence * 100)}%` : ""}
                             {ev?.expectedValue != null ? ` ${ev.expectedValue >= 0 ? "+" : ""}${ev.expectedValue.toFixed(2)}R` : ""}
                             {ev?.timestamp ? ` ${hhmmss(ev.timestamp / 1000)}` : ""}
@@ -1709,17 +1671,15 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       );
                     })}
                   </div>
-                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                    <b>Live Event Stream</b>
+                  <div className="nc-pane-h nc-pane-subhead">
+                    <b>Event Log</b>
                     <span className="muted mono">
-                      {symbolEvents.length} live events · {eventsPerMin}/min
+                      {symbolEvents.length} · {eventsPerMin}/min
                     </span>
                   </div>
                   <div className="nc-timeline scroll">
                     {symbolEvents.length === 0 ? (
-                      <div className="nc-empty">
-                        Live pipeline events for {activeSym || "this symbol"} stream here as the engine runs.
-                      </div>
+                      <div className="nc-empty">No live events yet</div>
                     ) : (
                       symbolEvents
                         .slice()
@@ -1750,7 +1710,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       <Search size={13} className="muted" aria-hidden="true" />
                       <input
                         type="text"
-                        placeholder="Search events, stages, decisions, providers…"
+                        placeholder="Filter events…"
                         value={eventQuery}
                         onChange={(e) => setEventQuery(e.target.value)}
                       />
@@ -1782,35 +1742,26 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       ))}
                     </select>
                     {filteredHistoryEvents.length > 0 && (
-                      <button
-                        type="button"
-                        className="nc-btn nc-btn-accent"
-                        onClick={exportEventsCsv}
-                        data-tip="Export filtered event history to CSV"
-                      >
+                      <button type="button" className="nc-btn nc-btn-accent" onClick={exportEventsCsv}>
                         <Download size={12} aria-hidden="true" />
-                        <span>Export CSV</span>
+                        <span>CSV</span>
                       </button>
                     )}
                   </div>
                   <div className="nc-history-meta mono muted">
-                    {selectedDecisionId && activeSummary
-                      ? `Locked to decision ${activeSummary.decisionId} · `
-                      : ""}
-                    Showing {filteredHistoryEvents.length} of {historySourceEvents.length} loaded events
-                    {historyTotal > 0 ? ` · ${historyTotal} stored for ${activeSym}` : ""}
-                    {historyCursor === undefined ? " · loading durable history…" : ""}
+                    {selectedDecisionId && activeSummary ? `Cycle #${activeSummary.decisionId.slice(-6)} · ` : ""}
+                    {filteredHistoryEvents.length} / {historySourceEvents.length} loaded
+                    {historyTotal > 0 ? ` · ${historyTotal} stored` : ""}
+                    {historyCursor === undefined ? " · syncing…" : ""}
                   </div>
                   <div className="nc-timeline scroll">
                     {historyLoading && mergedSymbolEvents.length === 0 ? (
                       <div className="nc-empty">
-                        <Loader2 size={13} className="spin" aria-hidden="true" /> Loading persisted event history…
+                        <Loader2 size={13} className="spin" aria-hidden="true" /> Loading…
                       </div>
                     ) : filteredHistoryEvents.length === 0 ? (
                       <div className="nc-empty">
-                        {mergedSymbolEvents.length === 0
-                          ? "No neural events have been recorded for this symbol yet."
-                          : "No events match the active search or filters."}
+                        {mergedSymbolEvents.length === 0 ? "No recorded events" : "No matching events"}
                       </div>
                     ) : (
                       filteredHistoryEvents.map((ev) => (
@@ -1821,7 +1772,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           </span>
                           <span className="nc-tl-msg">{ev.message}</span>
                           <span className="mono muted nc-tl-dec" title={ev.decisionId}>
-                            {ev.decisionId.length > 22 ? ev.decisionId.slice(-20) : ev.decisionId}
+                            {ev.decisionId.length > 16 ? ev.decisionId.slice(-14) : ev.decisionId}
                           </span>
                           {ev.confidence != null && (
                             <span className="mono nc-txt-teal">{Math.round(ev.confidence * 100)}%</span>
@@ -1834,11 +1785,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   <div className="nc-history-foot">
                     {historyError && <span className="dn mono nc-history-err">{historyError}</span>}
                     <span className="muted mono nc-history-count">
-                      {historyHasMore
-                        ? "More persisted events are available on the server."
-                        : historyCursor === undefined
-                          ? ""
-                          : "Beginning of persisted history reached."}
+                      {historyHasMore ? "More available" : historyCursor === undefined ? "" : "End of history"}
                     </span>
                     <button
                       type="button"
@@ -1860,25 +1807,20 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               {activeTab === "explain" && (
                 <div className="nc-pane nc-pane-full">
                   {explainDecisionId == null ? (
-                    <div className="nc-empty">
-                      No persisted decision is attached to the current cycle yet. Run a forecast to populate the X-Ray.
-                    </div>
+                    <div className="nc-empty">No persisted decision for current cycle</div>
                   ) : rawDecisionLoading && !explanation ? (
                     <div className="nc-empty">
-                      <Loader2 size={13} className="spin" aria-hidden="true" /> Loading persisted decision #
-                      {explainDecisionId}…
+                      <Loader2 size={13} className="spin" aria-hidden="true" /> Loading #{explainDecisionId}…
                     </div>
                   ) : rawDecisionErr ? (
-                    <div className="nc-empty">
-                      Could not load decision #{explainDecisionId}: {rawDecisionErr}
-                    </div>
+                    <div className="nc-empty">Failed to load #{explainDecisionId}: {rawDecisionErr}</div>
                   ) : !explanation ? (
-                    <div className="nc-empty">Decision #{explainDecisionId} has no stored explanation yet.</div>
+                    <div className="nc-empty">No explanation stored for #{explainDecisionId}</div>
                   ) : (
                     <>
                       <div className="nc-xray-head">
                         <div className="nc-xray-title">
-                          <span className="nc-pane-k mono">Decision #{explanation.decisionId}</span>
+                          <span className="nc-pane-k mono">#{explanation.decisionId}</span>
                           <b className={"nc-xray-act mono " + actionToneClass(explanation.action)}>
                             {String(explanation.action || "flat").toUpperCase()}
                           </b>
@@ -1911,28 +1853,23 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                             onClick={() => openDecision(explanation.decisionId)}
                           >
                             <FileSearch size={11} aria-hidden="true" />
-                            <span>Open Inspector</span>
+                            <span>Open Modal</span>
                           </button>
                         </div>
                       </div>
 
                       <div className="nc-explain-grid">
                         <div className="nc-exp-card">
-                          <h4>Why This Decision? · Gates &amp; Reasoning</h4>
-                          <div className="nc-reason-box mono">
-                            {explanation.reason ||
-                              liveReason ||
-                              "No reasoning text was recorded for this decision."}
-                          </div>
-                          <div className="nc-gate-list">
-                            {explanation.gateItems.length === 0 ? (
-                              <div className="nc-empty nc-sm-empty">No gate decisions were recorded.</div>
-                            ) : (
-                              explanation.gateItems.map((g, i) => (
-                                <div
-                                  key={i}
-                                  className={"nc-gate-row " + (g.passed ? "is-pass" : "is-block")}
-                                >
+                          <h4>Decision Gates &amp; Reasoning</h4>
+                          {(explanation.reason || liveReason) && (
+                            <div className="nc-reason-box mono">
+                              {explanation.reason || liveReason}
+                            </div>
+                          )}
+                          {explanation.gateItems.length > 0 && (
+                            <div className="nc-gate-list">
+                              {explanation.gateItems.map((g, i) => (
+                                <div key={i} className={"nc-gate-row " + (g.passed ? "is-pass" : "is-block")}>
                                   {g.passed ? (
                                     <CircleCheck size={13} aria-hidden="true" />
                                   ) : (
@@ -1941,264 +1878,139 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                                   <span className="nc-gate-kind mono">{g.kind}</span>
                                   <span>{g.text}</span>
                                 </div>
-                              ))
-                            )}
-                          </div>
+                              ))}
+                            </div>
+                          )}
                           <dl className="nc-exp-dl mono">
                             <div>
                               <dt>Strategy</dt>
                               <dd>
                                 {explanation.strategyName || explanation.strategyId || "—"}
-                                {explanation.strategySelectionReason
-                                  ? " · " + explanation.strategySelectionReason
-                                  : ""}
+                                {explanation.strategySelectionReason ? " · " + explanation.strategySelectionReason : ""}
                               </dd>
                             </div>
                             <div>
-                              <dt>Side source</dt>
-                              <dd>{explanation.sideSource || "—"}</dd>
-                            </div>
-                            <div>
-                              <dt>Model side</dt>
-                              <dd>{explanation.modelSide || "—"}</dd>
+                              <dt>Side / Model</dt>
+                              <dd>{explanation.sideSource || "—"} / {explanation.modelSide || "—"}</dd>
                             </div>
                             <div>
                               <dt>Strict action</dt>
                               <dd>{explanation.strictAction || "—"}</dd>
                             </div>
+                            {explanation.exploration && (
+                              <div>
+                                <dt>Exploration</dt>
+                                <dd>{explanation.explorationModeClass || "active"}</dd>
+                              </div>
+                            )}
                             <div>
-                              <dt>Exploration</dt>
-                              <dd>
-                                {explanation.exploration
-                                  ? `yes${explanation.explorationModeClass ? " (" + explanation.explorationModeClass + ")" : ""}`
-                                  : "no"}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>Model</dt>
+                              <dt>Provider</dt>
                               <dd>
                                 {explanation.provider}
                                 {explanation.model ? " / " + explanation.model : ""}
                                 {explanation.fallbackOccurred ? " (fallback)" : ""}
                               </dd>
                             </div>
-                            <div>
-                              <dt>Requested provider</dt>
-                              <dd>{explanation.requestedProvider || "—"}</dd>
-                            </div>
-                            <div>
-                              <dt>Attempts / latency</dt>
-                              <dd>
-                                {explanation.attempts != null ? explanation.attempts : "—"} /{" "}
-                                {explanation.providerLatencyMs != null
-                                  ? fmtDurMs(explanation.providerLatencyMs)
-                                  : "—"}
-                              </dd>
-                            </div>
                             {explanation.fallbackReason && (
                               <div>
-                                <dt>Fallback reason</dt>
+                                <dt>Fallback</dt>
                                 <dd>{explanation.fallbackReason}</dd>
                               </div>
                             )}
                             <div>
-                              <dt>Consensus</dt>
-                              <dd>{explanation.consensusPerformed ? "performed" : "not performed"}</dd>
+                              <dt>Attempts / Latency</dt>
+                              <dd>
+                                {explanation.attempts ?? "—"} /{" "}
+                                {explanation.providerLatencyMs != null ? fmtDurMs(explanation.providerLatencyMs) : "—"}
+                              </dd>
                             </div>
                             <div>
-                              <dt>Symmetrized / mirror</dt>
+                              <dt>Mode / Mirror</dt>
                               <dd>
-                                {explanation.symmetrized == null
-                                  ? "—"
-                                  : explanation.symmetrized
-                                    ? "yes"
-                                    : "no"}{" "}
-                                /{" "}
-                                {explanation.mirrorAgree == null
-                                  ? "—"
-                                  : explanation.mirrorAgree
-                                    ? "agree"
-                                    : "disagree"}
+                                {explanation.consensusPerformed ? "consensus" : "single"} ·{" "}
+                                {explanation.mirrorAgree == null ? "—" : explanation.mirrorAgree ? "mirror agree" : "mirror diverge"}
                               </dd>
                             </div>
                           </dl>
                         </div>
 
                         <div className="nc-exp-card">
-                          <h4>Quant EV, Costs &amp; Calibration</h4>
+                          <h4>Quant EV &amp; Calibration</h4>
                           <dl className="nc-exp-dl mono">
                             <div>
-                              <dt>Calibrated P(up)</dt>
-                              <dd
-                                className={
-                                  explanation.pUp != null && explanation.pUp >= 0.5 ? "up" : ""
-                                }
-                              >
-                                {explanation.pUp != null
-                                  ? (explanation.pUp * 100).toFixed(1) + "%"
-                                  : "—"}
+                              <dt>Calibrated / Raw P(up)</dt>
+                              <dd className={explanation.pUp != null && explanation.pUp >= 0.5 ? "up" : ""}>
+                                {explanation.pUp != null ? (explanation.pUp * 100).toFixed(1) + "%" : "—"} /{" "}
+                                {explanation.pUpRaw != null ? (explanation.pUpRaw * 100).toFixed(1) + "%" : "—"}
                               </dd>
                             </div>
                             <div>
-                              <dt>Raw model P(up)</dt>
+                              <dt>P(big move) / Base</dt>
                               <dd>
-                                {explanation.pUpRaw != null
-                                  ? (explanation.pUpRaw * 100).toFixed(1) + "%"
-                                  : "—"}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>P(big move) / base</dt>
-                              <dd>
-                                {explanation.pBigMove != null
-                                  ? (explanation.pBigMove * 100).toFixed(1) + "%"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.pBigMoveBase != null
-                                  ? (explanation.pBigMoveBase * 100).toFixed(1) + "%"
-                                  : "—"}
+                                {explanation.pBigMove != null ? (explanation.pBigMove * 100).toFixed(1) + "%" : "—"} /{" "}
+                                {explanation.pBigMoveBase != null ? (explanation.pBigMoveBase * 100).toFixed(1) + "%" : "—"}
                               </dd>
                             </div>
                             <div>
                               <dt>Expected move</dt>
-                              <dd>
-                                {explanation.expectedMoveInD != null
-                                  ? explanation.expectedMoveInD.toFixed(2) + "D"
-                                  : "—"}
-                              </dd>
+                              <dd>{explanation.expectedMoveInD != null ? explanation.expectedMoveInD.toFixed(2) + "D" : "—"}</dd>
                             </div>
                             <div>
                               <dt>EV long (net / raw)</dt>
-                              <dd
-                                className={
-                                  explanation.evLongR != null
-                                    ? explanation.evLongR >= 0
-                                      ? "up"
-                                      : "dn"
-                                    : ""
-                                }
-                              >
-                                {explanation.evLongR != null
-                                  ? (explanation.evLongR >= 0 ? "+" : "") +
-                                    explanation.evLongR.toFixed(2) +
-                                    "R"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.evLongRawR != null
-                                  ? explanation.evLongRawR.toFixed(2) + "R"
-                                  : "—"}
+                              <dd className={explanation.evLongR != null ? (explanation.evLongR >= 0 ? "up" : "dn") : ""}>
+                                {explanation.evLongR != null ? (explanation.evLongR >= 0 ? "+" : "") + explanation.evLongR.toFixed(2) + "R" : "—"} /{" "}
+                                {explanation.evLongRawR != null ? explanation.evLongRawR.toFixed(2) + "R" : "—"}
                               </dd>
                             </div>
                             <div>
                               <dt>EV short (net / raw)</dt>
-                              <dd
-                                className={
-                                  explanation.evShortR != null
-                                    ? explanation.evShortR >= 0
-                                      ? "up"
-                                      : "dn"
-                                    : ""
-                                }
-                              >
-                                {explanation.evShortR != null
-                                  ? (explanation.evShortR >= 0 ? "+" : "") +
-                                    explanation.evShortR.toFixed(2) +
-                                    "R"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.evShortRawR != null
-                                  ? explanation.evShortRawR.toFixed(2) + "R"
-                                  : "—"}
+                              <dd className={explanation.evShortR != null ? (explanation.evShortR >= 0 ? "up" : "dn") : ""}>
+                                {explanation.evShortR != null ? (explanation.evShortR >= 0 ? "+" : "") + explanation.evShortR.toFixed(2) + "R" : "—"} /{" "}
+                                {explanation.evShortRawR != null ? explanation.evShortRawR.toFixed(2) + "R" : "—"}
                               </dd>
                             </div>
                             <div>
-                              <dt>Best EV / required edge</dt>
+                              <dt>Best EV / Req edge</dt>
                               <dd>
-                                {explanation.bestEvR != null
-                                  ? (explanation.bestEvR >= 0 ? "+" : "") +
-                                    explanation.bestEvR.toFixed(2) +
-                                    "R"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.requiredEdgeR != null
-                                  ? explanation.requiredEdgeR.toFixed(2) + "R"
-                                  : "—"}
+                                {explanation.bestEvR != null ? (explanation.bestEvR >= 0 ? "+" : "") + explanation.bestEvR.toFixed(2) + "R" : "—"} /{" "}
+                                {explanation.requiredEdgeR != null ? explanation.requiredEdgeR.toFixed(2) + "R" : "—"}
                               </dd>
                             </div>
                             <div>
-                              <dt>Costs target / stop / time / spread</dt>
+                              <dt>Costs (tgt / stp / tm / spr)</dt>
                               <dd>
-                                {explanation.targetCostBp != null
-                                  ? explanation.targetCostBp.toFixed(1)
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.stopCostBp != null
-                                  ? explanation.stopCostBp.toFixed(1)
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.timeCostBp != null
-                                  ? explanation.timeCostBp.toFixed(1)
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.spreadBp != null
-                                  ? explanation.spreadBp.toFixed(1)
-                                  : "—"}{" "}
-                                bp
+                                {explanation.targetCostBp != null ? explanation.targetCostBp.toFixed(1) : "—"} /{" "}
+                                {explanation.stopCostBp != null ? explanation.stopCostBp.toFixed(1) : "—"} /{" "}
+                                {explanation.timeCostBp != null ? explanation.timeCostBp.toFixed(1) : "—"} /{" "}
+                                {explanation.spreadBp != null ? explanation.spreadBp.toFixed(1) : "—"} bp
                               </dd>
                             </div>
                             <div>
-                              <dt>SL / TP / horizon</dt>
+                              <dt>SL / TP / Horizon</dt>
                               <dd>
-                                {explanation.slBp != null
-                                  ? explanation.slBp.toFixed(1) + " bp"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.tpBp != null
-                                  ? explanation.tpBp.toFixed(1) + " bp"
-                                  : "—"}{" "}
-                                /{" "}
-                                {explanation.horizonMin != null
-                                  ? explanation.horizonMin + "m"
-                                  : "—"}
+                                {explanation.slBp != null ? explanation.slBp.toFixed(1) + " bp" : "—"} /{" "}
+                                {explanation.tpBp != null ? explanation.tpBp.toFixed(1) + " bp" : "—"} /{" "}
+                                {explanation.horizonMin != null ? explanation.horizonMin + "m" : "—"}
                               </dd>
                             </div>
                             <div>
-                              <dt>Regime / flow</dt>
+                              <dt>Regime / Flow</dt>
                               <dd>
                                 {explanation.regime || "—"}
-                                {explanation.regimeDetail
-                                  ? " · " + explanation.regimeDetail
-                                  : ""}{" "}
-                                /{" "}
-                                {explanation.flowScore != null
-                                  ? explanation.flowScore.toFixed(2)
-                                  : "—"}
+                                {explanation.regimeDetail ? " · " + explanation.regimeDetail : ""} /{" "}
+                                {explanation.flowScore != null ? explanation.flowScore.toFixed(2) : "—"}
                               </dd>
                             </div>
                             <div>
-                              <dt>Setup quality</dt>
+                              <dt>Setup quality / Coherence</dt>
                               <dd>
-                                {explanation.setupQuality != null
-                                  ? explanation.setupQuality.toFixed(2)
-                                  : "—"}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>Coherence</dt>
-                              <dd>
-                                {explanation.coherence != null
-                                  ? explanation.coherence.toFixed(2)
-                                  : "—"}
-                                {explanation.coherenceFlags.length
-                                  ? " · " + explanation.coherenceFlags.join(", ")
-                                  : ""}
+                                {explanation.setupQuality != null ? explanation.setupQuality.toFixed(2) : "—"} /{" "}
+                                {explanation.coherence != null ? explanation.coherence.toFixed(2) : "—"}
                               </dd>
                             </div>
                             <div>
                               <dt>Price</dt>
-                              <dd>
-                                {explanation.price != null ? px(explanation.price) : "—"}
-                              </dd>
+                              <dd>{explanation.price != null ? px(explanation.price) : "—"}</dd>
                             </div>
                             {explanation.errorMsg && (
                               <div>
@@ -2213,23 +2025,17 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       {(explanation.integrityReasons.length > 0 ||
                         explanation.integrityWarnings.length > 0 ||
                         explanation.missingDimensions.length > 0) && (
-                        <div className="nc-exp-card" style={{ marginTop: 12 }}>
-                          <h4>Integrity &amp; Data Quality Notes</h4>
+                        <div className="nc-exp-card nc-exp-notes">
+                          <h4>Data Integrity Notes</h4>
                           <div className="nc-note-list mono">
                             {explanation.missingDimensions.map((m, i) => (
-                              <span key={"m" + i} className="nc-note muted">
-                                missing: {m}
-                              </span>
+                              <span key={"m" + i} className="nc-note muted">missing: {m}</span>
                             ))}
                             {explanation.integrityReasons.map((m, i) => (
-                              <span key={"r" + i} className="nc-note dn">
-                                {m}
-                              </span>
+                              <span key={"r" + i} className="nc-note dn">{m}</span>
                             ))}
                             {explanation.integrityWarnings.map((m, i) => (
-                              <span key={"w" + i} className="nc-note nc-txt-warn">
-                                {m}
-                              </span>
+                              <span key={"w" + i} className="nc-note nc-txt-warn">{m}</span>
                             ))}
                           </div>
                         </div>
@@ -2237,11 +2043,9 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
 
                       {explanation.weights && Object.keys(explanation.weights).length > 0 && (
                         <>
-                          <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                            <b>Model Feature Weights</b>
-                            <span className="muted mono">
-                              {Object.keys(explanation.weights).length} recorded
-                            </span>
+                          <div className="nc-pane-h nc-pane-subhead">
+                            <b>Feature Weights</b>
+                            <span className="muted mono">{Object.keys(explanation.weights).length}</span>
                           </div>
                           <div className="nc-feat-list">
                             {(() => {
@@ -2251,17 +2055,12 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                                 ...entries.map(([, v]) => Math.abs(Number(v) || 0))
                               );
                               return entries
-                                .sort(
-                                  (a, b) =>
-                                    Math.abs(Number(b[1]) || 0) - Math.abs(Number(a[1]) || 0)
-                                )
+                                .sort((a, b) => Math.abs(Number(b[1]) || 0) - Math.abs(Number(a[1]) || 0))
                                 .slice(0, 14)
                                 .map(([k, v]) => {
                                   const n = Number(v);
                                   const ok = Number.isFinite(n);
-                                  const pct = ok
-                                    ? Math.min(100, Math.round((Math.abs(n) / maxAbs) * 100))
-                                    : 0;
+                                  const pct = ok ? Math.min(100, Math.round((Math.abs(n) / maxAbs) * 100)) : 0;
                                   return (
                                     <div key={k} className="nc-feat-row">
                                       <span>{k.replace(/_/g, " ")}</span>
@@ -2269,16 +2068,12 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                                         <div
                                           style={{
                                             width: pct + "%",
-                                            background:
-                                              ok && n >= 0 ? "var(--up)" : "var(--down)",
+                                            background: ok && n >= 0 ? "var(--up)" : "var(--down)",
                                           }}
                                         />
                                       </div>
                                       <span className="mono">
-                                        {ok
-                                          ? (n >= 0 ? "+" : "") +
-                                            (Math.abs(n) < 1 ? n.toFixed(3) : n.toFixed(2))
-                                          : String(v ?? "—")}
+                                        {ok ? (n >= 0 ? "+" : "") + (Math.abs(n) < 1 ? n.toFixed(3) : n.toFixed(2)) : String(v ?? "—")}
                                       </span>
                                     </div>
                                   );
@@ -2288,21 +2083,21 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         </>
                       )}
 
-                      <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                        <b>Recorded Reasoning Trace</b>
-                        <span className="muted mono">{explanation.events.length} notes</span>
-                      </div>
-                      {explanation.events.length > 0 ? (
-                        <div className="nc-reason-trace mono">
-                          {explanation.events.map((line, i) => (
-                            <div key={i} className="nc-trace-line">
-                              <span className="muted">{String(i + 1).padStart(2, "0")}</span>
-                              <span>{line}</span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="nc-empty">No reasoning notes were persisted with this decision.</div>
+                      {explanation.events.length > 0 && (
+                        <>
+                          <div className="nc-pane-h nc-pane-subhead">
+                            <b>Reasoning Trace</b>
+                            <span className="muted mono">{explanation.events.length}</span>
+                          </div>
+                          <div className="nc-reason-trace mono">
+                            {explanation.events.map((line, i) => (
+                              <div key={i} className="nc-trace-line">
+                                <span className="muted">{String(i + 1).padStart(2, "0")}</span>
+                                <span>{line}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </>
                       )}
                     </>
                   )}
@@ -2313,46 +2108,48 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 <div className="nc-pane nc-pane-full">
                   <div className="nc-telemetry-grid">
                     <div className="nc-tel-card">
-                      <span className="nc-tel-l">Events Loaded</span>
+                      <span className="nc-tel-l">Events</span>
                       <b className="nc-tel-v mono">{telemetry.totalEvents.toLocaleString()}</b>
                       <span className="nc-tel-sub">
-                        {historyTotal > 0
-                          ? `${historyTotal} stored in durable history`
-                          : "Live + persisted buffer"}
+                        {historyTotal > 0 ? `${historyTotal} stored` : "Live buffer"}
                       </span>
                     </div>
                     <div className="nc-tel-card">
-                      <span className="nc-tel-l">Event Rate</span>
+                      <span className="nc-tel-l">Rate</span>
                       <b className="nc-tel-v mono">
-                        {telemetry.avgRate > 0 ? telemetry.avgRate.toFixed(1) + " /min" : "—"}
+                        {telemetry.avgRate > 0 ? telemetry.avgRate.toFixed(1) + "/m" : "—"}
                       </b>
-                      <span className="nc-tel-sub">{telemetry.lastMinute} in the last 60s</span>
+                      <span className="nc-tel-sub">{telemetry.lastMinute} in 60s</span>
                     </div>
                     <div className="nc-tel-card">
-                      <span className="nc-tel-l">Avg Cycle Latency</span>
+                      <span className="nc-tel-l">Avg Cycle</span>
                       <b className="nc-tel-v mono">
                         {telemetry.avgLatency != null ? fmtDurMs(telemetry.avgLatency) : "—"}
                       </b>
-                      <span className="nc-tel-sub">
-                        {telemetry.latencySamples} completed cycles sampled
-                      </span>
+                      <span className="nc-tel-sub">{telemetry.latencySamples} cycles</span>
                     </div>
                     <div className="nc-tel-card">
-                      <span className="nc-tel-l">P95 Cycle Latency</span>
+                      <span className="nc-tel-l">P95 Cycle</span>
                       <b className="nc-tel-v mono">
                         {telemetry.p95Latency != null ? fmtDurMs(telemetry.p95Latency) : "—"}
                       </b>
                       <span className="nc-tel-sub">
                         {telemetry.slowest
-                          ? `Slowest stage: ${telemetry.slowest.label} (${fmtDurMs(telemetry.slowest.avg)} avg)`
-                          : "No stage timings yet"}
+                          ? `Slowest: ${telemetry.slowest.label} (${fmtDurMs(telemetry.slowest.avg)})`
+                          : "No timings"}
                       </span>
                     </div>
                   </div>
 
-                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                    <b>Stage Latency Waterfall</b>
-                    <span className="muted mono">From recorded event durations only</span>
+                  <div className="nc-pane-h nc-pane-subhead">
+                    <b>Stage Latency</b>
+                    {Object.keys(telemetry.providerCounts).length > 0 && (
+                      <span className="muted mono">
+                        {Object.entries(telemetry.providerCounts)
+                          .map(([p, c]) => `${p} ${c}`)
+                          .join(" · ")}
+                      </span>
+                    )}
                   </div>
                   <div className="nc-waterfall">
                     {(() => {
@@ -2369,7 +2166,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                         const tone = statusTone(nodeStatuses[n.stage]);
                         return (
                           <div key={n.stage} className="nc-wf-row">
-                            <span className="nc-wf-label mono">{n.label}</span>
+                            <span className="nc-wf-label mono">{getDynamicNodeLabel(n, providers)}</span>
                             <div className="nc-wf-track">
                               <div
                                 className="nc-wf-bar"
@@ -2380,29 +2177,16 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                                 }}
                               />
                             </div>
-                            <span className="nc-wf-dur mono">
-                              {dur != null ? fmtDurMs(dur) : "—"}
-                            </span>
-                            <span className="nc-wf-stat mono muted" title="Average / max recorded duration">
+                            <span className="nc-wf-dur mono">{dur != null ? fmtDurMs(dur) : "—"}</span>
+                            <span className="nc-wf-stat mono muted">
                               {stat && stat.count > 0
                                 ? `avg ${fmtDurMs(stat.avg)} · max ${fmtDurMs(stat.max)} · n=${stat.count}`
-                                : "no samples"}
+                                : "—"}
                             </span>
                           </div>
                         );
                       });
                     })()}
-                  </div>
-
-                  <div className="nc-pane-h" style={{ marginTop: 14 }}>
-                    <b>Provider Completions</b>
-                    <span className="muted mono">
-                      {Object.keys(telemetry.providerCounts).length === 0
-                        ? "none recorded"
-                        : Object.entries(telemetry.providerCounts)
-                            .map(([p, c]) => `${p}: ${c}`)
-                            .join(" · ")}
-                    </span>
                   </div>
                 </div>
               )}
@@ -2410,18 +2194,14 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               {activeTab === "cycles" && (
                 <div className="nc-pane nc-pane-full">
                   <div className="nc-pane-h">
-                    <b>Decision Cycles · {activeSym ? short(activeSym) : "—"}</b>
+                    <b>Recent Cycles</b>
                     <span className="muted mono">
-                      {cycles.length} available ({recentDecisions.length} live · {historyCycles.length}{" "}
-                      persisted)
+                      {cycles.length} total · {recentDecisions.length} live · {historyCycles.length} stored
                     </span>
                   </div>
                   <div className="nc-recent scroll">
                     {cycles.length === 0 ? (
-                      <div className="nc-empty">
-                        Completed analysis cycles appear here, including persisted history from previous
-                        sessions.
-                      </div>
+                      <div className="nc-empty">No cycles recorded yet</div>
                     ) : (
                       cycles.map((d) => (
                         <div
@@ -2441,23 +2221,21 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                             }
                           }}
                         >
-                          <span className="mono muted">{hhmmss(d.startedAt / 1000)}</span>
+                          <span className="mono muted nc-rec-ts">{hhmmss(d.startedAt / 1000)}</span>
                           <span className={`mono nc-rec-act ${actionToneClass(d.finalAction)}`}>
                             {d.finalAction || "RUN"}
                           </span>
-                          <span className={`mono nc-tone-${statusTone(d.finalStatus)}`}>
+                          <span className={`mono nc-rec-st nc-tone-${statusTone(d.finalStatus)}`}>
                             {stageStatusDisplay(d.finalStatus)}
                           </span>
-                          <span className="mono muted">
-                            {d.netEvR != null
-                              ? `${d.netEvR >= 0 ? "+" : ""}${d.netEvR.toFixed(2)}R`
-                              : "—"}
+                          <span className="mono muted nc-rec-ev">
+                            {d.netEvR != null ? `${d.netEvR >= 0 ? "+" : ""}${d.netEvR.toFixed(2)}R` : "—"}
                           </span>
                           <span className="mono muted nc-rec-dur">{fmtDurMs(d.durationMs)}</span>
                           {d.persistedDecisionId != null && (
                             <button
                               type="button"
-                              className="nc-btn nc-ml"
+                              className="nc-btn nc-sm nc-ml"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openDecision(d.persistedDecisionId!);

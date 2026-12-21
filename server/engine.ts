@@ -71,6 +71,7 @@ import {
   type PersistedRiskState,
 } from "./persistence.ts";
 import { redactSecrets } from "./secrets.ts";
+import { legacyActionToUnifiedAction, resolvePositionIntent } from "./positionIntelligence.ts";
 import {
   NeuralCoreHub,
   type NeuralCoreDynamicProviderInfo,
@@ -263,6 +264,9 @@ export interface TradeRecord {
   strategy_selection_reasons?: string[] | null;
   strategy_risk_scale?: number | null;
   estimated_commission_usdt?: number | null;
+  decision_tf?: string | null;
+  model_provider?: string | null;
+  qset_version?: string | null;
 }
 
 export interface MakerBboValidation {
@@ -632,6 +636,7 @@ export class Engine {
   emergencyFailures: EmergencyFailureRecord[] = [];
   riskIncidents: RiskIncidentRow[] = [];
   riskState: PersistedRiskState;
+  private riskStateByVenue: Partial<Record<string, PersistedRiskState>> = {};
   privateStream: BinancePrivateStream | null = null;
   privateStreamConnected = false;
   privateStreamHealth: PrivateStreamHealth | null = null;
@@ -653,6 +658,7 @@ export class Engine {
   private backfillAbort = new Set<string>();
   private closingSymbols = new Set<string>();
   private newsQueue: any[] = [];
+  private newsFailedCooldown = new Map<string, number>();
   private newsAnalyzing = false;
   private newsFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private execChain: Promise<void> = Promise.resolve();
@@ -742,6 +748,7 @@ export class Engine {
 
   constructor(settings: Settings, opts: { persistenceDir?: string } = {}) {
     this.s = settings;
+    this.probe_rate = settings.probe_rate ?? 0.05;
     this.neuralCore = new NeuralCoreHub({
       persist: (ev) => recordNeuralCoreEventDb(ev),
     });
@@ -823,7 +830,7 @@ export class Engine {
     this.feed.onBarClose.push((sym, tf, bar) => {
       if (tf === this.s.decision_tf) {
         this.updatePreview(sym);
-        if (this.kairos.configured && this.budget.canTake()) {
+        if (this.hasReadyAiProvider() && this.budget.canTake()) {
           this.decide(sym, false, { manual: false, barTimeMs: bar?.t }).catch(() => {});
         }
       }
@@ -867,10 +874,12 @@ export class Engine {
     return rec;
   }
 
-  private createEmptyRiskState(nowMs = Date.now()): PersistedRiskState {
+  private createEmptyRiskState(nowMs = Date.now(), venue: string = this.s?.venue || "binance-testnet"): PersistedRiskState {
     const d = new Date(nowMs);
     const dayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
     return {
+      venue,
+      halted_reason: null,
       day_key: d.toISOString().slice(0, 10),
       day_start_ts: Math.floor(dayStartMs / 1000),
       day_start_equity: null,
@@ -896,11 +905,14 @@ export class Engine {
     };
   }
 
-  private normalizeRiskState(raw: any, nowMs = Date.now()): PersistedRiskState {
-    const empty = this.createEmptyRiskState(nowMs);
+  private normalizeRiskState(raw: any, nowMs = Date.now(), fallbackVenue?: string): PersistedRiskState {
+    const venue = typeof raw?.venue === "string" && raw.venue ? raw.venue : fallbackVenue;
+    const empty = this.createEmptyRiskState(nowMs, venue);
     if (!raw || typeof raw !== "object") return empty;
     return {
       ...empty,
+      venue,
+      halted_reason: typeof raw.halted_reason === "string" && raw.halted_reason ? raw.halted_reason : null,
       day_key: typeof raw.day_key === "string" && raw.day_key ? raw.day_key : empty.day_key,
       day_start_ts: typeof raw.day_start_ts === "number" && Number.isFinite(raw.day_start_ts) ? raw.day_start_ts : empty.day_start_ts,
       day_start_equity: typeof raw.day_start_equity === "number" && Number.isFinite(raw.day_start_equity) ? raw.day_start_equity : null,
@@ -926,6 +938,48 @@ export class Engine {
       consecutive_losses: Math.max(0, Math.trunc(Number(raw.consecutive_losses) || 0)),
       halt_origin: raw.halt_origin ?? null,
     };
+  }
+
+  switchVenueRiskState(fromVenue: string, toVenue: string): void {
+    if (!fromVenue || !toVenue || fromVenue === toVenue) return;
+    const nowMs = Date.now();
+    const outDayStartMs = Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), new Date(nowMs).getUTCDate());
+    const trimmed = this.trimIncomeRecordsForStorage(outDayStartMs);
+    this.riskStateByVenue[fromVenue] = {
+      ...this.riskState,
+      venue: fromVenue,
+      halted_reason: this.haltedReason,
+      seen_income_ids: trimmed.seenIds,
+      income_ledger: trimmed.ledger,
+    };
+    const savedTarget = this.riskStateByVenue[toVenue];
+    if (savedTarget) {
+      this.riskState = this.normalizeRiskState(savedTarget, nowMs, toVenue);
+      this.rolloverRiskUtcDay(null, nowMs);
+      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+      const carryNonDaily =
+        this.riskState.halt_origin === "drawdown" ||
+        this.riskState.halt_origin === "consec_losses" ||
+        this.riskState.halt_origin === "order" ||
+        this.riskState.halt_origin === "reconciliation" ||
+        (this.riskState.halt_origin === "halt" && !/^Daily loss limit/i.test(String(this.riskState.halted_reason || "")));
+      this.haltedReason =
+        this.riskState.halted_reason && (this.riskState.day_key === todayKey || carryNonDaily)
+          ? this.riskState.halted_reason
+          : null;
+      if (!this.haltedReason) {
+        this.riskState.halted_reason = null;
+      }
+    } else {
+      this.riskState = this.createEmptyRiskState(nowMs, toVenue);
+      this.haltedReason = null;
+    }
+    this.reconciliationPending = false;
+    this.accountState = null;
+    this.syncError = null;
+    this.externalPositions = [];
+    this.recordDiagnostic("reconciliation", "info", `Switched risk & income ledger state from ${fromVenue} to ${toVenue}`);
+    this.scheduleSave(true);
   }
 
   haltTrading(
@@ -957,7 +1011,13 @@ export class Engine {
       current_run_id: this.run?.id ?? null,
       runs: this.runs,
       decisions: this.decisions.slice(0, 2000),
-      trades: this.trades.slice(0, 1000),
+      trades: (() => {
+        const isActive = (t: TradeRecord) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain";
+        const activeTrades = this.trades.filter(isActive);
+        const terminalSlots = Math.max(0, 1000 - activeTrades.length);
+        const terminalTrades = this.trades.filter((t) => !isActive(t)).slice(0, terminalSlots);
+        return [...activeTrades, ...terminalTrades];
+      })(),
       events: this.events.slice(0, 400),
       news_forecasts: this.newsForecasts.slice(0, 150),
       readings: Array.from(this.readingsMap.entries()).map(([k, list]) => [k, list.slice(-1000)]),
@@ -969,9 +1029,27 @@ export class Engine {
         const trimmed = this.trimIncomeRecordsForStorage(dayStartMs);
         return {
           ...this.riskState,
+          venue: this.s.venue,
+          halted_reason: this.haltedReason,
           seen_income_ids: trimmed.seenIds,
           income_ledger: trimmed.ledger,
         };
+      })(),
+      risk_state_by_venue: (() => {
+        const dayStartMs = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+        const trimmed = this.trimIncomeRecordsForStorage(dayStartMs);
+        const byVenue: Record<string, PersistedRiskState> = {};
+        for (const [v, st] of Object.entries(this.riskStateByVenue)) {
+          if (st) byVenue[v] = { ...st, venue: v };
+        }
+        byVenue[this.s.venue] = {
+          ...this.riskState,
+          venue: this.s.venue,
+          halted_reason: this.haltedReason,
+          seen_income_ids: trimmed.seenIds,
+          income_ledger: trimmed.ledger,
+        };
+        return byVenue;
       })(),
     };
   }
@@ -1029,13 +1107,36 @@ export class Engine {
       }
       const nowMs = Date.now();
       const todayKey = new Date(nowMs).toISOString().slice(0, 10);
-      if (snap.risk_state) {
-        this.riskState = this.normalizeRiskState(snap.risk_state, nowMs);
+      this.riskStateByVenue = {};
+      if (snap.risk_state_by_venue && typeof snap.risk_state_by_venue === "object") {
+        for (const [v, st] of Object.entries(snap.risk_state_by_venue)) {
+          if (st && typeof st === "object") {
+            this.riskStateByVenue[v] = this.normalizeRiskState(st, nowMs, v);
+          }
+        }
+      }
+      const snapVenueRisk = this.riskStateByVenue[this.s.venue];
+      const topRiskMatchesVenue =
+        Boolean(snap.risk_state) &&
+        (!snap.risk_state!.venue || snap.risk_state!.venue === this.s.venue);
+      if (snap.risk_state?.venue && snap.risk_state.venue !== this.s.venue && !this.riskStateByVenue[snap.risk_state.venue]) {
+        this.riskStateByVenue[snap.risk_state.venue] = this.normalizeRiskState(snap.risk_state, nowMs, snap.risk_state.venue);
+      }
+      let persistedDayKey: string | undefined = snap.day_key;
+      if (snapVenueRisk) {
+        persistedDayKey = snapVenueRisk.day_key || snap.day_key;
+        this.riskState = snapVenueRisk;
+        if (this.riskState.day_key !== todayKey) {
+          this.rolloverRiskUtcDay(null, nowMs);
+        }
+      } else if (snap.risk_state && topRiskMatchesVenue) {
+        persistedDayKey = snap.risk_state.day_key || snap.day_key;
+        this.riskState = this.normalizeRiskState(snap.risk_state, nowMs, this.s.venue);
         if (this.riskState.day_key !== todayKey) {
           this.rolloverRiskUtcDay(null, nowMs);
         }
       } else {
-        this.riskState = this.createEmptyRiskState(nowMs);
+        this.riskState = this.createEmptyRiskState(nowMs, this.s.venue);
       }
       const fundingByTrade = attributeFundingFeesToTrades(this.trades, this.riskState.income_ledger || [], nowMs / 1000);
       for (const t of this.trades) {
@@ -1043,9 +1144,14 @@ export class Engine {
           syncTradeFinancialFields(t, fundingByTrade.has(t.id) ? fundingByTrade.get(t.id)! : null);
         }
       }
-      if (snap.halted_reason) {
-        const isSameDay = snap.day_key === todayKey;
-        const isLegacyDaily = /^Daily loss limit/i.test(String(snap.halted_reason));
+      const venueHaltedReason = snapVenueRisk
+        ? snapVenueRisk.halted_reason
+        : topRiskMatchesVenue
+          ? snap.halted_reason
+          : null;
+      if (venueHaltedReason) {
+        const isSameDay = persistedDayKey === todayKey;
+        const isLegacyDaily = /^Daily loss limit/i.test(String(venueHaltedReason));
         const carryNonDaily =
           this.riskState.halt_origin === "drawdown" ||
           this.riskState.halt_origin === "consec_losses" ||
@@ -1053,7 +1159,7 @@ export class Engine {
           this.riskState.halt_origin === "reconciliation" ||
           (this.riskState.halt_origin === "halt" && !isLegacyDaily);
         if (isSameDay || carryNonDaily) {
-          this.haltedReason = snap.halted_reason;
+          this.haltedReason = venueHaltedReason;
           if (carryNonDaily) this.s.trading_enabled = false;
         }
       }
@@ -1243,6 +1349,7 @@ export class Engine {
     const allProviders = (["gemini", "openai_compatible", "apple_bridge", "apple"] as AIProviderId[])
       .map(toDynamicInfo)
       .filter((p) => {
+        if (operatingMode === "SINGLE_PROVIDER") return p.providerId === primaryId;
         // When Ollama / OpenAI-compatible or Apple Bridge is active, don't clutter active pipeline unless Apple is selected or configured
         return p.providerId === primaryId || (consensusEnabled && p.providerId === secId) || p.configured || p.providerId === "gemini";
       });
@@ -1648,7 +1755,7 @@ export class Engine {
         : updates.consensus_secondary_provider !== undefined
           ? String(updates.consensus_secondary_provider).trim().toLowerCase()
           : this.s.consensus_secondary_provider;
-    if (!["auto", "apple", "openai_compatible", "apple_bridge"].includes(nextSecModeRaw)) {
+    if (!["auto", "gemini", "apple", "openai_compatible", "apple_bridge"].includes(nextSecModeRaw)) {
       throw new Error(`Invalid secondary provider mode: ${nextSecModeRaw}`);
     }
     const nextSecMode = nextSecModeRaw as SecondaryProviderKind | "auto";
@@ -1710,10 +1817,14 @@ export class Engine {
       throw new Error("ADAPTIVE_PROVIDER mode requires at least one explicitly approved provider");
     }
 
-    const nextMinProviders =
-      updates.min_providers !== undefined
-        ? Math.max(1, Math.min(2, Math.trunc(Number(updates.min_providers))))
-        : this.s.min_providers;
+    const nextMinProviders = (() => {
+      if (updates.min_providers === undefined) return this.s.min_providers;
+      const n = Number(updates.min_providers);
+      if (!Number.isFinite(n)) {
+        throw new Error("min_providers must be a finite number (1 or 2)");
+      }
+      return Math.max(1, Math.min(2, Math.trunc(n)));
+    })();
 
     const envUpdates: Record<string, string> = {
       CTB_CONSENSUS_MODE: nextConsensusSetting,
@@ -1851,6 +1962,10 @@ export class Engine {
         } else if (connected) {
           this.recordDiagnostic("ws", "info", `Binance ${this.s.venue} private stream connected`);
           this.emit("event", this.recordEvent("info", "private_ws", `Binance ${this.s.venue} private stream connected`));
+          // Immediately re-seed positions/balances after connect or reconnect so partial ACCOUNT_UPDATEs cannot undercount uPnL.
+          void this.syncAccount().catch((syncErr: any) => {
+            this.recordDiagnostic("ws", "warn", `Private stream post-connect sync failed: ${String(syncErr?.message || syncErr)}`);
+          });
         }
       },
       onDiagnostic: (source, msg, level = "warn") => {
@@ -1915,6 +2030,8 @@ export class Engine {
       const lastPx = Number(ex.lastPrice || 0);
       const avgPx = Number(ex.execPrice || 0);
       const fee = Math.abs(Number(ex.execFee || 0));
+      const feeAsset = String(ex.feeAsset || "USDT").toUpperCase();
+      const isUsdFee = !feeAsset || ["USDT", "USDC", "BUSD", "FDUSD", "USD"].includes(feeAsset);
       const closedSize = Number(ex.closedSize || 0);
       const isClosingExec = Boolean(ex.reduceOnly) || closedSize > 0;
       const inferredEntrySide: "long" | "short" =
@@ -1965,9 +2082,19 @@ export class Engine {
           tr.qty = nextQty;
           tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
           tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
-          tr.ws_entry_fee = roundTo((tr.ws_entry_fee ?? 0) + fee, 6);
-          tr.fees = roundTo(tr.ws_entry_fee, 4);
-          tr.entry_fee = tr.fees;
+          if (!tr.partial_closes?.length && !tr.partial_realized_pnl_usdt) tr.initial_risk_usd = tr.risk_usd;
+          if (isUsdFee) {
+            tr.ws_entry_fee = roundTo((tr.ws_entry_fee ?? 0) + fee, 6);
+            tr.fees = roundTo(tr.ws_entry_fee, 4);
+            tr.entry_fee = tr.fees;
+          } else if (fee > 0) {
+            this.recordDiagnostic(
+              "order",
+              "warn",
+              `Non-USD entry fee ${fee} ${feeAsset} for ${sym} (${oid || cid}) not added to USDT fees`,
+              sym
+            );
+          }
           tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
           if (tr.entry_price && tr.decision_price) {
             tr.entry_slip_bp = roundTo(
@@ -2104,6 +2231,7 @@ export class Engine {
           if (Number(o.avgPrice) > 0) tr.entry_price = Number(o.avgPrice);
           tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
           tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
+          if (!tr.partial_closes?.length && !tr.partial_realized_pnl_usdt) tr.initial_risk_usd = tr.risk_usd;
           tr.reconciled = true;
           const tmr = this.makerTimers.get(tr.id);
           if (tmr) {
@@ -2152,7 +2280,7 @@ export class Engine {
 
     this.feed.start();
     this.context.start().then(() => {
-      if (this.kairos.configured && this.store.context.news.length) {
+      if (this.hasReadyAiProvider() && this.store.context.news.length) {
         this.analyzeLatestNews(5).catch(() => {});
       }
     }).catch(() => {});
@@ -2424,12 +2552,16 @@ export class Engine {
             (Array.isArray(t.exit_order_ids) && t.exit_order_ids.includes(String(r.order_id))))
       );
       if (exact.length) return this.mergeClosedRows(exact);
+      const recordedPartialIds = new Set(
+        (t.partial_closes || []).map((p) => String(p?.order_id || "")).filter(Boolean)
+      );
       return closedRows.find(
         (r: any) =>
           String(r.symbol || "").toUpperCase() === t.symbol &&
           this.positionSideCompatible(t, r) &&
           Number(r.updated_ms || 0) >= t.opened_ts * 1000 - 15_000 &&
-          Number(r.updated_ms || 0) <= now * 1000 + 15_000
+          Number(r.updated_ms || 0) <= now * 1000 + 15_000 &&
+          (!r.order_id || !recordedPartialIds.has(String(r.order_id)))
       );
     };
 
@@ -2488,6 +2620,7 @@ export class Engine {
           if (livePos.entry_price > 0) t.entry_price = livePos.entry_price;
           t.notional = t.qty * (t.entry_price || t.decision_price);
           t.risk_usd = t.sl_price && t.entry_price ? roundTo(t.qty * Math.abs(t.entry_price - t.sl_price), 4) : t.risk_usd;
+          if (!t.partial_closes?.length && !t.partial_realized_pnl_usdt) t.initial_risk_usd = t.risk_usd;
           t.close_error = null;
           t.reconciled = true;
           reconciledAny = true;
@@ -2661,43 +2794,120 @@ export class Engine {
         continue;
       }
 
+      // Reconcile any earlier synthetic partial closes once matching exchange rows arrive
+      const syntheticPartials = (t.partial_closes || []).filter((p) => p.source === "reconcile" && !p.order_id);
+      if (syntheticPartials.length > 0 && closedRows.length > 0) {
+        const recordedIds = new Set((t.partial_closes || []).map((p) => p.order_id).filter(Boolean));
+        const lateRows = closedRows
+          .filter(
+            (r: any) =>
+              String(r.symbol || "").toUpperCase() === t.symbol &&
+              this.positionSideCompatible(t, r) &&
+              Number(r.updated_ms || 0) >= t.opened_ts * 1000 &&
+              (!r.order_id || !recordedIds.has(String(r.order_id)))
+          )
+          .sort((a: any, b: any) => Number(a.updated_ms || 0) - Number(b.updated_ms || 0));
+        if (lateRows.length > 0) {
+          const synthQty = syntheticPartials.reduce((acc, p) => acc + Math.max(0, Number(p.qty || 0)), 0);
+          const totalRowQty = lateRows.reduce((acc: number, r: any) => acc + Math.max(0, Number(r.exec_qty ?? r.qty ?? 0)), 0);
+          const matchScale = totalRowQty > 0 && synthQty > 0 ? Math.abs(totalRowQty - synthQty) / Math.max(synthQty, totalRowQty) : 1;
+          if (matchScale <= 0.05) {
+            t.partial_closes = (t.partial_closes || []).filter((p) => !(p.source === "reconcile" && !p.order_id));
+            for (const r of lateRows) {
+              t.partial_closes.push({
+                ts: r.updated_ms ? Number(r.updated_ms) / 1000 : now,
+                qty: roundTo(Math.max(0, Number(r.exec_qty ?? r.qty ?? 0)), 6),
+                exit_price: Number(r.exit_price || 0) > 0 ? Number(r.exit_price) : null,
+                gross_pnl_usdt: roundTo(Number(r.closed_pnl || 0), 4),
+                commission_usdt: roundTo(Math.max(0, Number(r.close_fee || 0)), 4),
+                source: "exchange",
+                order_id: r.order_id ? String(r.order_id) : null,
+              });
+            }
+            t.partial_realized_pnl_usdt = roundTo(t.partial_closes.reduce((a, p) => a + (Number(p.gross_pnl_usdt) || 0), 0), 4);
+            t.partial_commissions_usdt = roundTo(t.partial_closes.reduce((a, p) => a + Math.max(0, Number(p.commission_usdt) || 0), 0), 4);
+            t.gross_pnl_usdt = t.partial_realized_pnl_usdt;
+            const entryFee = Number(t.entry_fee ?? t.fees ?? 0) || 0;
+            t.commissions_usdt = roundTo(Math.max(0, entryFee) + t.partial_commissions_usdt, 4);
+            t.net_pnl_usdt = roundTo(t.gross_pnl_usdt - t.commissions_usdt + (Number(t.funding_usdt ?? 0) || 0), 4);
+            t.pnl_usdt = t.gross_pnl_usdt;
+            t.realized_pnl = t.gross_pnl_usdt;
+            reconciledAny = true;
+            this.recordDiagnostic("reconciliation", "info", `${t.symbol} (${t.side}) reconciled ${lateRows.length} delayed exchange partial-close row(s)`, t.symbol);
+          }
+        }
+      }
+
       // Live position exists matching (t.symbol, t.side): sync partial fill / partial close qty, entry price, and protective orders
       if (t.qty <= 0 || Math.abs(livePos.size - t.qty) / Math.max(1e-9, t.qty) > 0.001) {
         const prevQty = t.qty;
         if (prevQty > 0 && livePos.size < prevQty) {
           const closedQty = prevQty - livePos.size;
           const recordedIds = new Set((t.partial_closes || []).map((p) => p.order_id).filter(Boolean));
-          const partialRow = closedRows.find(
-            (r: any) =>
-              String(r.symbol || "").toUpperCase() === t.symbol &&
-              this.positionSideCompatible(t, r) &&
-              Number(r.updated_ms || 0) >= t.opened_ts * 1000 &&
-              (!r.order_id || !recordedIds.has(String(r.order_id)))
-          );
-          const refPx = Number(partialRow?.exit_price || livePos.mark_price || t.entry_price || t.decision_price || 0);
-          const entryPx = Number(t.entry_price || livePos.entry_price || refPx);
+          const matchedRows = closedRows
+            .filter(
+              (r: any) =>
+                String(r.symbol || "").toUpperCase() === t.symbol &&
+                this.positionSideCompatible(t, r) &&
+                Number(r.updated_ms || 0) >= t.opened_ts * 1000 &&
+                (!r.order_id || !recordedIds.has(String(r.order_id)))
+            )
+            .sort((a: any, b: any) => Number(a.updated_ms || 0) - Number(b.updated_ms || 0));
+          const entryPx = Number(t.entry_price || livePos.entry_price || livePos.mark_price || t.decision_price || 0);
           const sideSign = t.side === "long" ? 1 : -1;
-          const estGross = partialRow
-            ? Number(partialRow.closed_pnl || 0)
-            : closedQty * (refPx - entryPx) * sideSign;
-          const estComm = partialRow
-            ? Number(partialRow.close_fee || 0)
-            : closedQty * refPx * (this.s.taker_fee_bp / 10000);
-          recordPartialClose(t, {
-            closedQty,
-            remainingQty: livePos.size,
-            exitPrice: refPx > 0 ? refPx : null,
-            grossPnlUsdt: estGross,
-            commissionUsdt: estComm,
-            ts: partialRow?.updated_ms ? Number(partialRow.updated_ms) / 1000 : now,
-            source: partialRow ? "exchange" : "reconcile",
-            orderId: partialRow?.order_id ? String(partialRow.order_id) : null,
-          });
+          let totalEstGross = 0;
+          let totalEstComm = 0;
+          if (matchedRows.length > 0) {
+            const totalRowQty = matchedRows.reduce((acc: number, r: any) => acc + Math.max(0, Number(r.exec_qty ?? r.qty ?? 0)), 0);
+            let remainingClosed = closedQty;
+            let runningRem = prevQty;
+            for (let idx = 0; idx < matchedRows.length; idx++) {
+              const r = matchedRows[idx];
+              const isLast = idx === matchedRows.length - 1;
+              const rowQty = Number(r.exec_qty ?? r.qty ?? 0);
+              const sliceQty = isLast
+                ? remainingClosed
+                : totalRowQty > 0 && rowQty > 0
+                  ? Math.min(remainingClosed, closedQty * (rowQty / totalRowQty))
+                  : remainingClosed / (matchedRows.length - idx);
+              remainingClosed = Math.max(0, remainingClosed - sliceQty);
+              runningRem = isLast ? livePos.size : Math.max(livePos.size, runningRem - sliceQty);
+              const refPx = Number(r.exit_price || livePos.mark_price || entryPx);
+              const gross = Number(r.closed_pnl || 0);
+              const comm = Number(r.close_fee || 0);
+              totalEstGross += gross;
+              totalEstComm += comm;
+              recordPartialClose(t, {
+                closedQty: sliceQty,
+                remainingQty: runningRem,
+                exitPrice: refPx > 0 ? refPx : null,
+                grossPnlUsdt: gross,
+                commissionUsdt: comm,
+                ts: r.updated_ms ? Number(r.updated_ms) / 1000 : now,
+                source: "exchange",
+                orderId: r.order_id ? String(r.order_id) : null,
+              });
+            }
+          } else {
+            const refPx = Number(livePos.mark_price || t.entry_price || t.decision_price || 0);
+            totalEstGross = closedQty * (refPx - entryPx) * sideSign;
+            totalEstComm = closedQty * refPx * (this.s.taker_fee_bp / 10000);
+            recordPartialClose(t, {
+              closedQty,
+              remainingQty: livePos.size,
+              exitPrice: refPx > 0 ? refPx : null,
+              grossPnlUsdt: totalEstGross,
+              commissionUsdt: totalEstComm,
+              ts: now,
+              source: "reconcile",
+              orderId: null,
+            });
+          }
           t.entry_price = livePos.entry_price || t.entry_price;
           this.recordDiagnostic(
             "reconciliation",
             "info",
-            `${t.symbol} (${t.side}) partial close booked (${prevQty} -> ${livePos.size}, net partial ${roundTo(estGross - estComm, 2)} USDT)`,
+            `${t.symbol} (${t.side}) partial close booked (${prevQty} -> ${livePos.size}, ${matchedRows.length || 1} fill(s), net partial ${roundTo(totalEstGross - totalEstComm, 2)} USDT)`,
             t.symbol
           );
         } else {
@@ -3326,11 +3536,16 @@ export class Engine {
         state: "SYNCING",
         error: null,
       };
+      const knownExitIds = this.trades
+        .filter((t) => t.status === "open" || t.status === "opening")
+        .flatMap((t) => [t.sl_order_id, t.sl_spawned_order_id, t.tp_order_id, t.tp_spawned_order_id, ...(t.exit_order_ids || [])])
+        .filter((id): id is string => Boolean(id));
       const [wallet, positions, closedRows] = await Promise.all([
         this.privateClient.getWalletBalance(),
         this.privateClient.getPositions(true),
-        this.privateClient.getClosedPnl(undefined, 50).catch(() => []),
+        this.privateClient.getClosedPnl(undefined, 50, knownExitIds.length ? { includeOrderIds: knownExitIds } : undefined).catch(() => []),
       ]);
+      this.privateStream?.seedPositions(positions);
       let openOrders: any[] = [];
       try {
         openOrders = await this.privateClient.getOpenOrders();
@@ -3500,6 +3715,49 @@ export class Engine {
     return { ok: true, latency_ms: test.latency_ms, model: test.model };
   }
 
+  hasReadyAiProvider(): boolean {
+    if (this.kairos.configured) return true;
+    const opMode = normalizeOperatingMode(this.s.consensus_mode);
+    const primProv = this.s.primary_provider || normalizeProviderId(this.s.model_provider) || "gemini";
+    if (this.s.consensus_mode === "CONSENSUS_DISABLED" || opMode === "SINGLE_PROVIDER") {
+      return Boolean(this.providerRegistry?.getAdapter(primProv)?.getConfigurationStatus().configured);
+    }
+    if (opMode === "ADAPTIVE_PROVIDER") {
+      const approved = new Set((this.s.approved_providers || []).map((p) => p.toLowerCase()));
+      return (
+        this.providerRegistry
+          ?.listAdapters()
+          .some((a) => approved.has(a.getIdentity().providerId.toLowerCase()) && a.getConfigurationStatus().configured) ?? false
+      );
+    }
+    return this.providerRegistry?.listAdapters().some((a) => a.getConfigurationStatus().configured) ?? false;
+  }
+
+  resolveEffectiveAiProvider(): AIProviderId | null {
+    if (this.kairos.configured) {
+      return normalizeProviderId(this.kairos.provider) || this.s.primary_provider || "gemini";
+    }
+    const opMode = normalizeOperatingMode(this.s.consensus_mode);
+    const primProv = this.s.primary_provider || normalizeProviderId(this.s.model_provider) || "gemini";
+    const isConfigured = (id: AIProviderId): boolean =>
+      Boolean(this.providerRegistry?.getAdapter(id)?.getConfigurationStatus().configured);
+    if (this.s.consensus_mode === "CONSENSUS_DISABLED" || opMode === "SINGLE_PROVIDER") {
+      return isConfigured(primProv) ? primProv : null;
+    }
+    const approved = new Set((this.s.approved_providers || []).map((p) => p.toLowerCase()));
+    const sec = this.s.resolveSecondaryProvider();
+    const candidates: AIProviderId[] = Array.from(
+      new Set<AIProviderId>([primProv, sec, "gemini", "openai_compatible", "apple", "apple_bridge"])
+    );
+    for (const c of candidates) {
+      if (opMode === "ADAPTIVE_PROVIDER" && approved.size > 0 && !approved.has(c.toLowerCase())) {
+        continue;
+      }
+      if (isConfigured(c)) return c;
+    }
+    return null;
+  }
+
   async setModel(provider: string) {
     if (!Object.hasOwn(MODELS, provider)) throw new Error(`unknown model ${provider}`);
     if (provider === "apple" && !appleIntelligenceAvailable()) {
@@ -3508,13 +3766,48 @@ export class Engine {
     const openTrades = this.trades.some((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain");
     const unresolvedEmergencies = this.emergencyFailures.some((f) => !f.resolved);
     if (openTrades || unresolvedEmergencies) throw new Error("close open bot trades and resolve emergency failures before switching model");
-    this.s.model_provider = provider;
     const norm = normalizeProviderId(provider);
+    if (
+      norm &&
+      normalizeOperatingMode(this.s.consensus_mode) === "DUAL_PROVIDER_REQUIRED" &&
+      this.s.consensus_secondary_provider !== "auto" &&
+      this.s.consensus_secondary_provider === norm
+    ) {
+      throw new Error(`Primary provider (${norm}) and secondary provider (${this.s.consensus_secondary_provider}) must be distinct`);
+    }
+    const prevModel = this.s.model_provider;
+    this.s.model_provider = provider;
     if (norm) this.s.primary_provider = norm;
-    saveEnv({
+    if (prevModel !== provider) {
+      this.calibrator = {
+        weights: {
+          bracket: { model: 0.5, base: 0.5 },
+          long_bracket: { model: 0.5, base: 0.5 },
+          short_bracket: { model: 0.5, base: 0.5 },
+          return_distribution: { model: 0.5, base: 0.5 },
+          direction: { model: 0.5, base: 0.5 },
+          big_move: { model: 0.5, base: 0.5 },
+        },
+        fitted_at: null,
+        overrides: {},
+        report: {},
+      };
+      this.validationEpoch++;
+    }
+    const envOut: Record<string, string> = {
       CTB_MODEL_PROVIDER: provider,
       ...(norm ? { CTB_PRIMARY_PROVIDER: norm } : {}),
-    });
+    };
+    if (norm && normalizeOperatingMode(this.s.consensus_mode) !== "SINGLE_PROVIDER") {
+      const nextApproved = new Set<AIProviderId>(this.s.approved_providers || []);
+      nextApproved.add(norm);
+      const mergedApproved = Array.from(nextApproved);
+      if (JSON.stringify(mergedApproved) !== JSON.stringify(this.s.approved_providers)) {
+        this.s.approved_providers = mergedApproved;
+        envOut.CTB_APPROVED_PROVIDERS = mergedApproved.join(",");
+      }
+    }
+    saveEnv(envOut);
     this.invalidateConsensusCaches(`primary model switched to ${MODELS[provider].label}`);
     this.createRun(`Run ${this.nextId.run} (${MODELS[provider].label})`, `Switched model to ${MODELS[provider].label}`);
     this.emit("event", this.recordEvent("warn", "model", `Model switched to ${MODELS[provider].label}`));
@@ -3529,8 +3822,33 @@ export class Engine {
     const envOut: Record<string, string> = {};
     const changed: Record<string, any> = {};
     const stratKeys = this.s.strategyView();
+    const readOnlyKeys = new Set(["operating_mode", "consensus_secondary_resolved"]);
+    const preserveCaseKeys = new Set(["pinned_strategy_id", "secondary_ai_model"]);
+    const validConsensusModes = new Set([
+      "DUAL_PROVIDER_REQUIRED",
+      "ADAPTIVE_PROVIDER",
+      "SINGLE_PROVIDER",
+      "SINGLE_PROVIDER_FALLBACK",
+      "CONSENSUS_DISABLED",
+    ]);
+    const prevCanonicalMode = this.s.operating_mode;
+    if ("consensus_mode" in updates && updates.consensus_mode != null) {
+      const candMode = String(updates.consensus_mode).trim().toUpperCase();
+      if (!validConsensusModes.has(candMode)) {
+        throw new Error(`consensus_mode must be one of ${Array.from(validConsensusModes).join(", ")}`);
+      }
+      const nextCanonicalMode = normalizeOperatingMode(candMode);
+      const isWeakening =
+        (prevCanonicalMode === "DUAL_PROVIDER_REQUIRED" && nextCanonicalMode !== "DUAL_PROVIDER_REQUIRED") ||
+        (prevCanonicalMode === "ADAPTIVE_PROVIDER" && nextCanonicalMode === "SINGLE_PROVIDER");
+      if (isWeakening && updates.confirm_weaken_authorization !== true) {
+        throw new Error(
+          "Explicit confirmation (confirm_weaken_authorization=true) is required before weakening consensus authorization"
+        );
+      }
+    }
     for (const [k, raw] of Object.entries(updates)) {
-      if (!(k in stratKeys)) continue;
+      if (!(k in stratKeys) || readOnlyKeys.has(k)) continue;
       const cur = (this.s as any)[k];
       let val: any = raw;
       if (typeof cur === "boolean") {
@@ -3545,6 +3863,13 @@ export class Engine {
         if ((k === "sl_sigma" || k === "reward_risk" || k === "maker_wait_s") && val <= 0) {
           throw new Error(`${k} must be > 0`);
         }
+      } else if (k === "consensus_mode") {
+        val = String(raw).trim().toUpperCase();
+        if (!validConsensusModes.has(val)) {
+          throw new Error(`${k} must be one of ${Array.from(validConsensusModes).join(", ")}`);
+        }
+      } else if (preserveCaseKeys.has(k)) {
+        val = String(raw ?? "").trim();
       } else {
         val = String(raw).trim().toLowerCase();
         const choices = STRATEGY_CHOICES[k];
@@ -3561,8 +3886,21 @@ export class Engine {
         }
       }
     }
+    if ("consensus_mode" in changed && normalizeOperatingMode(this.s.consensus_mode) !== "SINGLE_PROVIDER") {
+      const nextApproved = new Set<AIProviderId>(this.s.approved_providers || []);
+      nextApproved.add(this.s.primary_provider);
+      nextApproved.add(this.s.resolveSecondaryProvider());
+      const mergedApproved = Array.from(nextApproved);
+      if (JSON.stringify(mergedApproved) !== JSON.stringify(this.s.approved_providers)) {
+        this.s.approved_providers = mergedApproved;
+        envOut.CTB_APPROVED_PROVIDERS = mergedApproved.join(",");
+      }
+    }
     if (Object.keys(changed).length) {
       saveEnv(envOut);
+      if ("consensus_mode" in changed) {
+        this.invalidateConsensusCaches(`consensus_mode switched to ${this.s.consensus_mode}`);
+      }
       this.validationEpoch++;
       this.createRun(`Run ${this.nextId.run} · ${this.s.bracket_mode}/${this.s.entry_mode}`, `Strategy updated: ${Object.keys(changed).join(", ")}`);
       this.emit("event", this.recordEvent("warn", "strategy", `Strategy updated (${Object.keys(changed).join(", ")}), started ${this.run.name}`));
@@ -3595,16 +3933,19 @@ export class Engine {
       primProv === "openai_compatible" || primProv === "apple_bridge"
         ? Boolean(this.providerRegistry?.getAdapter(primProv)?.getConfigurationStatus().configured)
         : Boolean(this.s.getModelApiKey(primProv));
+    const isSingleOp = normalizeOperatingMode(this.s.consensus_mode) === "SINGLE_PROVIDER";
     const hasDualCandidate =
       this.s.consensus_mode !== "CONSENSUS_DISABLED" &&
-      (Boolean(this.dualProviderOverrides?.gemini) ||
-        Boolean(this.dualProviderOverrides?.apple) ||
-        Boolean(this.dualProviderOverrides?.[primProv]) ||
-        Boolean(this.dualProviderOverrides?.[secProv]) ||
-        primConfigured ||
-        Boolean(this.s.getModelApiKey("gemini")) ||
-        this.s.secondaryProviderStatus().configured ||
-        appleIntelligenceAvailable());
+      (isSingleOp
+        ? Boolean(this.dualProviderOverrides?.[primProv] || primConfigured)
+        : (Boolean(this.dualProviderOverrides?.gemini) ||
+          Boolean(this.dualProviderOverrides?.apple) ||
+          Boolean(this.dualProviderOverrides?.[primProv]) ||
+          Boolean(this.dualProviderOverrides?.[secProv]) ||
+          primConfigured ||
+          Boolean(this.s.getModelApiKey("gemini")) ||
+          this.s.secondaryProviderStatus().configured ||
+          appleIntelligenceAvailable()));
     if (!this.kairos.configured && !hasDualCandidate) return null;
 
     if (!options.manual && !forceProbe && options.barTimeMs != null) {
@@ -3644,7 +3985,12 @@ export class Engine {
     const neuralDecisionId = `ncd-${this.run.id}-${symbol}-${options.barTimeMs ?? Date.now()}`;
     const ncStartTs = Date.now();
     const requestedProvider = this.s.model_provider;
-    const providerStage: NeuralCoreStage = requestedProvider === "apple" ? "AI_APPLE" : "AI_GEMINI";
+    const providerStage: NeuralCoreStage =
+      requestedProvider === "apple" || requestedProvider === "apple_bridge"
+        ? "AI_APPLE"
+        : requestedProvider === "openai_compatible"
+          ? "AI_SECONDARY"
+          : "AI_GEMINI";
 
     this.inflight.add(symbol);
     this.emit("settings", {});
@@ -3698,6 +4044,7 @@ export class Engine {
       },
     });
 
+    let providerStageCompleted = false;
     try {
       const questions = buildQuestions(meta.sl_bp, meta.tp_bp, meta.horizon_min);
       const snapshotId = `snap-${this.run.id}-${symbol}-${options.barTimeMs ?? Date.now()}`;
@@ -3800,20 +4147,23 @@ export class Engine {
         const timeoutMs = Math.max(100, Math.round((this.s.consensus_timeout_s || 20) * 1000));
         const expectedRegime = stratSelection?.marketRegime || meta.regime || null;
 
+        const isSingleMode = normalizeOperatingMode(consensusMode) === "SINGLE_PROVIDER";
         this.emitNeural({
           decisionId: neuralDecisionId,
           timestamp: Date.now(),
           symbol,
           stage: "AI_CONSENSUS",
-          eventType: "started",
-          status: "processing",
+          eventType: isSingleMode ? "skipped" : "started",
+          status: isSingleMode ? "not_executed" : "processing",
           durationMs: null,
-          provider: "consensus",
+          provider: isSingleMode ? this.s.primary_provider || "gemini" : "consensus",
           direction: null,
           confidence: null,
           expectedValue: null,
           integrityState: null,
-          message: `Independent dual-AI consensus started (${consensusMode}) for ${symbol}`,
+          message: isSingleMode
+            ? `Single-provider forecast started (${this.s.primary_provider || "gemini"}) for ${symbol}`
+            : `Independent dual-AI consensus started (${consensusMode}) for ${symbol}`,
           metadata: {
             snapshot_id: snapshotId,
             operating_mode: consensusMode,
@@ -3969,7 +4319,9 @@ export class Engine {
                 noFallback: true,
                 signal,
                 onAttempt: () => {
-                  this.budget.take();
+                  if (!this.budget.take()) {
+                    throw new Error(`hourly model budget (${this.budget.perHour}/h) reached`);
+                  }
                 },
               });
               const { parsed, issues: pIssues } = parseSystemOneResponse(res.raw, questions);
@@ -4000,7 +4352,12 @@ export class Engine {
             dedupeKey: `${snapshotId}:${this.s.decision_tf}`,
             dedupeMap: this.consensusInFlight,
             onProviderStart: (prov, model, fcId) => {
-              const stage: NeuralCoreStage = prov === primaryProv ? "AI_GEMINI" : "AI_APPLE";
+              const stage: NeuralCoreStage =
+                prov === "apple" || prov === "apple_bridge"
+                  ? "AI_APPLE"
+                  : prov === "openai_compatible"
+                    ? "AI_SECONDARY"
+                    : "AI_GEMINI";
               this.emitNeural({
                 decisionId: neuralDecisionId,
                 timestamp: Date.now(),
@@ -4026,7 +4383,15 @@ export class Engine {
             },
             onProviderFinish: (pf) => {
               this.updateProviderHealth(pf);
-              const stage: NeuralCoreStage = pf.provider === primaryProv ? "AI_GEMINI" : "AI_APPLE";
+              const stage: NeuralCoreStage =
+                pf.provider === "apple" || pf.provider === "apple_bridge"
+                  ? "AI_APPLE"
+                  : pf.provider === "openai_compatible"
+                    ? "AI_SECONDARY"
+                    : "AI_GEMINI";
+              if (pf.status === "ok" && stage === providerStage) {
+                providerStageCompleted = true;
+              }
               const label = providerDisplayLabel(pf.provider);
               const pDir =
                 pf.status === "ok" && pf.parsed?.direction?.p != null
@@ -4103,7 +4468,10 @@ export class Engine {
           requireCalibrationForLive: this.s.consensus_require_calibration_for_live,
           requireProviderMetadata: true,
           approvedProviders: this.s.approved_providers,
-          minProviders: consensusMode === "SINGLE_PROVIDER_FALLBACK" ? 1 : this.s.min_providers,
+          minProviders:
+            consensusMode === "SINGLE_PROVIDER_FALLBACK" || normalizeOperatingMode(consensusMode) === "SINGLE_PROVIDER"
+              ? 1
+              : this.s.min_providers,
           allowSingleProviderLive: this.s.consensus_live_single_confirmed,
           requiredProviders: requiredPair,
           slBp: meta.sl_bp,
@@ -4173,7 +4541,10 @@ export class Engine {
           confidence: consensusResult.confidence,
           expectedValue: consensusResult.combinedExpectedValue,
           integrityState: consensusResult.integrityImpact === "invalid" ? "INVALID" : consensusResult.integrityImpact === "restricted" ? "RESTRICTED" : consensusResult.integrityImpact === "caution" ? "CAUTION" : "VALID",
-          message: `${consensusResult.status} (${consensusResult.direction}) · ${consensusResult.usableProviders.length}/${requiredPair.length} providers · ${consensusResult.reasons[0] || ""}`.slice(0, 260),
+          message:
+            !consensusResult.consensusPerformed && canonicalMode === "SINGLE_PROVIDER"
+              ? `Single-provider forecast (${consensusResult.direction}) · ${consensusResult.usableProviders.join("+") || this.s.primary_provider}`
+              : `${consensusResult.status} (${consensusResult.direction}) · ${consensusResult.usableProviders.length}/${requiredPair.length} providers · ${consensusResult.reasons[0] || ""}`.slice(0, 260),
           metadata: {
             consensus_id: consensusId,
             snapshot_id: snapshotId,
@@ -4279,9 +4650,17 @@ export class Engine {
           responseStatus: consensusResult.mode === "single_provider_fallback" ? "fallback" : "success",
         };
       } else {
-        if (!this.budget.take()) {
+        if (!this.budget.canTake()) {
           throw new Error(`hourly model budget (${this.budget.perHour}/h) reached`);
         }
+        const providerDisplay = (p: string) =>
+          p === "apple"
+            ? "Apple Intelligence"
+            : p === "apple_bridge"
+              ? "Apple Bridge"
+              : p === "openai_compatible"
+                ? "OpenAI-compatible"
+                : "Gemini";
 
         this.emitNeural({
           decisionId: neuralDecisionId,
@@ -4296,7 +4675,7 @@ export class Engine {
           confidence: null,
           expectedValue: null,
           integrityState: null,
-          message: `${requestedProvider === "apple" ? "Apple Intelligence" : "Gemini"} forecast requested for ${symbol}`,
+          message: `${providerDisplay(requestedProvider)} forecast requested for ${symbol}`,
         });
         sysRes = await this.callKairosSystemOne(state, questions);
         latencyMs = sysRes.latencyMs;
@@ -4310,7 +4689,12 @@ export class Engine {
         }
 
         actualProvider = sysRes.actualProvider || requestedProvider;
-        const actualStage: NeuralCoreStage = actualProvider === "apple" ? "AI_APPLE" : "AI_GEMINI";
+        const actualStage: NeuralCoreStage =
+          actualProvider === "apple" || actualProvider === "apple_bridge"
+            ? "AI_APPLE"
+            : actualProvider === "openai_compatible"
+              ? "AI_SECONDARY"
+              : "AI_GEMINI";
         const aiDirRaw: "LONG" | "SHORT" = origParsed.direction.p >= 0.5 ? "LONG" : "SHORT";
         const aiConfRaw = origParsed.direction.p >= 0.5 ? origParsed.direction.p : 1 - origParsed.direction.p;
 
@@ -4344,7 +4728,7 @@ export class Engine {
           confidence: aiConfRaw,
           expectedValue: null,
           integrityState: null,
-          message: `${actualProvider === "apple" ? "Apple Intelligence" : "Gemini"} returned ${aiDirRaw} (${(aiConfRaw * 100).toFixed(0)}%) in ${Math.round(sysRes.latencyMs || latencyMs || Date.now() - t0)} ms`,
+          message: `${providerDisplay(actualProvider)} returned ${aiDirRaw} (${(aiConfRaw * 100).toFixed(0)}%) in ${Math.round(sysRes.latencyMs || latencyMs || Date.now() - t0)} ms`,
           metadata: {
             model: sysRes.actualModel || this.kairos.model,
             fallback_occurred: Boolean(sysRes.fallbackOccurred),
@@ -4352,6 +4736,9 @@ export class Engine {
             attempts: sysRes.attempts || primaryAttempts || 1,
           },
         });
+        if (actualStage === providerStage) {
+          providerStageCompleted = true;
+        }
         this.emitNeural({
           decisionId: neuralDecisionId,
           timestamp: Date.now(),
@@ -4370,8 +4757,11 @@ export class Engine {
         });
       }
 
-      const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
-      const preEvS = origParsed.short_bracket?.probs ? bracketEv(origParsed.short_bracket.probs, meta.sl_bp, meta.tp_bp, meta.costs) : -99;
+      const costs = meta.costs;
+      const costsLong = meta.costs_long || costs;
+      const costsShort = meta.costs_short || costs;
+      const preEvL = origParsed.long_bracket?.probs ? bracketEv(origParsed.long_bracket.probs, meta.sl_bp, meta.tp_bp, costsLong) : -99;
+      const preEvS = origParsed.short_bracket?.probs ? bracketEv(origParsed.short_bracket.probs, meta.sl_bp, meta.tp_bp, costsShort) : -99;
       const nearActionable = Math.max(preEvL, preEvS) >= this.s.min_edge_r - 0.25;
       const budgetHealthy = this.budget.perHour > 0 ? this.budget.used() / this.budget.perHour < 0.75 : true;
 
@@ -4380,10 +4770,14 @@ export class Engine {
       let mirrorAgree: boolean | null = null;
       let mirParsedForProbe: Record<string, ParsedAnswer> | null = null;
       let totalAttempts = primaryAttempts;
-      if (consensusMode === "CONSENSUS_DISABLED" && this.s.symmetrize && (forceProbe || options.manual || nearActionable || budgetHealthy) && this.budget.take()) {
+      const isSingleProviderMode =
+        consensusMode === "CONSENSUS_DISABLED" || normalizeOperatingMode(consensusMode) === "SINGLE_PROVIDER";
+      const canSymmetrizeWithKairos =
+        actualProvider === "gemini" || actualProvider === "apple";
+      if (isSingleProviderMode && canSymmetrizeWithKairos && this.s.symmetrize && (forceProbe || options.manual || nearActionable || budgetHealthy) && this.budget.canTake()) {
         try {
           const mState = mirrorState(state);
-          const { raw: mRaw, attempts: mirAttempts } = await this.callKairosSystemOne(mState, questions);
+          const { raw: mRaw, attempts: mirAttempts } = await this.callKairosSystemOne(mState, questions, actualProvider);
           totalAttempts += mirAttempts;
           const { parsed: mParsed, issues: mIssues } = parseSystemOneResponse(mRaw, questions);
           if (mParsed.long_bracket?.probs && mParsed.short_bracket?.probs && mParsed.direction?.p != null) {
@@ -4401,17 +4795,16 @@ export class Engine {
         }
       }
 
-      const costs = meta.costs;
       const lbRaw = origParsed.long_bracket?.probs;
       const sbRaw = origParsed.short_bracket?.probs;
       const lbUsed = usedParsed.long_bracket?.probs;
       const sbUsed = usedParsed.short_bracket?.probs;
       const base = meta.base_rates;
 
-      const evLongRaw = lbRaw ? bracketEv(lbRaw, meta.sl_bp, meta.tp_bp, costs) : null;
-      const evShortRaw = sbRaw ? bracketEv(sbRaw, meta.sl_bp, meta.tp_bp, costs) : null;
-      const evLongBase = base?.long_bracket ? bracketEv(base.long_bracket, meta.sl_bp, meta.tp_bp, costs) : null;
-      const evShortBase = base?.short_bracket ? bracketEv(base.short_bracket, meta.sl_bp, meta.tp_bp, costs) : null;
+      const evLongRaw = lbRaw ? bracketEv(lbRaw, meta.sl_bp, meta.tp_bp, costsLong) : null;
+      const evShortRaw = sbRaw ? bracketEv(sbRaw, meta.sl_bp, meta.tp_bp, costsShort) : null;
+      const evLongBase = base?.long_bracket ? bracketEv(base.long_bracket, meta.sl_bp, meta.tp_bp, costsLong) : null;
+      const evShortBase = base?.short_bracket ? bracketEv(base.short_bracket, meta.sl_bp, meta.tp_bp, costsShort) : null;
 
       const pUpRaw = origParsed.direction?.p ?? 0.5;
       const pUpUsed = usedParsed.direction?.p ?? 0.5;
@@ -4427,11 +4820,13 @@ export class Engine {
         invalidCoherenceThreshold: this.s.integrity_invalid_threshold,
       };
       const forecastValidation = validateSevenQuestionForecast(usedParsed, integrityCfg);
+      const evLongCoherence = lbUsed ? bracketEv(lbUsed, meta.sl_bp, meta.tp_bp, costsLong) : evLongRaw;
+      const evShortCoherence = sbUsed ? bracketEv(sbUsed, meta.sl_bp, meta.tp_bp, costsShort) : evShortRaw;
       const coherenceResult = evaluateForecastCoherence({
         lbUsed,
         sbUsed,
-        evLongRaw,
-        evShortRaw,
+        evLongRaw: evLongCoherence,
+        evShortRaw: evShortCoherence,
         pUpUsed,
         pBigRaw,
         returnDistribution: usedParsed.return_distribution?.probs,
@@ -4528,11 +4923,11 @@ export class Engine {
         };
       };
 
-      // Phase 2 STEP 8: Net Expected Value (after calibration, using repaired cost model)
+      // Phase 2 STEP 8: Net Expected Value (after calibration, using directional cost model)
       const lbCal = blendBracket(lbUsed, base?.long_bracket);
       const sbCal = blendBracket(sbUsed, base?.short_bracket);
-      const evLong = lbCal ? bracketEv(lbCal, meta.sl_bp, meta.tp_bp, costs) : evLongRaw;
-      const evShort = sbCal ? bracketEv(sbCal, meta.sl_bp, meta.tp_bp, costs) : evShortRaw;
+      const evLong = lbCal ? bracketEv(lbCal, meta.sl_bp, meta.tp_bp, costsLong) : evLongRaw;
+      const evShort = sbCal ? bracketEv(sbCal, meta.sl_bp, meta.tp_bp, costsShort) : evShortRaw;
 
       const setupQ = usedParsed.setup_quality?.score ?? 0;
       const pUp = base?.direction_up != null ? wDir * pUpUsed + (1 - wDir) * base.direction_up : pUpUsed;
@@ -4548,6 +4943,7 @@ export class Engine {
       // Phase 2 STEP 9: Risk & Integrity Authorization -> Position Direction Selection
       const modelPreferred: "long" | "short" = (evLong ?? -99) >= (evShort ?? -99) ? "long" : "short";
       const netBestRaw = modelPreferred === "long" ? evLong : evShort;
+      const chosenCosts = modelPreferred === "long" ? costsLong : costsShort;
       this.emitNeural({
         decisionId: neuralDecisionId,
         timestamp: Date.now(),
@@ -4561,15 +4957,15 @@ export class Engine {
         confidence: null,
         expectedValue: netBestRaw != null ? roundTo(netBestRaw, 3) : null,
         integrityState: integrity.state,
-        message: `Quant EV: L ${evLong != null ? evLong.toFixed(2) : "—"}R / S ${evShort != null ? evShort.toFixed(2) : "—"}R · costs ${costs.target_bp ?? "—"}/${costs.stop_bp ?? "—"} bp`,
+        message: `Quant EV: L ${evLong != null ? evLong.toFixed(2) : "—"}R / S ${evShort != null ? evShort.toFixed(2) : "—"}R · costs ${chosenCosts.target_bp ?? "—"}/${chosenCosts.stop_bp ?? "—"} bp`,
         metadata: {
           ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
           ev_short_r: evShort != null ? roundTo(evShort, 3) : null,
           ev_long_raw_r: evLongRaw != null ? roundTo(evLongRaw, 3) : null,
           ev_short_raw_r: evShortRaw != null ? roundTo(evShortRaw, 3) : null,
-          target_bp: costs.target_bp ?? null,
-          stop_bp: costs.stop_bp ?? null,
-          time_bp: costs.time_bp ?? null,
+          target_bp: chosenCosts.target_bp ?? null,
+          stop_bp: chosenCosts.stop_bp ?? null,
+          time_bp: chosenCosts.time_bp ?? null,
           spread_bp: state.order_book?.spread_bp ?? null,
         },
       });
@@ -4616,6 +5012,60 @@ export class Engine {
         );
       }
       const strategyCheckSide: "long" | "short" = consensusSide ?? candidateSide;
+
+      // Second post-AI strategy compatibility and suitability evaluation using actual calibrated probabilities and EV.
+      // Keeps pre-AI strategy selection independent while validating the selected strategy against post-AI forecast metrics.
+      let postAiStratSelection: StrategySelectionResult | null = null;
+      if (stratSelection && stratSelection.selectedStrategyId && stratSelection.selectionStatus === "SELECTED") {
+        try {
+          const registryRecords = this.adaptiveStrategy.listStrategies();
+          postAiStratSelection = this.strategySelector.select({
+            symbol,
+            marketType: this.s.market_type || "futures",
+            timeframe: this.s.decision_tf,
+            regime: meta.regime_detail || meta.regime || "unknown",
+            marketState: state,
+            evLongR: evLong,
+            evShortR: evShort,
+            setupQuality: Math.max(0, Math.min(1, setupQ / 4)),
+            pUp: pUp,
+            proposedDirection: strategyCheckSide,
+            executionMode,
+            allowDegradedEntries: this.s.allow_degraded_strategy_entries,
+            maxDataAgeS: Math.max(this.s.signal_max_age_s || 60, 120),
+            records: registryRecords,
+            pinnedStrategyId: stratSelection.selectedStrategyId, // Pinned to pre-AI selected strategy — prevents silent strategy switching!
+          });
+        } catch (postErr: any) {
+          const errMsg = redactSecrets(String(postErr?.message || postErr)).slice(0, 180);
+          this.recordDiagnostic("model", "warn", `post-AI strategy check failed: ${errMsg}`, symbol);
+          postAiStratSelection = {
+            selectedStrategyId: stratSelection.selectedStrategyId,
+            selectedStrategyVersion: stratSelection.selectedStrategyVersion,
+            selectedStrategyName: stratSelection.selectedStrategyName,
+            selectedStrategyFamily: stratSelection.selectedStrategyFamily,
+            selectedConfigVersion: stratSelection.selectedConfigVersion,
+            selectedLifecycleState: stratSelection.selectedLifecycleState,
+            selectedDirectionalPreference: stratSelection.selectedDirectionalPreference,
+            selectedScore: null,
+            selectedExpectedValueR: null,
+            selectedRiskScale: null,
+            selectionStatus: "BLOCKED",
+            marketRegime: stratSelection.marketRegime,
+            rawRegime: stratSelection.rawRegime,
+            registeredCount: stratSelection.registeredCount,
+            eligibleCount: 0,
+            candidates: [],
+            reasons: [`post-AI evaluation error: ${errMsg}`],
+            evaluatedAt: Date.now(),
+          };
+        }
+      }
+
+      if (postAiStratSelection && postAiStratSelection.selectionStatus !== "SELECTED") {
+        safetyReasons.push(`post-AI strategy evaluation failed: ${postAiStratSelection.reasons[0] || postAiStratSelection.selectionStatus}`);
+      }
+
       if (stratSelection) {
         const evDirCompat =
           stratSelection.selectionStatus === "SELECTED"
@@ -4694,6 +5144,12 @@ export class Engine {
             strategy_selection_ts: stratSelection.evaluatedAt,
             selected_score: stratSelection.selectedScore,
             selected_expected_value_r: stratSelection.selectedExpectedValueR,
+            post_ai_evaluation: postAiStratSelection ? {
+              selection_status: postAiStratSelection.selectionStatus,
+              selected_score: postAiStratSelection.selectedScore,
+              selected_expected_value_r: postAiStratSelection.selectedExpectedValueR,
+              reasons: postAiStratSelection.reasons,
+            } : null,
             reasons: strategyStageOk ? stratSelection.reasons : [...stratSelection.reasons, dirCompat.reason],
             candidates: stratSelection.candidates.slice(0, 10),
           },
@@ -4912,6 +5368,15 @@ export class Engine {
           strategy_candidates: activeStrategyCandidates,
           strategy_selection_ts: activeStrategyEvaluatedAt,
           strategy_evaluated_at: activeStrategyEvaluatedAt,
+          strategy_post_ai_evaluation: postAiStratSelection
+            ? {
+                selection_status: postAiStratSelection.selectionStatus,
+                selected_score: postAiStratSelection.selectedScore,
+                selected_expected_value_r: postAiStratSelection.selectedExpectedValueR,
+                proposed_direction: strategyCheckSide,
+                reasons: postAiStratSelection.reasons,
+              }
+            : null,
           snapshot_id: snapshotId,
           consensus_id: consensusId,
           consensus_mode: consensusMode,
@@ -4997,6 +5462,25 @@ export class Engine {
         };
         this.lastConsensusBySymbol.set(symbol, cRow);
         recordConsensusDb(cRow);
+      }
+
+      if (!this.s.symbols.includes(symbol) || !this.store.state[symbol]) {
+        this.emitNeural({
+          decisionId: neuralDecisionId,
+          timestamp: Date.now(),
+          symbol,
+          stage: "FINAL_DECISION",
+          eventType: "cancelled",
+          status: "rejected",
+          durationMs: Date.now() - ncStartTs,
+          provider: sysRes.actualProvider || requestedProvider,
+          direction: "FLAT",
+          confidence: null,
+          expectedValue: null,
+          integrityState: integrity.state,
+          message: `${symbol} removed from active universe during analysis`,
+        });
+        return null;
       }
 
       this.decisions.unshift(rec);
@@ -5086,6 +5570,9 @@ export class Engine {
 
       return rec;
     } catch (err: any) {
+      if (!this.s.symbols.includes(symbol) || !this.store.state[symbol]) {
+        return null;
+      }
       const msg = redactSecrets(String(err?.message || err));
       this.last_decision_error = msg;
       this.recordDiagnostic("model", "error", `${symbol}: ${msg}`, symbol);
@@ -5116,21 +5603,23 @@ export class Engine {
       this.decisions.unshift(errRec);
       if (this.decisions.length > 2000) this.decisions.pop();
       this.decisionNeuralIds.set(errRec.id, neuralDecisionId);
-      this.emitNeural({
-        decisionId: neuralDecisionId,
-        timestamp: Date.now(),
-        symbol,
-        stage: providerStage,
-        eventType: "failed",
-        status: "failed",
-        durationMs: Date.now() - ncStartTs,
-        provider: requestedProvider,
-        direction: null,
-        confidence: null,
-        expectedValue: null,
-        integrityState: null,
-        message: msg,
-      });
+      if (!providerStageCompleted) {
+        this.emitNeural({
+          decisionId: neuralDecisionId,
+          timestamp: Date.now(),
+          symbol,
+          stage: providerStage,
+          eventType: "failed",
+          status: "failed",
+          durationMs: Date.now() - ncStartTs,
+          provider: requestedProvider,
+          direction: null,
+          confidence: null,
+          expectedValue: null,
+          integrityState: null,
+          message: msg,
+        });
+      }
       this.emitNeural({
         decisionId: neuralDecisionId,
         timestamp: Date.now(),
@@ -5180,7 +5669,7 @@ export class Engine {
 
     if (existingMirror) {
       pushProbe("mirror", existingMirror, parent.latency_ms);
-    } else if (this.budget.take()) {
+    } else if (this.budget.canTake()) {
       try {
         const mState = mirrorState(state);
         const { raw, latencyMs } = await this.callKairosSystemOne(mState, questions);
@@ -5191,7 +5680,7 @@ export class Engine {
       }
     }
 
-    if (this.budget.take()) {
+    if (this.budget.canTake()) {
       try {
         const { raw, latencyMs } = await this.callKairosSystemOne(state, questions);
         const { parsed } = parseSystemOneResponse(raw, questions);
@@ -5205,23 +5694,34 @@ export class Engine {
   private async callKairosSystemOne(
     state: Record<string, any>,
     questions: Record<string, any>,
+    providerOverride?: string,
   ): Promise<SystemOneResult> {
     const limit = Math.max(1, this.s.kairos_concurrency || 2);
     if (this.kairosActive >= limit) {
       await new Promise<void>((resolve) => this.kairosWaiters.push(resolve));
+    } else {
+      this.kairosActive++;
     }
-    this.kairosActive++;
     try {
-      const res = await this.kairos.systemOne(state, questions, undefined, {
+      if (!this.budget.take()) {
+        throw new Error(`hourly model budget (${this.budget.perHour}/h) reached`);
+      }
+      const res = await this.kairos.systemOne(state, questions, providerOverride, {
         onAttempt: () => {
-          this.budget.take();
+          if (!this.budget.take()) {
+            throw new Error(`hourly model budget (${this.budget.perHour}/h) reached`);
+          }
         },
       });
       return res;
     } finally {
-      this.kairosActive = Math.max(0, this.kairosActive - 1);
       const next = this.kairosWaiters.shift();
-      if (next) next();
+      if (next) {
+        // Transfer the active slot directly so no concurrent arrival can overshoot limit.
+        next();
+      } else {
+        this.kairosActive = Math.max(0, this.kairosActive - 1);
+      }
     }
   }
 
@@ -5603,16 +6103,21 @@ export class Engine {
     }
 
     // Verified 0 remaining exposure on exchange
+    const emIncludeIds = [closeRes?.order?.order_id, tr.sl_order_id, tr.sl_spawned_order_id, tr.tp_order_id, tr.tp_spawned_order_id, ...(tr.exit_order_ids || [])].filter((id): id is string => Boolean(id));
     const closedRows = typeof this.privateClient.getClosedPnl === "function"
-      ? await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => [])
+      ? await this.privateClient.getClosedPnl(tr.symbol, 20, emIncludeIds.length ? { includeOrderIds: emIncludeIds } : undefined).catch(() => [])
       : [];
+    const recordedPartialIds = new Set(
+      (tr.partial_closes || []).map((p) => String(p?.order_id || "")).filter(Boolean)
+    );
     const row =
       closedRows.find((r: any) => closeRes?.order?.order_id && r.order_id === closeRes.order.order_id) ||
       closedRows.find(
         (r: any) =>
           String(r.symbol || "").toUpperCase() === tr.symbol &&
           this.positionSideCompatible(tr, r) &&
-          r.updated_ms >= tr.opened_ts * 1000 - 15_000
+          r.updated_ms >= tr.opened_ts * 1000 - 15_000 &&
+          (!r.order_id || !recordedPartialIds.has(String(r.order_id)))
       );
     const exitPx =
       (closeRes?.order?.avg_price && closeRes.order.avg_price > 0 ? closeRes.order.avg_price : 0) ||
@@ -5631,21 +6136,22 @@ export class Engine {
     tr.closed_ts = Date.now() / 1000;
     tr.close_reason = "unverified_protection";
     tr.emergency_closed = true;
-    tr.close_error = null;
+    tr.close_error = row ? null : "No closed PnL row found after emergency exit; accounting unverified";
     tr.exit_price = exitPx;
     const finalGross = row ? Number(row.closed_pnl || 0) : Number(closeRes?.prevPosition?.unrealised_pnl || 0);
     tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
     tr.pnl_usdt = tr.gross_pnl_usdt;
     tr.realized_pnl = tr.gross_pnl_usdt;
+    const entryFee = Number(tr.entry_fee ?? Math.max(0, (tr.fees ?? 0) - partialComm)) || 0;
     const totalFees = row
-      ? roundTo((tr.entry_fee ?? tr.fees ?? 0) + partialComm + (row.close_fee || 0), 4)
-      : roundTo((tr.entry_fee ?? tr.fees ?? 0) + partialComm + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
+      ? roundTo(entryFee + partialComm + (row.close_fee || 0), 4)
+      : roundTo(entryFee + partialComm + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
     tr.fees = totalFees;
     tr.commissions_usdt = totalFees;
     const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
     syncTradeFinancialFields(tr, fMap.has(tr.id) ? fMap.get(tr.id)! : null);
     tr.exit_fills = row?.fill_count || 1;
-    tr.reconciled = true;
+    tr.reconciled = Boolean(row);
     this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
     this.refreshStrategyEvaluations(true);
     this.validationEpoch++;
@@ -5866,17 +6372,28 @@ export class Engine {
 
       const positionSide = this.sideToPositionSide(dec.action, dualSide);
 
-      // Mode-aware conflict guard: in Hedge Mode allow simultaneous LONG + SHORT, only block same-side duplicate
+      // Mode-aware conflict guard backed by positionIntelligence
       const matchingSymPositions = positions.filter((p: any) => p.symbol === dec.symbol);
-      const hasPosConflict = dualSide
-        ? matchingSymPositions.some((p: any) => p.side === dec.action)
-        : matchingSymPositions.length > 0;
-      if (hasPosConflict) {
-        const oppositePos = !dualSide ? matchingSymPositions.find((p: any) => p.side !== dec.action) : null;
-        if (oppositePos) {
+      const marketMode = this.s.market_type === "spot" ? "spot" : dualSide ? "futures_hedge" : "futures_one_way";
+      const existingPosForCheck = dualSide
+        ? matchingSymPositions.find((p: any) => p.side === dec.action)
+        : matchingSymPositions[0];
+      const unifiedAction = legacyActionToUnifiedAction(
+        dec.action,
+        existingPosForCheck ? (existingPosForCheck.side as "long" | "short") : null
+      );
+      const intent = resolvePositionIntent({
+        action: unifiedAction,
+        marketMode,
+        currentSide: existingPosForCheck ? (existingPosForCheck.side as "long" | "short") : null,
+        currentQty: Number(existingPosForCheck?.size || 0),
+        targetSide: dec.action,
+      });
+      if (!intent.allowed || !intent.executionIntent.placeOrder) {
+        if (intent.executionIntent.requireTwoStepReverse && existingPosForCheck) {
           rejectSignal(
             "gate_skip",
-            `One-Way mode has active ${String(oppositePos.side).toUpperCase()} position; opposite ${dec.action.toUpperCase()} signal skipped`
+            `One-Way mode has active ${String(existingPosForCheck.side).toUpperCase()} position; opposite ${dec.action.toUpperCase()} signal skipped`
           );
         }
         return;
@@ -6099,7 +6616,7 @@ export class Engine {
         this.s,
         wallet.equity
       );
-      if (!preRisk.allowed && !dec.decision_json.exploration) {
+      if (!preRisk.allowed) {
         rejectSignal("gate_skip", preRisk.reason || "correlated portfolio risk limit reached");
         return;
       }
@@ -6136,7 +6653,7 @@ export class Engine {
         .reduce((a, t) => a + (t.risk_usd || 0), 0);
       const maxOpenRiskUsd = (wallet.equity * this.s.max_open_risk_pct) / 100;
       const riskUsd = (wallet.equity * riskPct) / 100;
-      if (openRiskUsd + riskUsd > maxOpenRiskUsd) {
+      if (openRiskUsd >= maxOpenRiskUsd) {
         rejectSignal("gate_skip", `open risk cap (${this.s.max_open_risk_pct}%) reached`);
         return;
       }
@@ -6153,9 +6670,9 @@ export class Engine {
         wallet.equity * effectiveLeverage,
         bracketInfo?.notionalCap && bracketInfo.notionalCap > 0 ? bracketInfo.notionalCap : Infinity
       );
-      const feeRateEst = ((this.s.entry_mode === "maker" ? this.s.maker_fee_bp : this.s.taker_fee_bp) + this.s.taker_fee_bp) / 10000;
-      const maxMarginNotional = Math.max(0, wallet.available) / (1 / effectiveLeverage + feeRateEst);
-      const maxNotional = Math.min(this.s.max_notional_usdt, maxLevNotional, remainingSymbolRoom, maxMarginNotional);
+      let feeRateEst = ((this.s.entry_mode === "maker" ? this.s.maker_fee_bp : this.s.taker_fee_bp) + this.s.taker_fee_bp) / 10000;
+      let maxMarginNotional = Math.max(0, wallet.available) / (1 / effectiveLeverage + feeRateEst);
+      let maxNotional = Math.min(this.s.max_notional_usdt, maxLevNotional, remainingSymbolRoom, maxMarginNotional);
 
       if (maxNotional < filters.minNotional) {
         const why =
@@ -6169,6 +6686,11 @@ export class Engine {
       }
 
       let notional = Math.min(maxNotional, riskUsd / Math.max(0.0005, slFrac));
+      const clampedRiskUsd = notional * slFrac;
+      if (openRiskUsd + clampedRiskUsd > maxOpenRiskUsd + 1e-6) {
+        rejectSignal("gate_skip", `open risk cap (${this.s.max_open_risk_pct}%) reached`);
+        return;
+      }
       if (notional < filters.minNotional) {
         if (filters.minNotional <= maxNotional && openRiskUsd + filters.minNotional * slFrac <= maxOpenRiskUsd) {
           notional = filters.minNotional;
@@ -6234,57 +6756,67 @@ export class Engine {
         bboSpreadBpVal = mid > 0 ? roundTo(((bboEff.ask1 - bboEff.bid1) / mid) * 10000, 3) : null;
       }
 
-      const stepStr = useMaker ? filters.qtyStep : filters.marketQtyStep;
-      const minQ = useMaker ? filters.minQty : filters.marketMinQty;
-      const maxQ = useMaker ? filters.maxQty : filters.marketMaxQty;
+      const sizeAndValidateOrder = (
+        isMakerMode: boolean,
+        refPx: number,
+        feeRate: number,
+        capNotional: number
+      ): { qtyStr: string; qty: number } | null => {
+        const stepStr = isMakerMode ? filters.qtyStep : filters.marketQtyStep;
+        const minQ = isMakerMode ? filters.minQty : filters.marketMinQty;
+        const maxQ = isMakerMode ? filters.maxQty : filters.marketMaxQty;
+        if (!Number.isFinite(refPx) || refPx <= 0) {
+          rejectSignal("gate_skip", `invalid entry reference price (${refPx})`);
+          return null;
+        }
+        const maxQtyAllowed = Math.min(maxQ, capNotional / refPx);
+        const rawQty = Math.min(maxQtyAllowed, notional / refPx);
+        let nextQtyStr = formatStep(rawQty, stepStr, "floor");
+        let nextQty = Number(nextQtyStr);
+        if (!Number.isFinite(nextQty) || nextQty < minQ) {
+          const minQNotional = minQ * refPx;
+          if (
+            minQ <= maxQ &&
+            minQNotional <= capNotional + 1e-6 &&
+            minQNotional >= filters.minNotional &&
+            openRiskUsd + minQNotional * slFrac <= maxOpenRiskUsd
+          ) {
+            nextQtyStr = formatStep(minQ, stepStr, "nearest");
+            nextQty = Number(nextQtyStr);
+          } else {
+            rejectSignal("gate_skip", `rounded qty ${nextQtyStr} < minQty ${minQ} within risk/margin limits`);
+            return null;
+          }
+        }
+
+        const actualNotional = nextQty * refPx;
+        if (actualNotional < filters.minNotional - 1e-6) {
+          rejectSignal("gate_skip", `actual notional ${actualNotional.toFixed(2)} < minNotional ${filters.minNotional}`);
+          return null;
+        }
+        if (this.s.max_symbol_exposure_usdt > 0 && currentSymNotional + actualNotional > this.s.max_symbol_exposure_usdt + 1e-6) {
+          rejectSignal("gate_skip", `symbol exposure ${roundTo(currentSymNotional + actualNotional, 2)} > max ${this.s.max_symbol_exposure_usdt}`);
+          return null;
+        }
+        const requiredInitialMargin = actualNotional / effectiveLeverage;
+        const estFeeBuffer = actualNotional * feeRate;
+        if (wallet.available < requiredInitialMargin + estFeeBuffer) {
+          rejectSignal(
+            "gate_skip",
+            `insufficient available margin (${roundTo(wallet.available, 2)} < required ${roundTo(requiredInitialMargin + estFeeBuffer, 2)} USDT)`
+          );
+          return null;
+        }
+        return { qtyStr: nextQtyStr, qty: nextQty };
+      };
+
       const livePxFresh = Number(st?.testnet_ticker?.lastPrice || st?.ticker?.lastPrice || (bboEff.bid1 && bboEff.ask1 ? (bboEff.bid1 + bboEff.ask1) / 2 : 0) || livePx || 0);
-      const entryRefPx = useMaker
+      let entryRefPx = useMaker
         ? roundStep(dec.action === "long" ? bboEff.bid1 : bboEff.ask1, filters.tickSize, "nearest")
         : (livePxFresh > 0 ? livePxFresh : dec.price);
-      if (!Number.isFinite(entryRefPx) || entryRefPx <= 0) {
-        rejectSignal("gate_skip", `invalid entry reference price (${entryRefPx})`);
-        return;
-      }
-
-      // Floor to precision step without silently exceeding maxNotional or available margin!
-      const maxQtyAllowed = Math.min(maxQ, maxNotional / entryRefPx);
-      const rawQty = Math.min(maxQtyAllowed, notional / entryRefPx);
-      let qtyStr = formatStep(rawQty, stepStr, "floor");
-      let qty = Number(qtyStr);
-      if (!Number.isFinite(qty) || qty < minQ) {
-        const minQNotional = minQ * entryRefPx;
-        if (
-          minQ <= maxQ &&
-          minQNotional <= maxNotional + 1e-6 &&
-          minQNotional >= filters.minNotional &&
-          openRiskUsd + minQNotional * slFrac <= maxOpenRiskUsd
-        ) {
-          qtyStr = formatStep(minQ, stepStr, "nearest");
-          qty = Number(qtyStr);
-        } else {
-          rejectSignal("gate_skip", `rounded qty ${qtyStr} < minQty ${minQ} within risk/margin limits`);
-          return;
-        }
-      }
-
-      const actualNotional = qty * entryRefPx;
-      if (actualNotional < filters.minNotional - 1e-6) {
-        rejectSignal("gate_skip", `actual notional ${actualNotional.toFixed(2)} < minNotional ${filters.minNotional}`);
-        return;
-      }
-      if (this.s.max_symbol_exposure_usdt > 0 && currentSymNotional + actualNotional > this.s.max_symbol_exposure_usdt + 1e-6) {
-        rejectSignal("gate_skip", `symbol exposure ${roundTo(currentSymNotional + actualNotional, 2)} > max ${this.s.max_symbol_exposure_usdt}`);
-        return;
-      }
-      const requiredInitialMargin = actualNotional / effectiveLeverage;
-      const estFeeBuffer = actualNotional * feeRateEst;
-      if (wallet.available < requiredInitialMargin + estFeeBuffer) {
-        rejectSignal(
-          "gate_skip",
-          `insufficient available margin (${roundTo(wallet.available, 2)} < required ${roundTo(requiredInitialMargin + estFeeBuffer, 2)} USDT)`
-        );
-        return;
-      }
+      const initialSized = sizeAndValidateOrder(useMaker, entryRefPx, feeRateEst, maxNotional);
+      if (!initialSized) return;
+      let { qtyStr, qty } = initialSized;
 
       await this.privateClient.setLeverage(dec.symbol, effectiveLeverage);
 
@@ -6314,6 +6846,21 @@ export class Engine {
             actualExecutionMode = "maker_fallback_taker";
             fallbackOccurred = true;
             fallbackReason = `post_leverage_${postCheck.reason}: ${postCheck.detail}`;
+            const livePxPost = Number(
+              st?.testnet_ticker?.lastPrice ||
+              st?.ticker?.lastPrice ||
+              (bboPostLev.bid1 && bboPostLev.ask1 ? (bboPostLev.bid1 + bboPostLev.ask1) / 2 : 0) ||
+              livePxFresh ||
+              0
+            );
+            entryRefPx = livePxPost > 0 ? livePxPost : dec.price;
+            feeRateEst = (this.s.taker_fee_bp + this.s.taker_fee_bp) / 10000;
+            maxMarginNotional = Math.max(0, wallet.available) / (1 / effectiveLeverage + feeRateEst);
+            maxNotional = Math.min(this.s.max_notional_usdt, maxLevNotional, remainingSymbolRoom, maxMarginNotional);
+            const fallbackSized = sizeAndValidateOrder(false, entryRefPx, feeRateEst, maxNotional);
+            if (!fallbackSized) return;
+            qtyStr = fallbackSized.qtyStr;
+            qty = fallbackSized.qty;
           }
         }
       }
@@ -6402,6 +6949,9 @@ export class Engine {
         strategy_selection_reasons: Array.isArray(dec.decision_json?.strategy_reasons) ? dec.decision_json.strategy_reasons : null,
         strategy_risk_scale: strategyRiskScale,
         estimated_commission_usdt: roundTo(qty * (limitPrice ?? dec.price) * feeRateEst, 6),
+        decision_tf: dec.decision_tf ?? null,
+        model_provider: dec.model_provider ?? null,
+        qset_version: dec.qset_version ?? null,
         r_multiple: null,
         r_mult: null,
         close_reason: null,
@@ -6463,7 +7013,7 @@ export class Engine {
           this.submittingTrades.delete(provisionalTr.id);
           this.recordDiagnostic("order", "warn", `Maker GTX rejected immediately for ${dec.symbol}; attempting IOC fallback`, dec.symbol);
           const fbOk = await this.attemptMakerFallbackTaker(provisionalTr, filters, startKillEpoch, "maker_postonly_reject");
-          if (!fbOk) {
+          if (!fbOk && provisionalTr.order_state !== "uncertain") {
             await this.syncAccount();
           }
           return;
@@ -6479,7 +7029,7 @@ export class Engine {
         if (useMaker && this.s.maker_fallback_taker) {
           this.recordDiagnostic("order", "warn", `Maker ${orderRes.status} for ${dec.symbol} (${clientOrderId}); attempting IOC fallback`, dec.symbol);
           const fbOk = await this.attemptMakerFallbackTaker(provisionalTr, filters, startKillEpoch, `maker_${orderRes.status.toLowerCase()}`);
-          if (!fbOk) {
+          if (!fbOk && provisionalTr.order_state !== "uncertain") {
             await this.syncAccount();
           }
           return;
@@ -6550,6 +7100,7 @@ export class Engine {
       tr.qty = resolvedQty;
       tr.notional = resolvedQty * fillRef;
       tr.risk_usd = roundTo((resolvedQty > 0 ? resolvedQty : qty) * Math.abs(fillRef - effSlPrice), 4);
+      if (!tr.partial_closes?.length && !tr.partial_realized_pnl_usdt) tr.initial_risk_usd = tr.risk_usd;
       tr.horizon_ts = filledAtSec + dec.horizon_min * 60;
       if (tr.ws_entry_fee == null && (hasImmediateFill || !isResting)) {
         const feeQty = orderRes.executed_qty > 0 ? orderRes.executed_qty : resolvedQty;
@@ -6739,13 +7290,25 @@ export class Engine {
           if (cancelRes && isTerminal(cancelRes.status)) cancelConfirmed = true;
         }
       }
-      // Verify cancellation actually landed; never assume a failed cancel succeeded.
+      // Verify cancellation actually landed; never assume a failed cancel or lookup error succeeded.
+      let lookedUpOrd: Awaited<ReturnType<BinancePrivateClient["getOrder"]>> = null;
+      let orderLookupFailed = false;
       if (!cancelConfirmed && tr.order_id && typeof this.privateClient.getOrder === "function") {
-        const ord = await this.privateClient.getOrder(tr.symbol, { orderId: tr.order_id }).catch(() => null);
-        if (!ord) cancelConfirmed = true; // not found => terminal/cancelled
-        else if (isTerminal(ord.status)) cancelConfirmed = true;
+        try {
+          lookedUpOrd = await this.privateClient.getOrder(tr.symbol, { orderId: tr.order_id });
+          if (!lookedUpOrd) cancelConfirmed = true; // exchange explicitly returned not found (-2013)
+          else if (isTerminal(lookedUpOrd.status)) cancelConfirmed = true;
+        } catch (lookupErr: any) {
+          orderLookupFailed = true;
+          this.recordDiagnostic(
+            "order",
+            "warn",
+            `Maker order lookup failed for ${tr.symbol} (${tr.order_id}): ${redactSecrets(String(lookupErr?.message || lookupErr))}`,
+            tr.symbol
+          );
+        }
       }
-      if (!cancelConfirmed && typeof this.privateClient.getOpenOrders === "function") {
+      if (!cancelConfirmed && !orderLookupFailed && typeof this.privateClient.getOpenOrders === "function") {
         try {
           const open = await this.privateClient.getOpenOrders(tr.symbol);
           if (!open.some((o: any) => String(o.order_id) === String(tr.order_id) || String(o.client_order_id) === String(tr.client_order_id))) {
@@ -6758,7 +7321,7 @@ export class Engine {
 
       const positions = await this.privateClient.getPositions(true);
       const livePos = positions.find((p: any) => this.matchesTradePosition(tr, p));
-      const knownFillQty = Math.max(livePos?.size || 0, cancelRes?.executed_qty || 0, tr.qty || 0);
+      const knownFillQty = Math.max(livePos?.size || 0, cancelRes?.executed_qty || 0, lookedUpOrd?.executed_qty || 0, tr.qty || 0);
 
       if (livePos && livePos.size > 0) {
         tr.status = "open";
@@ -6772,6 +7335,7 @@ export class Engine {
         tr.entry_price = livePos.entry_price || (cancelRes?.avg_price && cancelRes.avg_price > 0 ? cancelRes.avg_price : tr.entry_price);
         tr.notional = tr.qty * (tr.entry_price || tr.decision_price);
         tr.risk_usd = tr.sl_price && tr.entry_price ? roundTo(tr.qty * Math.abs(tr.entry_price - tr.sl_price), 4) : tr.risk_usd;
+        if (!tr.partial_closes?.length && !tr.partial_realized_pnl_usdt) tr.initial_risk_usd = tr.risk_usd;
         if (tr.ws_entry_fee == null && !tr.fees) {
           tr.fees = roundTo(tr.notional * (this.s.maker_fee_bp / 10000), 4);
         }
@@ -6875,20 +7439,61 @@ export class Engine {
         tr.reconciled = true;
         return false;
       }
-      const fbRes = await this.privateClient.placeOrder(
-        {
-          symbol: tr.symbol,
-          side: tr.side === "long" ? "Buy" : "Sell",
-          qty: String(tr.requested_qty),
-          orderType: "Limit",
-          price: String(capPx),
-          timeInForce: "IOC",
-          positionSide: tr.position_side,
-          refPrice: capPx,
-          clientOrderId: generateClientOrderId(`cb_fb${tr.decision_id || tr.id}`),
-        },
-        filters
-      );
+      const fbClientOrderId = generateClientOrderId(`cb_fb${tr.decision_id || tr.id}`);
+      tr.client_order_id = fbClientOrderId;
+      tr.order_state = "submitting";
+      this.scheduleSave(true);
+
+      let fbRes: Awaited<ReturnType<BinancePrivateClient["placeOrder"]>>;
+      this.submittingTrades.add(tr.id);
+      try {
+        fbRes = await this.privateClient.placeOrder(
+          {
+            symbol: tr.symbol,
+            side: tr.side === "long" ? "Buy" : "Sell",
+            qty: String(tr.requested_qty),
+            orderType: "Limit",
+            price: String(capPx),
+            timeInForce: "IOC",
+            positionSide: tr.position_side,
+            refPrice: capPx,
+            clientOrderId: fbClientOrderId,
+          },
+          filters
+        );
+      } catch (fbErr: any) {
+        const isUncertain = Boolean(fbErr?.uncertain || (fbErr instanceof BinanceError && fbErr.retryable));
+        const msg = redactSecrets(String(fbErr?.message || fbErr));
+        if (isUncertain) {
+          tr.status = "opening";
+          tr.order_state = "uncertain";
+          tr.reconciled = false;
+          tr.fallback_occurred = true;
+          tr.fallback_reason = missReason;
+          this.scheduleSave(true);
+          this.emit("trade", tr);
+          this.haltTrading(
+            `Uncertain IOC fallback order submission for ${tr.symbol} (${fbClientOrderId}): ${msg}`,
+            "order",
+            tr.symbol
+          );
+          return false;
+        }
+        this.recordDiagnostic("order", "warn", `IOC fallback failed for ${tr.symbol} (${fbClientOrderId}): ${msg}`, tr.symbol);
+        tr.status = "unfilled";
+        tr.order_state = "rejected";
+        tr.closed_ts = Date.now() / 1000;
+        tr.close_reason = missReason;
+        tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
+        tr.qty = 0;
+        tr.fees = 0;
+        tr.reconciled = true;
+        this.emit("trade", tr);
+        this.scheduleSave(true);
+        return false;
+      } finally {
+        this.submittingTrades.delete(tr.id);
+      }
       const afterPos = (await this.privateClient.getPositions(true)).find((p: any) =>
         this.matchesTradePosition(tr, p)
       );
@@ -6928,6 +7533,7 @@ export class Engine {
         }
 
         tr.risk_usd = tr.sl_price ? roundTo(tr.qty * Math.abs(fillPx - tr.sl_price), 4) : tr.risk_usd;
+        if (!tr.partial_closes?.length && !tr.partial_realized_pnl_usdt) tr.initial_risk_usd = tr.risk_usd;
         if (tr.ws_entry_fee == null) {
           tr.fees = roundTo(tr.notional * (this.s.taker_fee_bp / 10000), 4);
         }
@@ -6936,13 +7542,9 @@ export class Engine {
         tr.entry_fee = tr.fees;
         tr.reconciled = true;
         if (this.killEpoch !== startKillEpoch) {
-          tr.status = "unfilled";
-          tr.order_state = "cancelled";
-          tr.closed_ts = Date.now() / 1000;
-          tr.close_reason = "kill_switch";
-          tr.qty = 0;
-          tr.reconciled = true;
-          return false;
+          this.recordDiagnostic("order", "critical", `Kill switch activated during IOC fallback fill on ${tr.symbol} (${tr.side}); closing exposed position`, tr.symbol);
+          await this.emergencyCloseExposedPosition(tr, "kill_switch", filters);
+          return true;
         }
         this.protectionInFlight.add(tr.id);
         try {
@@ -6969,6 +7571,22 @@ export class Engine {
         } finally {
           this.protectionInFlight.delete(tr.id);
         }
+        await this.authorizePostFillRisk(tr, filters);
+        recordExecutionAuditDb({
+          ts: Date.now() / 1000,
+          symbol: tr.symbol,
+          trade_id: tr.id,
+          client_order_id: tr.client_order_id ?? null,
+          requested_mode: tr.requested_execution_mode ?? "maker",
+          actual_mode: tr.actual_execution_mode ?? "maker_fallback_taker",
+          fallback_occurred: true,
+          fallback_reason: tr.fallback_reason ?? missReason,
+          bbo_age_s: tr.bbo_age_s ?? null,
+          bbo_spread_bp: tr.bbo_spread_bp ?? null,
+          authorized_risk_usd: tr.authorized_risk_usd ?? null,
+          actual_risk_usd: tr.risk_usd,
+          status: tr.risk_breach ? "filled_risk_breach" : "filled",
+        });
         this.validationEpoch++;
         this.emit("trade", tr);
         this.emit("event", this.recordEvent("trade", "maker_fallback", `Maker ${missReason === "maker_timeout" ? "timeout" : "reject"} → IOC filled ${tr.symbol} (${tr.qty}) @ ${fillPx}`, tr.symbol));
@@ -7150,15 +7768,21 @@ export class Engine {
           await this.privateClient.cancelOrder(tr.symbol, o.order_id).catch(() => null);
         }
       }
-      const closedRows = await this.privateClient.getClosedPnl(tr.symbol, 20).catch(() => []);
+      const closedRows = await this.privateClient
+        .getClosedPnl(tr.symbol, 20, exitOrderIds.length ? { includeOrderIds: exitOrderIds } : undefined)
+        .catch(() => []);
       // Match the exit by order id first; time + side compatibility is fallback.
       // A managed chase can close through several orders, so merge every row that
       // belongs to this exit instead of crediting only the first one.
+      const recordedPartialIds = new Set((tr.partial_closes || []).map((p) => p.order_id).filter(Boolean));
       const exactRows = closedRows.filter((r: any) => exitOrderIds.includes(String(r.order_id)));
       const row =
         (exactRows.length ? this.mergeClosedRows(exactRows) : null) ||
         closedRows.find(
-          (r: any) => this.positionSideCompatible(tr, r) && r.updated_ms >= tr.opened_ts * 1000 - 15_000
+          (r: any) =>
+            this.positionSideCompatible(tr, r) &&
+            r.updated_ms >= tr.opened_ts * 1000 - 15_000 &&
+            (!r.order_id || !recordedPartialIds.has(String(r.order_id)))
         );
 
       const exitPx = row?.exit_price || Number(this.store.state[tr.symbol]?.ticker?.lastPrice || pos.mark_price);
@@ -7168,11 +7792,11 @@ export class Engine {
       tr.status = "closed";
       tr.closed_ts = Date.now() / 1000;
       tr.close_reason = reason;
-      tr.close_error = null;
+      tr.close_error = row ? null : "No closed PnL row found after managed exit; accounting unverified";
       tr.exit_price = exitPx;
       tr.exit_order_ids = exitOrderIds.slice();
       tr.exit_fills = fills || row?.fill_count || 1;
-      tr.reconciled = true;
+      tr.reconciled = Boolean(row);
       if (refExit > 0) {
         tr.exit_slip_bp = roundTo(((tr.side === "long" ? refExit - exitPx : exitPx - refExit) / refExit) * 10000, 2);
       }
@@ -7180,9 +7804,10 @@ export class Engine {
       tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
       tr.pnl_usdt = tr.gross_pnl_usdt;
       tr.realized_pnl = tr.gross_pnl_usdt;
+      const entryFee = Number(tr.entry_fee ?? Math.max(0, (tr.fees ?? 0) - partialComm)) || 0;
       const totalFees = row
-        ? roundTo((tr.entry_fee ?? 0) + partialComm + (row.close_fee || 0), 4)
-        : roundTo((tr.entry_fee ?? tr.fees) + partialComm + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+        ? roundTo(entryFee + partialComm + (row.close_fee || 0), 4)
+        : roundTo(entryFee + partialComm + tr.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
       tr.fees = totalFees;
       tr.commissions_usdt = totalFees;
       const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
@@ -7316,50 +7941,80 @@ export class Engine {
         return false;
       }
 
-      const closedRows = await this.privateClient.getClosedPnl(upper, 20).catch(() => []);
+      const matchedTrades = this.trades.filter((t) => matchesTargetTrade(t));
+      const earliestOpenedMs = matchedTrades.length
+        ? Math.min(...matchedTrades.map((t) => Number(t.opened_ts || 0) * 1000))
+        : 0;
+      const closeIncludeIds = [
+        res.order?.order_id,
+        ...matchedTrades.flatMap((t) => [t.sl_order_id, t.sl_spawned_order_id, t.tp_order_id, t.tp_spawned_order_id, ...(t.exit_order_ids || [])]),
+      ].filter((id): id is string => Boolean(id));
+      const closedRows = await this.privateClient
+        .getClosedPnl(upper, 20, closeIncludeIds.length ? { includeOrderIds: closeIncludeIds } : undefined)
+        .catch(() => []);
+      const recordedPartialIds = new Set(
+        matchedTrades.flatMap((t) => (t.partial_closes || []).map((p) => String(p?.order_id || ""))).filter(Boolean)
+      );
       const row =
         closedRows.find((r: any) => res.order?.order_id && r.order_id === res.order.order_id) ||
         closedRows.find(
           (r: any) =>
             String(r.symbol || "").toUpperCase() === upper &&
-            (!closedSide || !r.positionSide || r.positionSide === "BOTH" || r.positionSide === (closedSide === "long" ? "LONG" : "SHORT"))
+            (!closedSide || !r.positionSide || r.positionSide === "BOTH" || r.positionSide === (closedSide === "long" ? "LONG" : "SHORT")) &&
+            (earliestOpenedMs <= 0 || Number(r.updated_ms || 0) >= earliestOpenedMs) &&
+            (!r.order_id || !recordedPartialIds.has(String(r.order_id)))
         );
       const exitPx = res.order?.avg_price && res.order.avg_price > 0 ? res.order.avg_price : row?.exit_price || pos.mark_price;
-      for (const t of this.trades) {
-        if (matchesTargetTrade(t)) {
-          const timer = this.makerTimers.get(t.id);
-          if (timer) {
-            clearTimeout(timer);
-            this.makerTimers.delete(t.id);
-          }
-          const partialGross = Number(t.partial_realized_pnl_usdt ?? 0) || 0;
-          const partialComm = Number(t.partial_commissions_usdt ?? 0) || 0;
-          t.status = "closed";
-          t.closed_ts = Date.now() / 1000;
-          t.close_reason = reason;
-          t.close_error = null;
-          t.exit_price = exitPx;
-          const finalGross = row ? Number(row.closed_pnl || 0) : Number(pos.unrealised_pnl || 0);
-          t.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
-          t.pnl_usdt = t.gross_pnl_usdt;
-          t.realized_pnl = t.gross_pnl_usdt;
-          const totalFees = row
-            ? roundTo((t.entry_fee ?? 0) + partialComm + (row.close_fee || 0), 4)
-            : roundTo((t.entry_fee ?? t.fees) + partialComm + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
-          t.fees = totalFees;
-          t.commissions_usdt = totalFees;
-          const fMap = attributeFundingFeesToTrades([t], this.riskState?.income_ledger || [], t.closed_ts);
-          syncTradeFinancialFields(t, fMap.has(t.id) ? fMap.get(t.id)! : null);
-          t.exit_fills = row?.fill_count || 1;
-          t.reconciled = true;
+      const totalMatchedQty = matchedTrades.reduce((acc, t) => acc + Math.max(0, Number(t.qty || 0)), 0);
+      for (const t of matchedTrades) {
+        const timer = this.makerTimers.get(t.id);
+        if (timer) {
+          clearTimeout(timer);
+          this.makerTimers.delete(t.id);
         }
+        const share = matchedTrades.length === 1
+          ? 1
+          : totalMatchedQty > 0
+            ? Math.max(0, Number(t.qty || 0)) / totalMatchedQty
+            : 1 / matchedTrades.length;
+        const partialGross = Number(t.partial_realized_pnl_usdt ?? 0) || 0;
+        const partialComm = Number(t.partial_commissions_usdt ?? 0) || 0;
+        t.status = "closed";
+        t.closed_ts = Date.now() / 1000;
+        t.close_reason = reason;
+        t.close_error = row ? null : "No closed PnL row found after close; accounting unverified";
+        t.exit_price = exitPx;
+        const finalGross = (row ? Number(row.closed_pnl || 0) : Number(pos.unrealised_pnl || 0)) * share;
+        t.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
+        t.pnl_usdt = t.gross_pnl_usdt;
+        t.realized_pnl = t.gross_pnl_usdt;
+        const entryFee = Number(t.entry_fee ?? Math.max(0, (t.fees ?? 0) - partialComm)) || 0;
+        const totalFees = row
+          ? roundTo(entryFee + partialComm + (row.close_fee || 0) * share, 4)
+          : roundTo(entryFee + partialComm + t.qty * exitPx * (this.s.taker_fee_bp / 10000), 4);
+        t.fees = totalFees;
+        t.commissions_usdt = totalFees;
+        const fMap = attributeFundingFeesToTrades([t], this.riskState?.income_ledger || [], t.closed_ts);
+        syncTradeFinancialFields(t, fMap.has(t.id) ? fMap.get(t.id)! : null);
+        t.exit_fills = row?.fill_count || 1;
+        t.reconciled = Boolean(row);
       }
       if (closedSide) {
         this.resolveEmergencyFailuresForSide(upper, closedSide);
       }
       this.refreshStrategyEvaluations(true);
       this.validationEpoch++;
-      this.emit("trade", { symbol: upper, side: closedSide, reason });
+      const lastClosed = matchedTrades[matchedTrades.length - 1];
+      this.emit("trade", {
+        symbol: upper,
+        side: closedSide,
+        reason,
+        close_reason: reason,
+        status: "closed",
+        pnl_usdt: lastClosed?.pnl_usdt ?? null,
+        net_pnl_usdt: lastClosed?.net_pnl_usdt ?? null,
+        exit_price: lastClosed?.exit_price ?? exitPx,
+      });
       this.emit("event", this.recordEvent("trade", "trade_close", `Closed ${upper}${closedSide ? ` (${closedSide})` : ""} (${reason})`, upper));
       this.scheduleSave(true);
       await this.syncAccount();
@@ -7397,6 +8052,7 @@ export class Engine {
     // Immediately block all new entries and pending maker fallback/entry timers before awaiting exchange calls
     this.s.trading_enabled = false;
     this.haltedReason = `Kill switch active: ${redactSecrets(reason)}`;
+    saveEnv({ CTB_TRADING_ENABLED: "0" });
     for (const timer of this.makerTimers.values()) clearTimeout(timer);
     this.makerTimers.clear();
     this.emit("settings", {});
@@ -7803,7 +8459,7 @@ export class Engine {
   }
 
   private enqueueNewsForForecast(item: any): void {
-    if (!this.kairos.configured) return;
+    if (!this.hasReadyAiProvider()) return;
     if (this.newsForecasts.some((nf) => nf.id === item.id)) return;
     if (!this.newsQueue.some((q) => q.id === item.id)) {
       this.newsQueue.push(item);
@@ -7823,9 +8479,15 @@ export class Engine {
   }
 
   async analyzeLatestNews(maxItems = 6): Promise<number> {
-    if (!this.kairos.configured) return 0;
+    if (!this.hasReadyAiProvider()) return 0;
+    const nowSec = Date.now() / 1000;
+    for (const [id, retryAt] of this.newsFailedCooldown.entries()) {
+      if (retryAt <= nowSec) this.newsFailedCooldown.delete(id);
+    }
     const seenIds = new Set(this.newsForecasts.map((nf) => nf.id));
-    const candidates = this.store.context.news.filter((n) => !seenIds.has(n.id)).slice(0, maxItems);
+    const candidates = this.store.context.news
+      .filter((n) => !seenIds.has(n.id) && !this.newsFailedCooldown.has(n.id))
+      .slice(0, maxItems);
     for (const c of candidates) {
       if (!this.newsQueue.some((q) => q.id === c.id)) this.newsQueue.push(c);
     }
@@ -7833,17 +8495,21 @@ export class Engine {
   }
 
   private async flushNewsQueue(): Promise<number> {
-    if (this.newsAnalyzing || !this.newsQueue.length || !this.kairos.configured) return 0;
+    const effectiveProvider = this.resolveEffectiveAiProvider();
+    if (this.newsAnalyzing || !this.newsQueue.length || !effectiveProvider) return 0;
     if (!this.newsBudget.take()) return 0;
     this.newsAnalyzing = true;
     const batch = this.newsQueue.splice(0, 6);
     this.newsStats.requests++;
     try {
-      const results = await this.kairos.analyzeNewsHeadlines(batch, this.s.symbols);
+      const results = await this.kairos.analyzeNewsHeadlines(batch, this.s.symbols, effectiveProvider);
       this.newsStats.ok++;
       if (results.length) {
         const existing = new Map(this.newsForecasts.map((f) => [f.id, f]));
-        for (const r of results) existing.set(r.id, r);
+        for (const r of results) {
+          existing.set(r.id, r);
+          this.newsFailedCooldown.delete(r.id);
+        }
         this.newsForecasts = Array.from(existing.values())
           .sort((a, b) => (b.published_ts || b.analyzed_ts || 0) - (a.published_ts || a.analyzed_ts || 0))
           .slice(0, 150);
@@ -7852,11 +8518,27 @@ export class Engine {
       }
       return results.length;
     } catch (err: any) {
-      const msg = String(err?.message || err);
+      const msg = redactSecrets(String(err?.message || err));
       this.newsStats.errors[msg.slice(0, 80)] = (this.newsStats.errors[msg.slice(0, 80)] || 0) + 1;
+      const retryAt = Date.now() / 1000 + 900;
+      for (const item of batch) {
+        if (item?.id != null) this.newsFailedCooldown.set(String(item.id), retryAt);
+      }
+      if (this.newsFailedCooldown.size > 500) {
+        const oldestKey = this.newsFailedCooldown.keys().next().value;
+        if (oldestKey !== undefined) this.newsFailedCooldown.delete(oldestKey);
+      }
+      this.recordDiagnostic("model", "warn", `Headline analysis failed (${batch.length} item(s), cooling down 15m): ${msg.slice(0, 180)}`);
       return 0;
     } finally {
       this.newsAnalyzing = false;
+      if (this.newsQueue.length > 0 && this.newsBudget.canTake() && !this.newsFlushTimer) {
+        this.newsFlushTimer = setTimeout(() => {
+          this.newsFlushTimer = null;
+          void this.flushNewsQueue();
+        }, 1000);
+        this.newsFlushTimer.unref?.();
+      }
     }
   }
 
@@ -8050,7 +8732,8 @@ export class Engine {
   }
 
   startBackfill(symbol: string, bars?: number) {
-    if (!this.kairos.configured) {
+    const effectiveProvider = this.resolveEffectiveAiProvider();
+    if (!effectiveProvider) {
       return { ok: false, error: this.s.modelNotConfiguredMessage() };
     }
     const st = this.store.state[symbol];
@@ -8095,7 +8778,7 @@ export class Engine {
           const bar = decBars[idx];
           const atrSlice = this.s.atr_tf === tf ? slice : allAtrBars.filter((b) => b.t <= bar.t).slice(-120);
           const brk = bracketGeometry(
-            { closedBars: (qTf: string) => (qTf === this.s.atr_tf ? atrSlice : slice) } as any,
+            { closedBars: (qTf: string) => (qTf === this.s.atr_tf ? atrSlice : slice), bids: [], asks: [], ticker: {} } as any,
             this.s
           );
           const slBp = brk.sl_bp;
@@ -8105,8 +8788,10 @@ export class Engine {
           const base = baseRates(slice, brk.horizon_bars, slBp, tpBp);
           const highs = slice.map((b) => b.h);
           const lows = slice.map((b) => b.l);
-          const hi24 = highs.length ? Math.max(...highs.slice(-24)) : bar.c;
-          const lo24 = lows.length ? Math.min(...lows.slice(-24)) : bar.c;
+          const tfMin = Math.max(1, Number(tf) || 5);
+          const bars24h = Math.max(24, Math.min(slice.length, Math.round(1440 / tfMin)));
+          const hi24 = highs.length ? Math.max(...highs.slice(-bars24h)) : bar.c;
+          const lo24 = lows.length ? Math.min(...lows.slice(-bars24h)) : bar.c;
           const rngPos = hi24 > lo24 ? roundTo((bar.c - lo24) / (hi24 - lo24), 3) : 0.5;
           const histState = {
             instrument: `${symbol} USDT-margined perpetual swap (historical bar backfill)`,
@@ -8119,13 +8804,13 @@ export class Engine {
           };
           const qs = buildQuestions(slBp, tpBp, horizonMin);
           try {
-            const { raw } = await this.callKairosSystemOne(histState, qs);
+            const { raw } = await this.callKairosSystemOne(histState, qs, effectiveProvider);
             const { parsed } = parseSystemOneResponse(raw, qs);
             // Use the same mirror averaging as a live decision, so the two are comparable.
             let used = parsed;
-            if (this.s.symmetrize && this.budget.take()) {
+            if (this.s.symmetrize && this.budget.canTake()) {
               try {
-                const { raw: mRaw } = await this.callKairosSystemOne(mirrorState(histState as Record<string, any>), qs);
+                const { raw: mRaw } = await this.callKairosSystemOne(mirrorState(histState as Record<string, any>), qs, effectiveProvider);
                 const { parsed: mParsed } = parseSystemOneResponse(mRaw, qs);
                 used = symmetrizeParsed(parsed, mParsed);
               } catch {
@@ -8200,13 +8885,26 @@ export class Engine {
     const policyActions: Record<string, number> = {};
     for (const d of okDecs) policyActions[d.action] = (policyActions[d.action] || 0) + 1;
 
-    // Trades metrics
-    const trades = this.trades.filter(
-      (t) =>
-        (!filters.runId || t.run_id === filters.runId) &&
-        (!filters.symbol || t.symbol === filters.symbol) &&
-        (!filters.sinceTs || t.opened_ts >= filters.sinceTs)
-    );
+    // Trades metrics (filtered by run, symbol, time, and linked decision tf/model/qset;
+    // falls back to trade-level metadata or RunRecord when decisions age past the 2000-entry cap)
+    const decById = new Map<number, DecisionRecord>(this.decisions.map((d) => [d.id, d]));
+    const runById = new Map<number, RunRecord>(this.runs.map((r) => [r.id, r]));
+    const trades = this.trades.filter((t) => {
+      if (filters.runId && t.run_id !== filters.runId) return false;
+      if (filters.symbol && t.symbol !== filters.symbol) return false;
+      if (filters.sinceTs && t.opened_ts < filters.sinceTs) return false;
+      if (filters.tf || filters.model || filters.qset) {
+        const d = t.decision_id ? decById.get(t.decision_id) : undefined;
+        const r = runById.get(t.run_id);
+        const tf = d?.decision_tf ?? t.decision_tf ?? r?.decision_tf ?? null;
+        const model = d?.model_provider ?? t.model_provider ?? r?.model_provider ?? null;
+        const qset = d?.qset_version ?? t.qset_version ?? null;
+        if (filters.tf && tf !== filters.tf) return false;
+        if (filters.model && model !== filters.model) return false;
+        if (filters.qset && qset !== filters.qset) return false;
+      }
+      return true;
+    });
     const closed = trades.filter((t) => t.status === "closed");
     const closedFins = closed.map((t) => ({ t, f: computeTradeFinancials(t) }));
     const rs = closedFins.map(({ f }) => f.net_r_multiple).filter((x): x is number => typeof x === "number");
@@ -8435,16 +9133,35 @@ export class Engine {
     const ss = sigStats(strictSigs), xs = sigStats(exploreSigs);
 
     // Consistency probes
-    const decById = new Map<number, DecisionRecord>(this.decisions.map((d) => [d.id, d]));
     const repeatProbes = probes.filter((p) => p.probe === "repeat" && p.probe_of && decById.has(p.probe_of));
     const mirrorProbes = probes.filter((p) => p.probe === "mirror" && p.probe_of && decById.has(p.probe_of));
     let repSame = 0;
     const repDiffs: number[] = [];
     for (const p of repeatProbes) {
       const orig = decById.get(p.probe_of!)!;
-      const dp = Math.abs((orig.parsed_json?.direction?.p ?? 0.5) - (p.parsed_json?.direction?.p ?? 0.5));
-      repDiffs.push(dp);
-      if (dp < 0.01) repSame++;
+      let maxDp = 0;
+      const pushDiff = (a: unknown, b: unknown) => {
+        if (typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Number.isFinite(b)) {
+          maxDp = Math.max(maxDp, Math.abs(a - b));
+        }
+      };
+      pushDiff(orig.parsed_json?.direction?.p, p.parsed_json?.direction?.p);
+      pushDiff(orig.parsed_json?.big_move?.p, p.parsed_json?.big_move?.p);
+      pushDiff(orig.parsed_json?.mean_reversion?.p, p.parsed_json?.mean_reversion?.p);
+      for (const q of ["long_bracket", "short_bracket"] as const) {
+        const op = orig.parsed_json?.[q]?.probs;
+        const pp = p.parsed_json?.[q]?.probs;
+        if (op && pp) {
+          for (const id of BRACKET_IDS) pushDiff(op[id], pp[id]);
+        }
+      }
+      const oRet = orig.parsed_json?.return_distribution?.probs;
+      const pRet = p.parsed_json?.return_distribution?.probs;
+      if (oRet && pRet) {
+        for (const id of RETURN_BIN_IDS) pushDiff(oRet[id], pRet[id]);
+      }
+      repDiffs.push(maxDp);
+      if (maxDp < 0.01) repSame++;
     }
     const mirErrs: number[] = [];
     let mirFlips = 0;
@@ -8668,8 +9385,13 @@ export class Engine {
     };
   }
 
+  invalidateValidationCache(): void {
+    this.validationEpoch++;
+    this.validationCache.clear();
+  }
+
   computeValidation(filters: { runId?: number | null; model?: string | null; tf?: string | null }) {
-    const cacheKey = `${filters.runId ?? ""}|${filters.model ?? ""}|${filters.tf ?? ""}|${this.s.min_edge_r}|${this.s.entry_mode}|${this.s.cost_realism}|${this.s.model_provider}|${this.s.decision_tf}`;
+    const cacheKey = `${filters.runId ?? ""}|${filters.model ?? ""}|${filters.tf ?? ""}|${this.s.min_edge_r}|${this.s.entry_mode}|${this.s.cost_realism}|${this.s.model_provider}|${this.s.decision_tf}|${this.s.maker_fee_bp}|${this.s.taker_fee_bp}|${this.s.slippage_bp}|${this.s.stop_slip_bp}|${this.s.venue}|${this.s.horizon_bars * this.s.decision_tf_minutes}`;
     const cached = this.validationCache.get(cacheKey);
     if (cached && cached.epoch === this.validationEpoch) {
       return cached.result;
@@ -8785,13 +9507,16 @@ export class Engine {
     }
 
     const decById = new Map<number, DecisionRecord>(this.decisions.map((d) => [d.id, d]));
+    const runById = new Map<number, RunRecord>(this.runs.map((r) => [r.id, r]));
     const filteredTrades = this.trades.filter((t) => {
       if (filters.runId && t.run_id !== filters.runId) return false;
       if (filters.model || filters.tf) {
         const d = t.decision_id ? decById.get(t.decision_id) : undefined;
-        if (!d) return false;
-        if (filters.model && d.model_provider !== filters.model) return false;
-        if (filters.tf && d.decision_tf !== filters.tf) return false;
+        const r = runById.get(t.run_id);
+        const tf = d?.decision_tf ?? t.decision_tf ?? r?.decision_tf ?? null;
+        const model = d?.model_provider ?? t.model_provider ?? r?.model_provider ?? null;
+        if (filters.model && model !== filters.model) return false;
+        if (filters.tf && tf !== filters.tf) return false;
       }
       return true;
     });
@@ -8859,7 +9584,7 @@ export class Engine {
       (t, d) => [t.strategy_id || d?.decision_json?.strategy_id || "trend-momentum-v1"]
     );
 
-    // Drift tracking (Page-Hinkley + rolling 30-window skill)
+    // Drift tracking (one-sided Page-Hinkley cumulative sum + rolling 30-window skill)
     const driftFor = (kind: "bracket" | "direction" | "big_move") => {
       const rolling: (number | null)[] = [];
       const win = Math.min(30, ind.length);
@@ -8870,9 +9595,25 @@ export class Engine {
           rolling.push(sk);
         }
       }
-      const recent = rolling.length ? rolling[rolling.length - 1] : overall[kind].skill;
+      const valid = rolling.filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+      const recent = valid.length ? valid[valid.length - 1] : overall[kind].skill;
       const threshold = 0.25;
-      const ph = recent != null && recent < 0 ? roundTo(Math.abs(recent) * 0.5, 3) : 0;
+      const delta = 0.05;
+      let ph = 0;
+      if (valid.length >= 2) {
+        let mean = valid[0];
+        let cum = 0;
+        let maxPh = 0;
+        for (let i = 1; i < valid.length; i++) {
+          const x = valid[i];
+          mean += (x - mean) / (i + 1);
+          cum = Math.max(0, cum + (mean - x - delta));
+          if (cum > maxPh) maxPh = cum;
+        }
+        ph = roundTo(maxPh, 3);
+      } else if (recent != null && recent < -delta) {
+        ph = roundTo(Math.max(0, -(recent + delta)), 3);
+      }
       return { rolling_skill: rolling, recent_skill: recent, ph, threshold, alarm: ph >= threshold && ind.length >= 20 };
     };
     const drB = driftFor("bracket"), drD = driftFor("direction"), drM = driftFor("big_move");
@@ -9042,7 +9783,7 @@ export class Engine {
         },
         entry_latency_ms: distStats(entryLatencies),
       },
-      filters: { run: filters.runId ?? null, model: filters.model ?? this.s.model_provider, tf: filters.tf ?? this.s.decision_tf },
+      filters: { run: filters.runId ?? null, model: filters.model ?? null, tf: filters.tf ?? null },
       live_cost_model: { target_bp: fallbackCosts.target_bp, stop_bp: fallbackCosts.stop_bp, time_bp: fallbackCosts.neither_bp, entry_mode: this.s.entry_mode },
       calibration: {
         weights: this.calibrator.weights,
@@ -9092,6 +9833,7 @@ export class Engine {
       {
         runId,
         runStartedTs: runRec?.started_ts ?? null,
+        runEndedTs: runRec?.ended_ts ?? null,
         incomeComplete: this.riskState?.income_complete ?? false,
       }
     );
@@ -9107,7 +9849,8 @@ export class Engine {
         risk_usd: Number(t.risk_usd || 0),
       }));
     const livePositions = Array.isArray(this.accountState?.positions) ? this.accountState.positions : [];
-    const equity = Number(this.accountState?.wallet?.equity || 1000);
+    const rawEq = this.accountState?.wallet?.equity;
+    const equity = rawEq != null && Number.isFinite(Number(rawEq)) ? Math.max(0, Number(rawEq)) : 1000;
     return evaluatePortfolioRisk(openTrades, livePositions, this.store, this.s, equity);
   }
 
@@ -9126,7 +9869,11 @@ export class Engine {
   }
 
   refreshStrategyEvaluations(persist = true) {
-    return this.adaptiveStrategy.evaluateStrategies(this.trades, this.decisions, { persist });
+    const eq = Number(this.accountState?.wallet?.equity || 0);
+    return this.adaptiveStrategy.evaluateStrategies(this.trades, this.decisions, {
+      persist,
+      equityUsdt: Number.isFinite(eq) && eq > 0 ? eq : null,
+    });
   }
 
   getStrategySelectionSnapshots(): Record<string, StrategySelectionResult> {
@@ -9196,7 +9943,10 @@ export class Engine {
   }
 
   setAdaptiveStrategyMode(mode: "auto" | "pinned", pinnedStrategyId?: string | null) {
-    const cleanMode = mode === "pinned" ? "pinned" : "auto";
+    if (mode !== "auto" && mode !== "pinned") {
+      throw new Error('mode must be "auto" or "pinned"');
+    }
+    const cleanMode = mode;
     const strategies = this.adaptiveStrategy.listStrategies();
     const cleanPin = (pinnedStrategyId || "").trim();
     if (cleanMode === "pinned") {
@@ -9223,7 +9973,7 @@ export class Engine {
   runsList() {
     const out = this.runs.map((r) => {
       const m = this.computeMetrics({ runId: r.id });
-      const openTrades = this.trades.filter((t) => t.run_id === r.id && (t.status === "open" || t.status === "opening")).length;
+      const openTrades = this.trades.filter((t) => t.run_id === r.id && (t.status === "open" || t.status === "opening" || t.order_state === "uncertain")).length;
       return {
         ...r,
         current: r.ended_ts == null,
@@ -9310,8 +10060,8 @@ export class Engine {
       `# AI Harness Evaluation Report`,
       ``,
       `- **Venue**: ${this.s.venue_spec.label}`,
-      `- **Model**: ${filters.model || this.s.model_spec.label} (${this.s.getModelId()})`,
-      `- **Timeframe**: ${filters.tf || this.s.decision_tf}m (horizon ${this.s.horizon_bars * this.s.decision_tf_minutes}m)`,
+      `- **Model**: ${filters.model ? (filters.model === this.s.model_provider ? `${this.s.model_spec.label} (${this.s.getModelId()})` : filters.model) : `All models (active: ${this.s.model_spec.label} / ${this.s.getModelId()})`}`,
+      `- **Timeframe**: ${filters.tf ? (filters.tf === this.s.decision_tf ? `${filters.tf}m (horizon ${this.s.horizon_bars * this.s.decision_tf_minutes}m)` : `${filters.tf}m`) : `All timeframes (active: ${this.s.decision_tf}m, horizon ${this.s.horizon_bars * this.s.decision_tf_minutes}m)`}`,
       ...(filterParts.length ? [`- **Filters**: ${filterParts.join(" · ")}`] : []),
       `- **Decisions**: ${m.ops.requests} (${m.ops.ok} ok, ${m.labelled} labelled, ${m.pending_labels} pending)`,
       `- **Edge**: ρ(EV, R) = ${m.edge.spearman_ev_vs_realised_r ?? "—"} · Strict ${m.edge.strict_signals_n} (${m.edge.strict_signals_mean_r ?? "—"}R) · Explore ${m.edge.exploration_signals_n} (${m.edge.exploration_signals_mean_r ?? "—"}R)`,

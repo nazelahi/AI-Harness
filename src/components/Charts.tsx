@@ -24,43 +24,50 @@ const C: Record<string, string> = {
   rsi: "#d33682", macd: "#268bd2", macdSig: "#2dd4bf",
 };
 
+const rsiLevelColor = () => {
+  const t = getActiveTheme();
+  return t === "light" ? "rgba(13,84,88,.22)" : t === "crimson" ? "rgba(34,211,238,.28)" : "rgba(45,212,191,.22)";
+};
+
 const baseOpts = () => {
-  const light = getActiveTheme() === "light";
+  const t = getActiveTheme();
+  const light = t === "light";
+  const crimson = t === "crimson";
   return {
     autoSize: true,
     layout: {
       background: { color: "transparent" },
-      textColor: cssVar("--muted") || (light ? "#526e75" : "#9bb6bc"),
+      textColor: cssVar("--muted") || (light ? "#526e75" : crimson ? "#8ac8d8" : "#9bb6bc"),
       fontFamily: cssVar("--mono"),
       fontSize: 11,
       panes: {
-        separatorColor: light ? "rgba(13,84,88,.14)" : "rgba(42,161,152,.18)",
-        separatorHoverColor: light ? "rgba(13,122,114,.3)" : "rgba(45,212,191,.35)",
+        separatorColor: light ? "rgba(13,84,88,.14)" : crimson ? "rgba(34,211,238,.22)" : "rgba(42,161,152,.18)",
+        separatorHoverColor: light ? "rgba(13,122,114,.3)" : crimson ? "rgba(103,232,249,.45)" : "rgba(45,212,191,.35)",
         enableResize: true,
       },
     },
     grid: {
-      vertLines: { color: light ? "rgba(13,84,88,.08)" : "rgba(147,161,161,.06)" },
-      horzLines: { color: light ? "rgba(13,84,88,.08)" : "rgba(147,161,161,.06)" },
+      vertLines: { color: light ? "rgba(13,84,88,.08)" : crimson ? "rgba(34,211,238,.09)" : "rgba(147,161,161,.06)" },
+      horzLines: { color: light ? "rgba(13,84,88,.08)" : crimson ? "rgba(34,211,238,.09)" : "rgba(147,161,161,.06)" },
     },
     timeScale: {
       timeVisible: true,
       secondsVisible: false,
-      borderColor: light ? "rgba(13,84,88,.18)" : "rgba(42,161,152,.22)",
+      borderColor: light ? "rgba(13,84,88,.18)" : crimson ? "rgba(34,211,238,.24)" : "rgba(42,161,152,.22)",
       rightOffset: 4,
     },
-    rightPriceScale: { borderColor: light ? "rgba(13,84,88,.18)" : "rgba(42,161,152,.22)" },
+    rightPriceScale: { borderColor: light ? "rgba(13,84,88,.18)" : crimson ? "rgba(34,211,238,.24)" : "rgba(42,161,152,.22)" },
     crosshair: {
       mode: 0,
       vertLine: {
-        color: light ? "rgba(13,122,114,.42)" : "rgba(45,212,191,.38)",
+        color: light ? "rgba(13,122,114,.42)" : crimson ? "rgba(34,211,238,.5)" : "rgba(45,212,191,.38)",
         style: 2,
-        labelBackgroundColor: light ? "#0d7a72" : "#073642",
+        labelBackgroundColor: light ? "#0d7a72" : crimson ? "#0e7490" : "#073642",
       },
       horzLine: {
-        color: light ? "rgba(13,122,114,.42)" : "rgba(45,212,191,.38)",
+        color: light ? "rgba(13,122,114,.42)" : crimson ? "rgba(34,211,238,.5)" : "rgba(45,212,191,.38)",
         style: 2,
-        labelBackgroundColor: light ? "#0d7a72" : "#073642",
+        labelBackgroundColor: light ? "#0d7a72" : crimson ? "#0e7490" : "#073642",
       },
     },
     localization: { timeFormatter: (t: number) => new Date(t * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) },
@@ -90,7 +97,14 @@ export function PriceChart() {
   const [theme] = useTheme();
   const cali = useRef<ISeriesApi<"Custom", Time, NCData> | null>(null);
   const nmarks = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const rsiLines = useRef<ReturnType<ISeriesApi<"Line">["createPriceLine"]>[]>([]);
   const drawCali = useRef<() => void>(() => {});
+  const indCache = useRef<{
+    sig: string;
+    closes: number[];
+    bb: ReturnType<typeof bollinger> | null;
+    macd: ReturnType<typeof macd> | null;
+  }>({ sig: "", closes: [], bb: null, macd: null });
 
   useEffect(() => {
     const ch = createChart(host.current!, baseOpts() as any);
@@ -109,6 +123,8 @@ export function PriceChart() {
     const onTheme = () => {
       ch.applyOptions(baseOpts() as any);
       cs.applyOptions({ priceLineColor: cssVar("--accent") });
+      const col = rsiLevelColor();
+      rsiLines.current.forEach((pl) => pl.applyOptions({ color: col }));
     };
     window.addEventListener(THEME_EVENT, onTheme);
     return () => {
@@ -117,6 +133,7 @@ export function PriceChart() {
       ch.remove();
       chart.current = candles.current = marks.current = null;
       cali.current = null; nmarks.current = null;
+      rsiLines.current = [];
       lines.current = [];
     };
   }, []);
@@ -176,30 +193,28 @@ export function PriceChart() {
       return s;
     };
 
-    let cachedSig = "";
-    let cachedCloses: number[] = [];
-    let cachedBb: ReturnType<typeof bollinger> | null = null;
-    let cachedMacd: ReturnType<typeof macd> | null = null;
     const closes = (b: Candle[]) => {
       const last = b[b.length - 1];
       const sig = `${b.length}:${last?.time ?? 0}:${last?.close ?? 0}`;
-      if (sig !== cachedSig) {
-        cachedSig = sig;
-        cachedCloses = b.map((x) => x.close);
-        cachedBb = null;
-        cachedMacd = null;
+      if (sig !== indCache.current.sig) {
+        indCache.current = {
+          sig,
+          closes: b.map((x) => x.close),
+          bb: null,
+          macd: null,
+        };
       }
-      return cachedCloses;
+      return indCache.current.closes;
     };
     const getBb = (b: Candle[]) => {
       const c = closes(b);
-      if (!cachedBb) cachedBb = bollinger(c);
-      return cachedBb;
+      if (!indCache.current.bb) indCache.current.bb = bollinger(c);
+      return indCache.current.bb;
     };
     const getMacd = (b: Candle[]) => {
       const c = closes(b);
-      if (!cachedMacd) cachedMacd = macd(c);
-      return cachedMacd;
+      if (!indCache.current.macd) indCache.current.macd = macd(c);
+      return indCache.current.macd;
     };
     if (want.has("vol")) {
       addIfMissing("vol", HistogramSeries, { priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false },
@@ -219,11 +234,16 @@ export function PriceChart() {
       const rsiPane = ch.panes().length;
       const s = addIfMissing("rsi", LineSeries, { color: C.rsi, lineWidth: 1, priceLineVisible: false, lastValueVisible: true }, (b) => rsi(closes(b)), rsiPane);
       if (s) {
-        for (const lvl of [70, 30]) s.createPriceLine({ price: lvl, color: "rgba(45,212,191,.22)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "" });
+        const lvlCol = rsiLevelColor();
+        rsiLines.current = [70, 30].map((lvl) =>
+          (s as ISeriesApi<"Line">).createPriceLine({ price: lvl, color: lvlCol, lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: "" })
+        );
         const panes = ch.panes();
         if (panes[0]) panes[0].setStretchFactor(3);
         if (panes[rsiPane]) panes[rsiPane].setStretchFactor(1);
       }
+    } else if (!want.has("rsi")) {
+      rsiLines.current = [];
     }
     if (want.has("macd") && !existingKeys.has("macd")) {
       const macdPane = ch.panes().length;
@@ -245,16 +265,23 @@ export function PriceChart() {
       setBarSink(null);
       bars.current = [];
       byTime.current = new Map();
+      key.current = "";
+      cs.setData([]);
+      drawAll();
+      cali.current?.setData([]);
+      marks.current?.setMarkers([]);
+      nmarks.current?.setMarkers([]);
       setOhlc(null);
       return;
     }
     const k = `${mkt.symbol}:${mkt.tf}`;
     const reset = k !== key.current;
     key.current = k;
-    const d = Math.max(decimalsOf(mkt.ticker.lastPrice), 0);
-    setPd(d);
+    const d = Math.max(decimalsOf(mkt.ticker.lastPrice || mkt.bars[mkt.bars.length - 1]?.close), 0);
+    setPd((prev) => (prev === d ? prev : d));
     cs.applyOptions({ priceFormat: { type: "price", precision: d, minMove: Math.pow(10, -d) } });
-    const live = !reset ? bars.current[bars.current.length - 1] : undefined; // keep a newer bar the socket already delivered
+    const prevBars = reset ? [] : bars.current;
+    const live = !reset ? prevBars[prevBars.length - 1] : undefined; // keep a newer bar the socket already delivered
     const deduped = new Map<number, Candle>();
     for (const x of mkt.bars as Candle[]) {
       if (Number.isFinite(x.time) && Number.isFinite(x.open) && Number.isFinite(x.close)) deduped.set(x.time, x);
@@ -263,13 +290,41 @@ export function PriceChart() {
       deduped.set(live.time, live);
     }
     const b = Array.from(deduped.values()).sort((x, y) => x.time - y.time);
+    const sameSeriesWindow =
+      !reset &&
+      prevBars.length > 0 &&
+      b.length === prevBars.length &&
+      b[0]?.time === prevBars[0]?.time &&
+      (b.length < 2 || b[b.length - 2]?.time === prevBars[prevBars.length - 2]?.time) &&
+      b[b.length - 1]?.time === prevBars[prevBars.length - 1]?.time;
+
     bars.current = b;
     byTime.current = new Map(b.map((x) => [x.time, x]));
-    cs.setData(b.map((x) => ({ time: x.time as UTCTimestamp, open: x.open, high: x.high, low: x.low, close: x.close })));
-    drawAll();
-    drawCali.current();
-    if (reset) ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, b.length - 140), to: b.length + 4 });
-    setOhlc(b[b.length - 1] ?? null);
+
+    if (sameSeriesWindow) {
+      const nextLast = b[b.length - 1];
+      const prevLast = prevBars[prevBars.length - 1];
+      const lastChanged =
+        nextLast &&
+        prevLast &&
+        (nextLast.open !== prevLast.open ||
+          nextLast.high !== prevLast.high ||
+          nextLast.low !== prevLast.low ||
+          nextLast.close !== prevLast.close ||
+          nextLast.volume !== prevLast.volume);
+      if (lastChanged) {
+        cs.update({ time: nextLast.time as UTCTimestamp, open: nextLast.open, high: nextLast.high, low: nextLast.low, close: nextLast.close });
+        drawLast();
+        drawCali.current();
+        setOhlc((o) => (!o || o.time === nextLast.time ? nextLast : o));
+      }
+    } else {
+      cs.setData(b.map((x) => ({ time: x.time as UTCTimestamp, open: x.open, high: x.high, low: x.low, close: x.close })));
+      drawAll();
+      drawCali.current();
+      if (reset) ch.timeScale().setVisibleLogicalRange({ from: Math.max(0, b.length - 140), to: b.length + 4 });
+      setOhlc(b[b.length - 1] ?? null);
+    }
 
     setBarSink((bar: Bar) => {
       if (bar.symbol !== mkt.symbol || bar.tf !== mkt.tf || !candles.current) return;
@@ -306,7 +361,7 @@ export function PriceChart() {
     };
     drawCali.current();
     const mk: SeriesMarker<Time>[] = [];
-    const markerCol = theme === "light" ? "#0f262c" : "#eee8d5";
+    const markerCol = theme === "light" ? "#0f262c" : theme === "crimson" ? "#ebfbff" : "#eee8d5";
     if (on && sameSeries) {
       for (const m of rdata!.markers) {
         const t = Math.floor(m.t / 1000);
@@ -783,6 +838,8 @@ export function PerfChart() {
   const perf = useStore((s) => s.perf);
   const order = usePerfOrder();
 
+  const orderRef = useRef<string[]>(order);
+  orderRef.current = order;
   useEffect(() => {
     const el = host.current!;
     const ch = createChart(el, { ...(baseOpts() as any), handleScroll: false, handleScale: false });
@@ -798,7 +855,7 @@ export function PerfChart() {
     ro.observe(el);
     const onTheme = () => {
       ch.applyOptions(baseOpts() as any);
-      order.forEach((sym, i) => {
+      orderRef.current.forEach((sym, i) => {
         series.current[sym]?.applyOptions({ color: cssVar(SERIES_C[i % 5]) });
       });
     };

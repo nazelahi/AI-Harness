@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, post } from "@/lib/api";
 import { loadNews } from "@/lib/data";
-import { setState, useModelLabel, useStore, useVenue, safeHref } from "@/lib/store";
+import { getState, setState, useModelLabel, useStore, useVenue, safeHref } from "@/lib/store";
 import { dt, fx, isNum, sg, short, ud, age } from "@/lib/format";
 import { openDecision } from "./Monitor";
 import { ExpandBtn, PhIcon, Sym } from "./ui";
@@ -337,7 +337,7 @@ function TradesSummaryStrip({ trades, posBySym, ledger }: { trades: any[]; posBy
   const totalFund = closed.reduce((s, t) => s + Number(t.funding_usdt || 0), 0);
   const wins = closed.filter((t) => tradeNetPnl(t) > 0).length;
   const winRate = closed.length ? wins / closed.length : null;
-  const openUpnl = open.reduce((s, t) => s + Number(posBySym.get(t.symbol)?.upnl || 0), 0);
+  const openUpnl = open.reduce((s, t) => s + Number((posBySym.get(`${t.symbol}:${t.side}`) || posBySym.get(t.symbol))?.upnl || 0), 0);
 
   const longClosed = closed.filter((t) => t.side === "long");
   const shortClosed = closed.filter((t) => t.side === "short");
@@ -388,7 +388,7 @@ function TradesSummaryStrip({ trades, posBySym, ledger }: { trades: any[]; posBy
         <div className="ev-ht"><span>Net equity curve</span><span className="ev-hsub">{pts.length} closed</span></div>
         {pts.length >= 1 ? (
           <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg" style={{ height: 46 }}>
-            <line x1={PAD} x2={W - PAD} y1={sy(0)} y2={sy(0)} stroke="#586e75" strokeDasharray="3 3" />
+            <line x1={PAD} x2={W - PAD} y1={sy(0)} y2={sy(0)} stroke="var(--faint)" strokeDasharray="3 3" />
             <polyline points={linePts} fill="none" stroke={totalNet >= 0 ? "var(--up)" : "var(--down)"} strokeWidth={1.8} />
             <circle cx={sx(pts.length)} cy={sy(totalNet)} r={3} fill={totalNet >= 0 ? "var(--up)" : "var(--down)"} />
           </svg>
@@ -467,7 +467,13 @@ export function TradesView() {
       .catch((e) => { if (!cancel) setErr(String(e?.message || e)); });
     return () => { cancel = true; };
   }, [rev, run]);
-  const posBySym = new Map<string, any>(positions.map((p) => [p.symbol, p]));
+  const posBySym = new Map<string, any>();
+  for (const p of positions) {
+    const sym = String(p.symbol || "");
+    const side = p.side === "long" || p.side === "short" ? p.side : p.positionSide === "LONG" ? "long" : p.positionSide === "SHORT" ? "short" : "";
+    if (side) posBySym.set(`${sym}:${side}`, p);
+    if (!posBySym.has(sym)) posBySym.set(sym, p);
+  }
   const syms = Array.from(new Set((ts || []).map((t) => String(t.symbol)))).sort();
   const filtered = (ts || []).filter((t) => (!statusF || t.status === statusF) && (!symF || t.symbol === symF));
   const curRun = run ? (runs?.runs || []).find((r: any) => r.id === run) : null;
@@ -508,7 +514,7 @@ export function TradesView() {
                   <th>Status</th><th>Exit</th><th className="r">Exit px</th><th className="r">Fills</th><th className="r">Gross</th><th className="r">Comm</th><th className="r">Fund</th><th className="r">Net PnL</th><th className="r">Net R</th><th className="r">EV R</th><th>Dec</th></tr></thead>
                 <tbody>
                   {filtered.map((t) => {
-                    const live = (t.status === "open" || t.status === "opening") ? posBySym.get(t.symbol) : null;
+                    const live = (t.status === "open" || t.status === "opening") ? (posBySym.get(`${t.symbol}:${t.side}`) || posBySym.get(t.symbol)) : null;
                     const grossPnl = t.status === "closed" ? tradeGrossPnl(t) : (isNum(t.partial_realized_pnl_usdt) && Number(t.partial_realized_pnl_usdt) !== 0 ? Number(t.partial_realized_pnl_usdt) : null);
                     const comm = tradeCommissions(t);
                     const fund = Number(t.funding_usdt ?? 0);
@@ -571,7 +577,8 @@ export function NewsView() {
     setErr(null);
     try {
       const r: any = await post("/api/news/analyze", {});
-      setState({ news: { headlines: r.headlines || n.headlines, forecasts: r.forecasts || n.forecasts } });
+      const latestNews = getState().news;
+      setState({ news: { headlines: r.headlines || latestNews.headlines, forecasts: r.forecasts || latestNews.forecasts } });
     } catch (e: any) {
       setErr(String(e?.message || e));
     } finally {

@@ -676,7 +676,7 @@ export class StrategySelector {
       // 9. Strategy feature & regime evaluation
       const evalInput = extractEvaluationInput(req, regimeInfo.canonical, regimeInfo.raw, rec.config_json || {});
       const evalRes = def.evaluate(evalInput);
-      if (evalRes.missingData.length > 0 && reasons.length === 0) {
+      if (evalRes.missingData.length > 0) {
         reasons.push(`missing required data: ${evalRes.missingData.join(", ")}`);
       }
       if (!evalRes.suitable) {

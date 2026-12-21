@@ -300,10 +300,12 @@ export class AdaptiveStrategyManager {
           candidates: [],
         };
       }
+      const allowDegraded = Boolean(s.allow_degraded_strategy_entries);
       if (
         def.lifecycle_state === "SUSPENDED" ||
         def.lifecycle_state === "RETIRED" ||
-        def.lifecycle_state === "EXPERIMENTAL"
+        def.lifecycle_state === "EXPERIMENTAL" ||
+        (!allowDegraded && def.lifecycle_state === "DEGRADED")
       ) {
         return {
           mode,
@@ -353,12 +355,13 @@ export class AdaptiveStrategyManager {
       };
     }
 
+    const allowDegraded = Boolean(s.allow_degraded_strategy_entries);
     const candidates: AdaptiveStrategyCandidate[] = defs.map((def) => {
       const p = (def.config_json || {}) as Partial<StrategyParameters>;
       const eligible =
         def.lifecycle_state === "ACTIVE" ||
         def.lifecycle_state === "APPROVED" ||
-        def.lifecycle_state === "DEGRADED";
+        (allowDegraded && def.lifecycle_state === "DEGRADED");
 
       const prefMatch = matchRegimePattern(regime, p.preferred_regimes || []);
       const avoidMatch = matchRegimePattern(regime, p.avoid_regimes || []);
@@ -458,7 +461,7 @@ export class AdaptiveStrategyManager {
   evaluateStrategies(
     allTrades: TradeAccountingLike[],
     allDecisions: any[],
-    opts: { persist?: boolean; recentDecisionsForExpiration?: any[] } = {}
+    opts: { persist?: boolean; recentDecisionsForExpiration?: any[]; equityUsdt?: number | null } = {}
   ): Array<{
     strategy: StrategyRecord;
     health: ReturnType<typeof evaluateStrategyHealth> & { persistedState?: StrategyLifecycleState | null };
@@ -514,7 +517,10 @@ export class AdaptiveStrategyManager {
       let reconFailures = 0;
       let reconciledKnown = 0;
 
-      for (const t of stratTrades) {
+      const chronoTrades = [...stratTrades].sort(
+        (a, b) => Number(a.closed_ts ?? a.opened_ts ?? 0) - Number(b.closed_ts ?? b.opened_ts ?? 0)
+      );
+      for (const t of chronoTrades) {
         const fin = computeTradeFinancials(t);
         netPnl += fin.net_pnl_usdt;
         if (fin.net_pnl_usdt > 0) wins++;
@@ -551,17 +557,23 @@ export class AdaptiveStrategyManager {
       let peak = 0;
       let cum = 0;
       let maxDdAbs = 0;
-      for (const t of stratTrades) {
+      for (const t of chronoTrades) {
         const fin = computeTradeFinancials(t);
         cum += fin.net_pnl_usdt;
         if (cum > peak) peak = cum;
         const dd = peak - cum;
         if (dd > maxDdAbs) maxDdAbs = dd;
       }
-      // Drawdown is only meaningful when there is at least one closed trade
+      // Drawdown is only meaningful when there is at least one closed trade and a known account equity.
+      const baseEquity =
+        opts.equityUsdt != null && Number.isFinite(opts.equityUsdt) && opts.equityUsdt > 0
+          ? opts.equityUsdt
+          : null;
+      const startEquity = baseEquity != null ? Math.max(0, baseEquity - cum) : 0;
+      const peakEquity = startEquity + peak;
       const maxDdPct: number | null =
-        stratTrades.length > 0
-          ? Math.round((peak > 0 ? Math.min(100, (maxDdAbs / Math.max(100, peak)) * 100) : Math.min(100, (maxDdAbs / 100) * 100)) * 100) / 100
+        chronoTrades.length > 0 && baseEquity != null && peakEquity > 0
+          ? Math.round(Math.min(100, (maxDdAbs / peakEquity) * 100) * 100) / 100
           : null;
 
       const stratDecs = allDecisions.filter((d) => {
@@ -615,9 +627,15 @@ export class AdaptiveStrategyManager {
           ? this.registry.evaluateAndPersistHealth(def.strategy_id, healthSnap)
           : evaluateStrategyHealth(healthSnap);
 
-      const obsSrc = opts.recentDecisionsForExpiration ?? stratDecs;
+      const obsSrc = opts.recentDecisionsForExpiration
+        ? opts.recentDecisionsForExpiration.filter((d) => {
+            const rawSid = d.decision_json?.strategy_id;
+            return typeof rawSid === "string" && rawSid.trim() === def.strategy_id;
+          })
+        : stratDecs;
       const obs: ValidationObservation[] = obsSrc
         .filter((d) => !d.probe && d.label_json && (d.decision_json?.p_up != null || d.parsed_json?.direction?.p != null))
+        .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0))
         .slice(-200)
         .map((d) => {
           const tr = tradeByDecisionId.get(d.id);
@@ -675,10 +693,15 @@ export class AdaptiveStrategyManager {
           health_evaluated_at: now,
           unmeasured_metrics: (persistedEval as any).unknownMetrics || [],
         };
-        if (obs.length >= 10) {
+        if (obs.length >= 10 && stratTrades.length > 0) {
           const segReport = buildSegmentedValidationReport(obs, { nTrials: defs.length, minSamples: 10 });
+          const isRoutineSnapshot = (entry: { summary?: string }) =>
+            typeof entry?.summary === "string" && entry.summary.startsWith("n=") && entry.summary.includes(" OOS_PF=");
+          const auditEntries = refreshed.validation_history.filter((e) => !isRoutineSnapshot(e));
+          const routineEntries = refreshed.validation_history.filter((e) => isRoutineSnapshot(e));
           refreshed.validation_history = [
-            ...refreshed.validation_history.slice(-9),
+            ...auditEntries.slice(-20),
+            ...routineEntries.slice(-4),
             {
               ts: now,
               stage: refreshed.lifecycle_state,

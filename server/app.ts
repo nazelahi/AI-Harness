@@ -81,10 +81,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     res.json(auth.getStatus(req));
   });
 
-  app.post("/api/auth/claim", requireRateLimit(authLimiter, "auth_claim"), (req, res) => {
+  app.post("/api/auth/claim", requireRateLimit(authLimiter, "auth_claim"), async (req, res) => {
     try {
       const passcode = String(req.body?.passcode || "");
-      const session = auth.claim(passcode);
+      const session = await auth.claimAsync(passcode);
       auditSecurity(req, "warn", "Operator passcode claimed via bootstrap route");
       return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
     } catch (err: any) {
@@ -92,10 +92,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     }
   });
 
-  app.post("/api/auth/login", requireRateLimit(authLimiter, "auth_login"), (req, res) => {
+  app.post("/api/auth/login", requireRateLimit(authLimiter, "auth_login"), async (req, res) => {
     try {
       const passcode = String(req.body?.passcode || "");
-      const session = auth.login(passcode, clientIpOf(req));
+      const session = await auth.loginAsync(passcode, clientIpOf(req));
       auditSecurity(req, "info", "Operator authenticated via login");
       return res.json({ ok: true, ...session, mode: auth.getMode(), passcode_kind: auth.getPasscodeKind() });
     } catch (err: any) {
@@ -116,7 +116,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     return res.json({ ok: true });
   });
 
-  // Protect all remaining /api/* endpoints and /stream for remote access
+  // Protect all remaining /api/* endpoints for remote access
   app.use("/api", requireAuth);
 
   app.get("/api/apple-intelligence/status", (_req, res) => {
@@ -139,11 +139,11 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     return res.json(result);
   });
 
-  app.post("/api/auth/change", requireRateLimit(authLimiter, "auth_change"), (req, res) => {
+  app.post("/api/auth/change", requireRateLimit(authLimiter, "auth_change"), async (req, res) => {
     try {
       const currentPasscode = req.body?.current_passcode != null ? String(req.body.current_passcode) : null;
       const newPasscode = String(req.body?.new_passcode || "");
-      const session = auth.changePasscode(currentPasscode, newPasscode, isLocalDirectRequest(req), clientIpOf(req));
+      const session = await auth.changePasscodeAsync(currentPasscode, newPasscode, isLocalDirectRequest(req), clientIpOf(req));
       const oldTok = auth.extractBearer(req);
       if (oldTok) auth.revokeToken(oldTok);
       auditSecurity(req, "warn", `Operator passcode updated (${auth.getPasscodeKind()})`);
@@ -212,7 +212,9 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         provider: engine.kairos.provider,
         label: engine.kairos.spec.label,
         model_id: engine.kairos.model,
-        configured: engine.kairos.configured,
+        configured: engine.hasReadyAiProvider(),
+        primary_configured: engine.kairos.configured,
+        effective_provider: engine.resolveEffectiveAiProvider(),
         requests_last_hour: engine.budget.used(),
         budget_per_hour: engine.budget.perHour,
         news_requests_last_hour: engine.newsBudget.used(),
@@ -230,6 +232,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         strategies: engine.adaptiveStrategy.listStrategies(),
       },
       executor_error: engine.syncError || (engine.accountState ? null : `no Binance ${s.venue} keys configured`),
+      halted_reason: engine.haltedReason,
+      reconciliation_pending: engine.reconciliationPending,
       diagnostics: engine.diagnostics.slice(0, 30),
       persistence: engine.persistence.diagnostics,
       labelled_total: labelledTotal,
@@ -294,6 +298,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const rows: any[] = [];
     const tape: any[] = [];
     const now = Date.now() / 1000;
+    const regimeSnaps = engine.getRegimeSnapshots();
 
     for (const sym of s.symbols) {
       const st = engine.store.get(sym);
@@ -303,7 +308,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       const d = latestBySym.get(sym);
       const fresh = st.freshnessSummary(now);
       const totalGaps = Object.values(st.missing_candle_gaps).reduce((a, b) => a + b, 0);
-      const regimeSnap = engine.getRegimeSnapshots()[sym];
+      const regimeSnap = regimeSnaps[sym];
       const stratSel = regimeSnap ? engine.adaptiveStrategy.selectForContext(regimeSnap, s) : null;
       rows.push({
         symbol: sym,
@@ -440,9 +445,17 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     res.json({ ...d, probes });
   });
 
+  const parseOptionalRunId = (raw: unknown): { ok: true; value: number | null } | { ok: false } => {
+    if (raw === undefined || raw === null || raw === "") return { ok: true, value: null };
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n <= 0) return { ok: false };
+    return { ok: true, value: n };
+  };
+
   app.get("/api/trades", (req, res) => {
-    const runId = req.query.run ? Number(req.query.run) : null;
-    if (req.query.run && !Number.isFinite(runId)) return res.status(400).json({ error: "invalid run id" });
+    const parsedRun = parseOptionalRunId(req.query.run);
+    if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
+    const runId = parsedRun.value;
     const list = engine.trades.filter((t) => !runId || t.run_id === runId).slice(0, 1000);
     res.json(list);
   });
@@ -473,7 +486,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/news/analyze", requireRateLimit(modelLimiter, "news_analyze"), async (_req, res) => {
-    if (!engine.kairos.configured) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
+    if (!engine.hasReadyAiProvider()) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
     try {
       const analyzed = await engine.analyzeLatestNews(6);
       return res.json({ ok: true, analyzed, headlines: engine.store.context.news.slice(0, 60), forecasts: engine.newsForecasts });
@@ -487,6 +500,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/metrics", (req, res) => {
+    const parsedRun = parseOptionalRunId(req.query.run);
+    if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
     const hours = req.query.hours ? Number(req.query.hours) : null;
     const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
     res.json(
@@ -495,16 +510,18 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         sinceTs,
         tf: req.query.tf ? String(req.query.tf) : null,
         qset: req.query.qset ? String(req.query.qset) : null,
-        runId: req.query.run ? Number(req.query.run) : null,
+        runId: parsedRun.value,
         model: req.query.model ? String(req.query.model) : null,
       })
     );
   });
 
   app.get("/api/validation", (req, res) => {
+    const parsedRun = parseOptionalRunId(req.query.run);
+    if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
     res.json(
       engine.computeValidation({
-        runId: req.query.run ? Number(req.query.run) : null,
+        runId: parsedRun.value,
         model: req.query.model ? String(req.query.model) : null,
         tf: req.query.tf ? String(req.query.tf) : null,
       })
@@ -527,6 +544,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/report", (req, res) => {
+    const parsedRun = parseOptionalRunId(req.query.run);
+    if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
     const hours = req.query.hours ? Number(req.query.hours) : null;
     const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
     const md = engine.renderReport({
@@ -534,7 +553,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       sinceTs,
       tf: req.query.tf ? String(req.query.tf) : null,
       qset: req.query.qset ? String(req.query.qset) : null,
-      runId: req.query.run ? Number(req.query.run) : null,
+      runId: parsedRun.value,
       model: req.query.model ? String(req.query.model) : null,
     });
     res.type("text/markdown").send(md);
@@ -565,6 +584,9 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (enabled && engine.haltedReason) {
       if (!req.body?.clear_halt) {
         return res.status(409).json({ error: `halted: ${engine.haltedReason}. Send clear_halt=true to resume.` });
+      }
+      if (engine.emergencyFailures.some((f) => !f.resolved)) {
+        return res.status(409).json({ error: "Cannot clear halt while unresolved emergency close/protection failures exist; resolve them first" });
       }
       engine.haltedReason = null;
       engine.riskState.halt_origin = null;
@@ -681,7 +703,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.post("/api/decide", requireRateLimit(modelLimiter, "decide"), async (req, res) => {
     const sym = String(req.body?.symbol || "").trim().toUpperCase();
     if (!SYMBOL_RE.test(sym) || !engine.store.state[sym]) return res.status(404).json({ error: "unknown symbol" });
-    if (!engine.kairos.configured) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
+    if (!engine.hasReadyAiProvider()) return res.status(400).json({ error: engine.s.modelNotConfiguredMessage() });
     try {
       const row = await engine.decide(sym, Boolean(req.body?.probe), { manual: true });
       return res.json(row ? engine.decisionView(row) : { skipped: true });
@@ -766,10 +788,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
           throw new Error("exploration_mode must be true/false");
         }
       }
-      if ("probe_rate" in body) engine.probe_rate = Math.max(0, Math.min(Number(body.probe_rate) || 0, 0.5));
+      if ("probe_rate" in body) {
+        engine.probe_rate = Math.max(0, Math.min(Number(body.probe_rate) || 0, 0.5));
+        s.probe_rate = engine.probe_rate;
+      }
       saveEnv({
         ...s.configEnv(parsed),
         ...("exploration_mode" in body ? { CTB_EXPLORATION: s.exploration_mode ? "1" : "0" } : {}),
+        ...("probe_rate" in body ? { CTB_PROBE_RATE: String(engine.probe_rate) } : {}),
       });
       auditSecurity(req, "info", `Settings updated (${Object.keys(body).filter((k) => allowed.includes(k) || k === "probe_rate").join(", ")})`);
       engine.emit("event", engine.recordEvent("info", "settings", "settings updated"));
@@ -839,13 +865,15 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/config", (_req, res) => {
     const s = engine.s;
-    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening").length;
+    const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain").length;
+    const unresolvedEmergencies = engine.emergencyFailures.filter((f) => !f.resolved).length;
     res.json({
       ...s.configView(),
       context: {
         bracket_mode: s.bracket_mode,
         entry_mode: s.entry_mode,
         open_trades: openTrades,
+        unresolved_emergencies: unresolvedEmergencies,
       },
     });
   });
@@ -877,13 +905,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
           });
         }
       }
+      const prevVenue = s.venue;
       for (const [k, v] of Object.entries(ch)) (s as any)[k] = v;
       saveEnv(s.configEnv(ch));
+      engine.invalidateValidationCache?.();
       if ("kairos_max_requests_per_hour" in ch) engine.budget.perHour = ch.kairos_max_requests_per_hour;
       if ("kairos_news_max_per_hour" in ch) engine.newsBudget.perHour = ch.kairos_news_max_per_hour;
       if ("venue" in ch) {
         s.trading_enabled = false;
-        engine.feed.venueRest = s.venue_spec.public_rest;
+        engine.switchVenueRiskState(prevVenue, s.venue);
+        engine.feed.setVenueRest(s.venue_spec.public_rest);
         for (const st of Object.values(engine.store.state)) {
           st.testnet_ticker = {};
         }
@@ -929,6 +960,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       };
     }
     const openTrades = engine.trades.filter((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain").length;
+    const unresolvedEmergencies = engine.emergencyFailures.filter((f) => !f.resolved).length;
     const activeInfo = {
       api_key: keyHint(s.binance_api_key),
       api_secret: keyHint(s.binance_api_secret),
@@ -951,6 +983,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       storage: "vault",
       vault_error: s.vaultError,
       open_trades: openTrades,
+      unresolved_emergencies: unresolvedEmergencies,
       gemini: {
         ...keyHint(s.getModelApiKey("gemini")),
         model_id: s.getModelId("gemini"),
@@ -1104,31 +1137,22 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     for (const sym of dropped) {
       delete engine.store.state[sym];
       delete engine.latest_state[sym];
-      engine.inflight.delete(sym);
     }
     s.symbols = syms;
     engine.store.symbols = [...syms];
     for (const sym of syms) engine.store.get(sym);
     engine.feed.stop();
-    await engine.feed.warmup();
-    engine.feed.start();
+    try {
+      await engine.feed.warmup();
+    } catch (err: any) {
+      engine.recordDiagnostic("market_data", "warn", `Warmup error after symbol update: ${String(err?.message || err)}`);
+    } finally {
+      engine.feed.start();
+    }
     auditSecurity(req, "info", `Universe updated to ${syms.join(", ")}`);
     engine.emit("event", engine.recordEvent("warn", "symbols", `universe updated to ${syms.join(", ")}`));
     engine.emit("settings", { symbols: syms });
     return res.json({ ok: true, symbols: syms, need_rph: need, restarting: false });
-  });
-
-  app.get("/stream", requireAuth, (req, res) => {
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    const sub = (payload: string) => res.write(`data: ${payload}\n\n`);
-    engine.subscribers.add(sub);
-    const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
-    req.on("close", () => {
-      clearInterval(ping);
-      engine.subscribers.delete(sub);
-    });
   });
 
   app.get("/api/risk-incidents", (_req, res) => {
@@ -1223,7 +1247,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/consensus/:symbol", (req, res) => {
     const symbol = String(req.params.symbol || "").trim().toUpperCase();
-    if (!symbol) return res.status(400).json({ error: "symbol required" });
+    if (!symbol || !SYMBOL_RE.test(symbol)) return res.status(400).json({ error: "valid symbol is required" });
     const summary = engine.getConsensusSummary(symbol, 20);
     return res.json({
       symbol,
@@ -1328,7 +1352,11 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.post("/api/strategies/mode", requireRateLimit(controlLimiter, "strategies_mode"), (req, res) => {
     try {
-      const mode = req.body?.mode === "pinned" ? "pinned" : "auto";
+      const rawMode = String(req.body?.mode ?? "").trim().toLowerCase();
+      if (rawMode !== "auto" && rawMode !== "pinned") {
+        return res.status(400).json({ error: 'mode must be "auto" or "pinned"' });
+      }
+      const mode = rawMode as "auto" | "pinned";
       const pinnedId = req.body?.pinned_strategy_id != null ? String(req.body.pinned_strategy_id) : undefined;
       const out = engine.setAdaptiveStrategyMode(mode, pinnedId);
       auditSecurity(req, "info", `Adaptive strategy mode set to ${out.adaptive_strategy_mode} (${out.pinned_strategy_id || "auto"})`);
@@ -1378,7 +1406,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/accounting", (req, res) => {
     const scopeAll = String(req.query.scope || "") === "all";
-    const runId = scopeAll ? null : (req.query.run ? Number(req.query.run) : (engine.run?.id ?? null));
+    const parsedRun = parseOptionalRunId(req.query.run);
+    if (!scopeAll && !parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
+    const explicitRunId = parsedRun.ok ? parsedRun.value : null;
+    const runId = scopeAll ? null : (explicitRunId ?? (engine.run?.id ?? null));
     const ledger = engine.getAccountingLedger(runId);
     const partialCloses = engine.trades
       .filter((t) => (!runId || t.run_id === runId) && Array.isArray(t.partial_closes) && t.partial_closes.length > 0)
@@ -1559,8 +1590,9 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
       return;
     }
 
+    const clientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const watch = { symbol: engine.s.symbols[0] || "BTCUSDT", tf: engine.s.decision_tf || "5" };
-    engine.feed.watch(watch.symbol, watch.tf);
+    engine.feed.setClientWatch(clientId, watch.symbol, watch.tf);
     const lastSent = new Map<string, string>();
 
     const sub = (payload: string) => {
@@ -1574,7 +1606,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
         if (m?.op === "watch") {
           if (m.symbol && engine.s.symbols.includes(m.symbol)) watch.symbol = m.symbol;
           if (m.tf && (TIMEFRAMES as readonly string[]).includes(m.tf)) watch.tf = m.tf;
-          engine.feed.watch(watch.symbol, watch.tf);
+          engine.feed.setClientWatch(clientId, watch.symbol, watch.tf);
         }
       } catch {
         // ignore invalid client frames
@@ -1634,6 +1666,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
 
     ws.on("close", () => {
       clearInterval(timer);
+      engine.feed.clearClientWatch(clientId);
       engine.subscribers.delete(sub);
     });
   });

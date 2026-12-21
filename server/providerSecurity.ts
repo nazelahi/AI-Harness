@@ -349,16 +349,24 @@ function pinnedHttpRequest(
       }
     };
 
+    const cleanHostname = u.hostname.replace(/^\[|\]$/g, "");
+    const reqHeaders: http.OutgoingHttpHeaders = { ...(opts.headers || {}) };
+    if (opts.body !== undefined) {
+      const hasLen = Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-length" || k.toLowerCase() === "transfer-encoding");
+      if (!hasLen) {
+        reqHeaders["Content-Length"] = String(Buffer.byteLength(opts.body));
+      }
+    }
     const req = mod.request(
       {
         protocol: u.protocol,
-        hostname: u.hostname.replace(/^\[|\]$/g, ""),
+        hostname: cleanHostname,
         port: u.port ? Number(u.port) : isHttps ? 443 : 80,
         path: `${u.pathname}${u.search}`,
         method: opts.method,
-        headers: opts.headers,
+        headers: reqHeaders,
         timeout: opts.timeoutMs,
-        ...(isHttps ? { servername: net.isIP(u.hostname) ? undefined : u.hostname } : {}),
+        ...(isHttps ? { servername: net.isIP(cleanHostname) ? undefined : cleanHostname } : {}),
         // Pin DNS to the exact pre-validated address to eliminate TOCTOU DNS rebinding.
         lookup: (_hostname, lookupOptsOrCb, maybeCb) => {
           const cb = typeof lookupOptsOrCb === "function" ? lookupOptsOrCb : maybeCb;
@@ -424,13 +432,6 @@ function pinnedHttpRequest(
     const onAbort = () => {
       req.destroy(new Error("Request aborted"));
     };
-    if (opts.signal) {
-      if (opts.signal.aborted) {
-        req.destroy(new Error("Request aborted"));
-        return;
-      }
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
 
     req.on("timeout", () => {
       req.destroy(new Error(`Request timed out after ${opts.timeoutMs}ms`));
@@ -442,6 +443,14 @@ function pinnedHttpRequest(
         reject(err);
       }
     });
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        req.destroy(new Error("Request aborted"));
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     if (opts.body !== undefined) {
       req.write(opts.body);

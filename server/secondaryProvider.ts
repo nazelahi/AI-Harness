@@ -6,8 +6,8 @@ import {
   type DnsLookupFn,
 } from "./providerSecurity.ts";
 
-export type SecondaryProviderMode = "auto" | "apple" | "openai_compatible" | "apple_bridge";
-export type SecondaryProviderKind = "apple" | "openai_compatible" | "apple_bridge";
+export type SecondaryProviderMode = "auto" | "gemini" | "apple" | "openai_compatible" | "apple_bridge";
+export type SecondaryProviderKind = "gemini" | "apple" | "openai_compatible" | "apple_bridge";
 
 export interface SecondaryForecastResponse {
   raw: Record<string, any>;

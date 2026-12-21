@@ -162,6 +162,17 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   engine?.stop();
-  server?.close();
-  closeDbFn?.();
+  let dbClosed = false;
+  const finishClose = () => {
+    if (dbClosed) return;
+    dbClosed = true;
+    closeDbFn?.();
+  };
+  if (server && typeof server.close === "function") {
+    server.close(finishClose);
+    const t = setTimeout(finishClose, 1500);
+    t.unref?.();
+  } else {
+    finishClose();
+  }
 });

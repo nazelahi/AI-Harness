@@ -114,8 +114,6 @@ function syncTickTimer() {
       const next: MacOSToast[] = [];
       for (const t of toasts) {
         if (t.paused) {
-          // Keep relative timestamp fresh while hovered/paused
-          changed = true;
           next.push(t);
           continue;
         }
@@ -218,7 +216,8 @@ export function notifySignal(dec: any, opts?: { force?: boolean }) {
   const isDn = action === "short";
   const slPct = dec.sl_bp ? dec.sl_bp / 100 : null;
   const tpPct = dec.tp_bp ? dec.tp_bp / 100 : null;
-  const evVal = isUp ? dec.ev_long_r : isDn ? dec.ev_short_r : Math.max(dec.ev_long_r || 0, dec.ev_short_r || 0);
+  const flatEvCandidates = [dec.ev_long_r, dec.ev_short_r].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const evVal = isUp ? dec.ev_long_r : isDn ? dec.ev_short_r : flatEvCandidates.length ? Math.max(...flatEvCandidates) : null;
 
   const details: ToastDetail[] = [];
   if (dec.price) {
@@ -282,14 +281,14 @@ export function notifySignal(dec: any, opts?: { force?: boolean }) {
 export function notifyTrade(tr: any, opts?: { force?: boolean }) {
   if (!tr || !tr.symbol) return;
   if (!opts?.force && notifyScope === "signals_only") return;
-  const isClosed = tr.status === "closed" || tr.close_reason;
+  const isClosed = tr.status === "closed" || Boolean(tr.close_reason) || Boolean(tr.reason);
   const dedupKey = `trd_${tr.id || ""}_${tr.order_id || ""}_${tr.symbol}_${tr.status || "open"}`;
   if (!recordRecent(dedupKey)) return;
   // Also mark cross-source trade/event key so companion `event` frame does not trigger a duplicate toast
   recordRecent(`trd_ev_${tr.symbol}_${isClosed ? "close" : "open"}`, 2500);
 
   const action = tr.side ? tr.side.toLowerCase() : "buy";
-  const isMaker = !!tr.is_maker;
+  const isMaker = Boolean(tr.is_maker) || tr.entry_mode === "maker";
 
   // Play macOS Trade Execution Chime
   sound.playTradeSound(isClosed ? "close" : "open");
@@ -301,11 +300,13 @@ export function notifyTrade(tr: any, opts?: { force?: boolean }) {
   if (tr.price || tr.entry_price) {
     details.push({ label: "Price", value: px(tr.price || tr.entry_price) });
   }
-  if (isClosed && tr.pnl_usdt != null) {
-    const pnl = Number(tr.pnl_usdt);
+  const rawPnl = tr.net_pnl_usdt ?? tr.pnl_usdt;
+  if (isClosed && rawPnl != null) {
+    const pnl = Number(rawPnl);
+    const absPnl = Math.abs(pnl);
     details.push({
       label: "PnL",
-      value: `${pnl >= 0 ? "+" : ""}$${usd(pnl)}`,
+      value: `${pnl >= 0 ? "+$" : "−$"}${absPnl < 1000 ? fx(absPnl, 2) : usd(absPnl)}`,
       tone: pnl >= 0 ? "up" : "dn",
     });
   }

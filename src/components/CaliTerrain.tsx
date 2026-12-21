@@ -129,6 +129,7 @@ function useLiveBars(): Bar[] | null {
 export function CaliTerrain() {
   const data = useReadings((x) => x.data);
   const loading = useReadings((x) => x.loading);
+  const error = useReadings((x) => x.error);
   const mkt = useStore((s) => s.mkt);
   const viewHidden = useStore((s) => s.view !== "mon");
   const hiddenRef = useRef(viewHidden);
@@ -146,14 +147,14 @@ export function CaliTerrain() {
   const [opacity, setOpacity] = useState(0.85);
 
   useEffect(() => {
-    if (mkt?.symbol && data?.symbol !== mkt.symbol) {
+    if (mkt?.symbol && !loading && !error && data?.symbol !== mkt.symbol) {
       loadReadings().catch(() => {});
     }
-  }, [mkt?.symbol, data?.symbol]);
+  }, [mkt?.symbol, data?.symbol, loading, error]);
 
   const sameTf = !!data && !!mkt && Number(data.tf) === Number(mkt.tf);
   const model = useMemo(() => (sameTf && bars && data ? buildModel(bars, data, Number(mkt.tf) || 5) : null), [sameTf, bars, data, mkt?.tf]);
-  const pd = Math.max(decimalsOf(mkt?.ticker?.lastPrice), 0);
+  const pd = Math.max(decimalsOf(mkt?.ticker?.lastPrice || bars?.[bars.length - 1]?.close), 0);
 
   // renderer and the fixed camera: once
   useEffect(() => {
@@ -456,6 +457,7 @@ function CurrentCandle({ bar, pd }: { bar: Bar; pd: number }) {
             fill={up ? "var(--up)" : "var(--info)"} />
         </svg>
         <div className="ns-cur-l">
+          <span style={{ top: y(hi) }} className="muted">H {fx(hi, pd)}</span>
           <span style={{ top: y(up ? bar.close : bar.open) }}>– {up ? "C" : "O"} {fx(up ? bar.close : bar.open, pd)}</span>
           <span style={{ top: y(up ? bar.open : bar.close) }} className="muted">{up ? "O" : "C"} {fx(up ? bar.open : bar.close, pd)}</span>
           <span style={{ top: y(lo) }} className="muted">L {fx(lo, pd)}</span>

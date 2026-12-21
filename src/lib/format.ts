@@ -27,8 +27,16 @@ export const usd = (x: Num): string => {
 /** Exchange price string -> thousands separators, original decimals preserved. */
 export const px = (s: Num): string => {
   if (!isNum(s)) return "—";
-  const [i, f] = String(s).split(".");
-  return Number(i).toLocaleString("en-US") + (f !== undefined ? "." + f : "");
+  let raw = String(s).trim();
+  const neg = raw.startsWith("-") && Number(raw) < 0;
+  if (raw.startsWith("-")) raw = raw.slice(1);
+  if (/[eE]/.test(raw)) {
+    const n = Math.abs(Number(raw));
+    if (!Number.isFinite(n)) return "—";
+    raw = n.toFixed(12).replace(/\.?0+$/, "") || "0";
+  }
+  const [i, f] = raw.split(".");
+  return (neg ? "-" : "") + Number(i).toLocaleString("en-US") + (f !== undefined ? "." + f : "");
 };
 
 export const decimalsOf = (s: Num): number => (String(s ?? "").split(".")[1] || "").length;

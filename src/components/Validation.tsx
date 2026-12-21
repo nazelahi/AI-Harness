@@ -101,8 +101,10 @@ export function ValidationView() {
   const handlePromoteStrategy = async (id: string, target: string) => {
     setActionBusy(true);
     try {
-      await post(`/api/strategies/${id}/promote`, {
+      await post(`/api/strategies/${encodeURIComponent(id)}/promote`, {
         target,
+        ...(target === "PAPER_VALIDATED" ? { paper_validated: true } : {}),
+        ...(target === "TESTNET_VALIDATED" ? { testnet_validated: true } : {}),
         ...(target === "APPROVED" ? { operator_approved: true } : {}),
         notes: "Dashboard operator action",
       });
@@ -119,11 +121,11 @@ export function ValidationView() {
     <div className="toolbar">
       <b><PhIcon code="VALID" size={18} />Validation, independent windows</b>
       <select value={f.model} onChange={(e) => setF({ ...f, model: e.target.value })}>
-        <option value="">Active model</option>
+        <option value="">All models</option>
         {Object.entries<any>(models).map(([p, m]) => <option key={p} value={p}>{m.label}</option>)}
       </select>
       <select value={f.tf} onChange={(e) => setF({ ...f, tf: e.target.value })}>
-        <option value="">Active trading timeframe</option>
+        <option value="">All trading timeframes</option>
         {st && Object.entries<any>(st.tf_profiles).map(([tf, p]) => <option key={tf} value={tf}>Trading every {p.label.toLowerCase()}</option>)}
       </select>
       <select value={f.run} onChange={(e) => setF({ ...f, run: e.target.value })} aria-label="Filter by run">
@@ -239,7 +241,25 @@ export function ValidationView() {
                               Pin
                             </button>
                           ) : null}
-                          {state === "SUSPENDED" || state === "TESTNET_VALIDATED" ? (
+                          {state === "EXPERIMENTAL" ? (
+                            <button
+                              className="btn sm"
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => handlePromoteStrategy(rec.strategy_id, "PAPER_VALIDATED")}
+                            >
+                              Paper Validated
+                            </button>
+                          ) : state === "PAPER_VALIDATED" ? (
+                            <button
+                              className="btn sm"
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => handlePromoteStrategy(rec.strategy_id, "TESTNET_VALIDATED")}
+                            >
+                              Testnet Validated
+                            </button>
+                          ) : state === "SUSPENDED" || state === "TESTNET_VALIDATED" ? (
                             <button
                               className="btn sm primary"
                               type="button"
@@ -353,7 +373,7 @@ export function ValidationView() {
                               const isSelf = i === j;
                               const tone = isSelf ? "muted" : val > 0.75 ? "dn" : val < 0.2 ? "up" : "";
                               return (
-                                <td key={j} className={`r ${tone}`} style={{ background: !isSelf ? `rgba(45, 212, 191, ${Math.max(0, val) * 0.15})` : undefined }}>
+                                <td key={j} className={`r ${tone}`} style={{ background: !isSelf ? `color-mix(in srgb, var(--accent-hi) ${Math.round(Math.max(0, val) * 18)}%, transparent)` : undefined }}>
                                   {isSelf ? "1.00" : fx(val, 2)}
                                 </td>
                               );

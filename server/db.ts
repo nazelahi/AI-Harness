@@ -24,15 +24,12 @@ export function resolveDataDir(): string {
   if (envDir) return envDir;
   const cwd = process.cwd();
   if (path.parse(cwd).root === cwd) return path.join(os.homedir(), ".ai-harness", "data");
+  const legacyDir = path.join(cwd, "data");
+  if (fs.existsSync(path.join(legacyDir, "calibrain.db"))) return legacyDir;
   return path.resolve(cwd, ".data");
 }
 
 export function getDataDir(): string {
-  const cwd = process.cwd();
-  if (!process.env.CALIBRAIN_DATA_DIR?.trim() && path.parse(cwd).root !== cwd) {
-    const legacyDir = path.join(cwd, "data");
-    if (fs.existsSync(path.join(legacyDir, "calibrain.db"))) return legacyDir;
-  }
   return resolveDataDir();
 }
 
@@ -244,11 +241,24 @@ function migrateDb(conn: SqliteDb): void {
 }
 
 export function initDb(): SqliteDb | null {
-  if (db) return db;
+  const desiredPath = getDbPath();
+  if (db) {
+    if (dbPathResolved === desiredPath) return db;
+    try {
+      db.close();
+    } catch {
+      // ignore close errors during path switch
+    }
+    db = null;
+    dbPathResolved = null;
+  }
   try {
     // Node 22.5+ / 24 built-in SQLite (no native C++ rebuild needed for Electron)
-    const require = createRequire(import.meta.url);
-    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string) => SqliteDb };
+    const req =
+      typeof require === "function"
+        ? require
+        : createRequire(import.meta.url || path.resolve(process.cwd(), "package.json"));
+    const { DatabaseSync } = req("node:sqlite") as { DatabaseSync: new (p: string) => SqliteDb };
     const dir = getDataDir();
     fs.mkdirSync(dir, { recursive: true });
     const filePath = getDbPath();

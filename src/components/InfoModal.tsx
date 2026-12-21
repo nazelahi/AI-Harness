@@ -152,7 +152,7 @@ const CONTROL_DETAILS: Record<ControlKey, { title: string; badge: string; desc: 
   keys: {
     title: "API Keys & AI Model",
     badge: "Provider Credentials",
-    desc: "Connects your AI provider (Gemini or on-device Apple Intelligence) and your Binance Testnet or Live Futures API keys.",
+    desc: "Connects your AI provider (Gemini, OpenAI-compatible, Apple Bridge, or on-device Apple Intelligence) and your Binance Testnet or Live Futures API keys.",
     tip: "Keys are stored encrypted on the server.",
   },
   stop: {
@@ -463,25 +463,25 @@ function ScreenThumb({ kind }: { kind: State["view"] }) {
   if (kind === "mon") {
     return (
       <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-        <rect x="4" y="4" width="42" height="68" rx="4" fill="rgba(45,212,191,0.12)" stroke="rgba(45,212,191,0.3)" />
-        <rect x="52" y="4" width="76" height="44" rx="4" fill="rgba(45,212,191,0.12)" stroke="rgba(45,212,191,0.3)" />
-        <polyline points="58,36 72,28 84,33 98,18 112,24 122,14" fill="none" stroke="#2ee0a5" strokeWidth="1.8" />
-        <rect x="134" y="4" width="42" height="44" rx="4" fill="rgba(46,224,165,0.14)" stroke="rgba(46,224,165,0.4)" />
-        <rect x="52" y="52" width="124" height="20" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.25)" />
+        <rect x="4" y="4" width="42" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <rect x="52" y="4" width="76" height="44" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <polyline points="58,36 72,28 84,33 98,18 112,24 122,14" fill="none" stroke="var(--up)" strokeWidth="1.8" />
+        <rect x="134" y="4" width="42" height="44" rx="4" fill="color-mix(in srgb, var(--up) 14%, transparent)" stroke="color-mix(in srgb, var(--up) 40%, transparent)" />
+        <rect x="52" y="52" width="124" height="20" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
       </svg>
     );
   }
   if (kind === "eval") {
     return (
       <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-        <rect x="4" y="4" width="84" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-        <line x1="14" y1="62" x2="78" y2="14" stroke="rgba(148,163,184,0.35)" strokeDasharray="3 2" />
-        <polyline points="14,60 32,48 50,34 66,22 78,15" fill="none" stroke="#2dd4bf" strokeWidth="2" />
-        <rect x="94" y="4" width="82" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-        <rect x="106" y="40" width="12" height="22" rx="2" fill="#2ee0a5" />
-        <rect x="124" y="28" width="12" height="34" rx="2" fill="#2dd4bf" />
-        <rect x="142" y="48" width="12" height="14" rx="2" fill="#f46b65" />
-        <rect x="160" y="22" width="12" height="40" rx="2" fill="#2ee0a5" />
+        <rect x="4" y="4" width="84" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <line x1="14" y1="62" x2="78" y2="14" stroke="var(--faint)" strokeDasharray="3 2" />
+        <polyline points="14,60 32,48 50,34 66,22 78,15" fill="none" stroke="var(--accent-hi)" strokeWidth="2" />
+        <rect x="94" y="4" width="82" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <rect x="106" y="40" width="12" height="22" rx="2" fill="var(--up)" />
+        <rect x="124" y="28" width="12" height="34" rx="2" fill="var(--accent-hi)" />
+        <rect x="142" y="48" width="12" height="14" rx="2" fill="var(--down)" />
+        <rect x="160" y="22" width="12" height="40" rx="2" fill="var(--up)" />
       </svg>
     );
   }
@@ -502,37 +502,37 @@ function ScreenThumb({ kind }: { kind: State["view"] }) {
   if (kind === "trades") {
     return (
       <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-        <rect x="4" y="4" width="172" height="20" rx="4" fill="rgba(45,212,191,0.16)" stroke="rgba(45,212,191,0.32)" />
-        <rect x="4" y="28" width="172" height="44" rx="4" fill="rgba(45,212,191,0.08)" stroke="rgba(45,212,191,0.25)" />
-        <polyline points="12,64 38,56 64,58 92,42 122,45 148,34 168,32" fill="none" stroke="#2ee0a5" strokeWidth="2" />
+        <rect x="4" y="4" width="172" height="20" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <rect x="4" y="28" width="172" height="44" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <polyline points="12,64 38,56 64,58 92,42 122,45 148,34 168,32" fill="none" stroke="var(--up)" strokeWidth="2" />
       </svg>
     );
   }
   if (kind === "news") {
     return (
       <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-        <rect x="4" y="4" width="84" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-        <rect x="12" y="14" width="68" height="8" rx="2" fill="rgba(45,212,191,0.45)" />
+        <rect x="4" y="4" width="84" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <rect x="12" y="14" width="68" height="8" rx="2" fill="color-mix(in srgb, var(--accent-hi) 45%, transparent)" />
         <rect x="12" y="28" width="54" height="6" rx="2" fill="rgba(148,163,184,0.35)" />
-        <rect x="12" y="42" width="66" height="8" rx="2" fill="rgba(46,224,165,0.4)" />
-        <rect x="92" y="4" width="84" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-        <rect x="100" y="14" width="66" height="8" rx="2" fill="rgba(217,164,38,0.45)" />
+        <rect x="12" y="42" width="66" height="8" rx="2" fill="color-mix(in srgb, var(--up) 40%, transparent)" />
+        <rect x="92" y="4" width="84" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+        <rect x="100" y="14" width="66" height="8" rx="2" fill="color-mix(in srgb, var(--warn) 45%, transparent)" />
         <rect x="100" y="28" width="58" height="6" rx="2" fill="rgba(148,163,184,0.35)" />
-        <rect x="100" y="42" width="62" height="8" rx="2" fill="rgba(45,212,191,0.35)" />
+        <rect x="100" y="42" width="62" height="8" rx="2" fill="color-mix(in srgb, var(--accent-hi) 35%, transparent)" />
       </svg>
     );
   }
   return (
     <svg viewBox="0 0 180 76" width="100%" className="sthumb">
-      <rect x="4" y="4" width="84" height="68" rx="4" fill="rgba(45,212,191,0.1)" stroke="rgba(45,212,191,0.3)" />
-      <rect x="12" y="14" width="22" height="7" rx="2" fill="#2ee0a5" />
+      <rect x="4" y="4" width="84" height="68" rx="4" fill="var(--accent-soft)" stroke="var(--line)" />
+      <rect x="12" y="14" width="22" height="7" rx="2" fill="var(--up)" />
       <rect x="38" y="14" width="42" height="7" rx="2" fill="rgba(148,163,184,0.3)" />
-      <rect x="12" y="28" width="22" height="7" rx="2" fill="#2dd4bf" />
+      <rect x="12" y="28" width="22" height="7" rx="2" fill="var(--accent-hi)" />
       <rect x="38" y="28" width="38" height="7" rx="2" fill="rgba(148,163,184,0.3)" />
-      <rect x="92" y="4" width="84" height="68" rx="4" fill="rgba(244,107,101,0.08)" stroke="rgba(45,212,191,0.3)" />
-      <rect x="100" y="14" width="22" height="7" rx="2" fill="#f46b65" />
+      <rect x="92" y="4" width="84" height="68" rx="4" fill="color-mix(in srgb, var(--down) 10%, transparent)" stroke="var(--line)" />
+      <rect x="100" y="14" width="22" height="7" rx="2" fill="var(--down)" />
       <rect x="126" y="14" width="42" height="7" rx="2" fill="rgba(148,163,184,0.3)" />
-      <rect x="100" y="28" width="22" height="7" rx="2" fill="#d9a426" />
+      <rect x="100" y="28" width="22" height="7" rx="2" fill="var(--warn)" />
       <rect x="126" y="28" width="38" height="7" rx="2" fill="rgba(148,163,184,0.3)" />
     </svg>
   );

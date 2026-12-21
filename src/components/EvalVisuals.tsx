@@ -319,7 +319,7 @@ export function CalibrationCurvePanel({
           )}
           {hasS && (
             <span className="ev-leg">
-              <i className="sw" style={{ background: "#38bdf8" }} />
+              <i className="sw" style={{ background: "var(--info)" }} />
               Short ECE <b className="mono">{fx(shortCal.ece, 3)}</b>
             </span>
           )}
@@ -328,18 +328,18 @@ export function CalibrationCurvePanel({
 
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg">
         {/* ±5pp ideal corridor */}
-        <polygon points={bandPoly} fill="rgba(45, 212, 191, 0.06)" />
+        <polygon points={bandPoly} fill="color-mix(in srgb, var(--accent-hi) 7%, transparent)" />
         {[0, 0.25, 0.5, 0.75, 1].map((t) => (
           <g key={t}>
-            <line x1={x(t)} x2={x(t)} y1={y(0)} y2={y(1)} stroke="rgba(45, 212, 191, 0.1)" />
-            <line x1={x(0)} x2={x(1)} y1={y(t)} y2={y(t)} stroke="rgba(45, 212, 191, 0.1)" />
+            <line x1={x(t)} x2={x(t)} y1={y(0)} y2={y(1)} stroke="var(--line-2)" />
+            <line x1={x(0)} x2={x(1)} y1={y(t)} y2={y(t)} stroke="var(--line-2)" />
             <text x={x(t)} y={y(0) + 14} textAnchor="middle">{Math.round(t * 100)}%</text>
             <text x={PL - 8} y={y(t) + 3} textAnchor="end">{Math.round(t * 100)}%</text>
           </g>
         ))}
         {/* Ideal calibration diagonal */}
-        <line x1={x(0)} y1={y(0)} x2={x(1)} y2={y(1)} stroke="#586e75" strokeDasharray="4 4" strokeWidth={1.2} />
-        <text x={x(0.86)} y={y(0.92)} textAnchor="middle" fill="#657b83">y = x ideal (±5pp band)</text>
+        <line x1={x(0)} y1={y(0)} x2={x(1)} y2={y(1)} stroke="var(--faint)" strokeDasharray="4 4" strokeWidth={1.2} />
+        <text x={x(0.86)} y={y(0.92)} textAnchor="middle" fill="var(--muted)">y = x ideal (±5pp band)</text>
 
         {/* Long series */}
         {showL && (
@@ -387,12 +387,12 @@ export function CalibrationCurvePanel({
                 x2={x(b.mean_pred)}
                 y1={y(b.mean_pred)}
                 y2={y(b.observed)}
-                stroke="rgba(56, 189, 248, 0.36)"
+                stroke="color-mix(in srgb, var(--info) 38%, transparent)"
                 strokeWidth={1.4}
               />
             ))}
             {sBins.length > 1 && (
-              <path d={toPath(sBins)} fill="none" stroke="#38bdf8" strokeWidth={2.2} strokeLinejoin="round" />
+              <path d={toPath(sBins)} fill="none" stroke="var(--info)" strokeWidth={2.2} strokeLinejoin="round" />
             )}
             {sBins.map((b) => {
               const gap = (b.observed - b.mean_pred) * 100;
@@ -402,7 +402,7 @@ export function CalibrationCurvePanel({
                   cx={x(b.mean_pred)}
                   cy={y(b.observed)}
                   r={4.2 + 5.8 * Math.sqrt(b.n / mxN)}
-                  fill="#38bdf8"
+                  fill="var(--info)"
                   fillOpacity={0.88}
                   stroke="var(--svg-cutout)"
                   strokeWidth={2}
@@ -414,7 +414,7 @@ export function CalibrationCurvePanel({
         )}
 
         {/* Sample density strip along bottom */}
-        <line x1={PL} x2={W - PR} y1={densityY0} y2={densityY0} stroke="rgba(45, 212, 191, 0.14)" />
+        <line x1={PL} x2={W - PR} y1={densityY0} y2={densityY0} stroke="var(--line)" />
         <text x={PL - 8} y={densityY0 - 4} textAnchor="end" fontSize={9}>n</text>
         {showL &&
           lBins.map((b) => {
@@ -444,7 +444,7 @@ export function CalibrationCurvePanel({
                 width={showL ? 4.5 : 8}
                 height={bh}
                 rx={1.5}
-                fill="#38bdf8"
+                fill="var(--info)"
                 opacity={0.55}
                 data-tip={`Short bin n = ${b.n} at ${(100 * b.mean_pred).toFixed(0)}%`}
               />
@@ -495,7 +495,7 @@ export function EvMonotonicityVisual({
   return (
     <>
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg">
-        <line x1={PL} x2={W - PR} y1={y0} y2={y0} stroke="#586e75" strokeDasharray="3 3" />
+        <line x1={PL} x2={W - PR} y1={y0} y2={y0} stroke="var(--faint)" strokeDasharray="3 3" />
         <text x={PL - 7} y={y0 + 3} textAnchor="end">0.00R</text>
         <text x={PL - 7} y={PT + 6} textAnchor="end">{sg(hi, 2)}R</text>
         {lo < 0 && <text x={PL - 7} y={H - PB} textAnchor="end">{sg(lo, 2)}R</text>}
@@ -577,7 +577,7 @@ export function PitHistogramVisual({ pit, horizon, pending, etaS }: { pit?: numb
     <>
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg">
         {/* 15-25% ideal tolerance band */}
-        <rect x={PL} y={y25} width={W - PL - PR} height={Math.max(0, y15 - y25)} fill="rgba(45, 212, 191, 0.08)" />
+        <rect x={PL} y={y25} width={W - PL - PR} height={Math.max(0, y15 - y25)} fill="color-mix(in srgb, var(--accent-hi) 9%, transparent)" />
         {[0, 20, 40].filter((t) => t <= maxPct + 2).map((t) => (
           <g key={t}>
             <line
@@ -585,7 +585,7 @@ export function PitHistogramVisual({ pit, horizon, pending, etaS }: { pit?: numb
               x2={W - PR}
               y1={y(t)}
               y2={y(t)}
-              stroke={t === 20 ? "var(--accent-hi)" : "rgba(45, 212, 191, 0.12)"}
+              stroke={t === 20 ? "var(--accent-hi)" : "var(--line-2)"}
               strokeDasharray={t === 20 ? "4 4" : undefined}
               strokeOpacity={t === 20 ? 0.65 : 1}
             />
@@ -727,7 +727,7 @@ export function TradingPerformanceVisual({ t, venueName }: { t: any; venueName: 
                 x2={W - PR}
                 y1={y(v)}
                 y2={y(v)}
-                stroke={v === 0 ? "#586e75" : "rgba(45, 212, 191, 0.1)"}
+                stroke={v === 0 ? "var(--faint)" : "var(--line-2)"}
                 strokeDasharray={v === 0 ? "4 4" : undefined}
               />
               <text x={PL - 8} y={y(v) + 3} textAnchor="end">
@@ -988,7 +988,7 @@ export function BaseRateDumbbellVisual({
               key={k}
               data-tip={`${k} (n=${r.n})\nModel Brier: ${fx(bm, 4)} vs Base rates: ${fx(bb, 4)}\nSkill vs base: ${sg(r.kairos_skill_vs_base, 3)}\nw in use: ${fx(wInUse, 2)}${fitted ? " (fitted)" : " (prior)"} · best w: ${fx(bestW, 2)}`}
             >
-              <line x1={PL} x2={W - PR} y1={cy} y2={cy} stroke="rgba(45, 212, 191, 0.1)" />
+              <line x1={PL} x2={W - PR} y1={cy} y2={cy} stroke="var(--line-2)" />
               <text x={PL - 8} y={cy + 3} textAnchor="end" style={{ fill: "var(--warn)", fontWeight: 600 }}>
                 {k}
               </text>

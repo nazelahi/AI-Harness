@@ -153,6 +153,7 @@ export function validatePasscodeFormat(passcode: string): { ok: true; clean: str
 export class AuthManager {
   private authFilePath: string;
   private revokedPath: string;
+  private lockoutsPath: string;
   private signingSecret: string;
   private revokedJtis = new Map<string, number>();
   private claimedRecord: AuthFileData | null = null;
@@ -164,6 +165,7 @@ export class AuthManager {
     const defaultDir = resolveDataDir();
     this.authFilePath = opts.authFilePath || path.join(defaultDir, "auth.json");
     this.revokedPath = `${this.authFilePath}.revoked.json`;
+    this.lockoutsPath = `${this.authFilePath}.lockouts.json`;
     let secret = (opts.signingSecret || process.env.CALIBRAIN_SESSION_SECRET?.trim() || "").trim();
     if (secret.length < 32) {
       const persisted = readKvFromDb("session_signing_secret")?.trim();
@@ -177,6 +179,7 @@ export class AuthManager {
     this.signingSecret = secret;
     this.loadClaimed();
     this.loadRevoked();
+    this.loadLockouts();
   }
 
   private get envAccessToken(): string {
@@ -260,8 +263,66 @@ export class AuthManager {
     }
   }
 
+  private loadLockouts(): void {
+    try {
+      if (!fs.existsSync(this.lockoutsPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.lockoutsPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(parsed)) {
+        const rec = v as { count?: number; lockoutUntilMs?: number; lastFailMs?: number };
+        if (!rec || typeof rec.count !== "number" || typeof rec.lockoutUntilMs !== "number") continue;
+        const activeLockout = rec.lockoutUntilMs > now;
+        const freshFail = typeof rec.lastFailMs === "number" && now - rec.lastFailMs <= MAX_LOCKOUT_SEC * 1000;
+        if (activeLockout || freshFail) {
+          this.failByIp.set(k, {
+            count: rec.count,
+            lockoutUntilMs: rec.lockoutUntilMs,
+            lastFailMs: rec.lastFailMs,
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt lockout file; do not block startup.
+    }
+  }
+
+  private saveLockouts(): void {
+    try {
+      const now = Date.now();
+      const obj: Record<string, { count: number; lockoutUntilMs: number; lastFailMs?: number }> = {};
+      for (const [k, v] of this.failByIp.entries()) {
+        const activeLockout = v.lockoutUntilMs > now;
+        const freshFail = typeof v.lastFailMs === "number" && now - v.lastFailMs <= MAX_LOCKOUT_SEC * 1000;
+        if (activeLockout || freshFail) {
+          obj[k] = v;
+        }
+      }
+      if (Object.keys(obj).length === 0) {
+        if (fs.existsSync(this.lockoutsPath)) fs.unlinkSync(this.lockoutsPath);
+        return;
+      }
+      const dir = path.dirname(this.lockoutsPath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.lockoutsPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, this.lockoutsPath);
+    } catch {
+      // Best-effort persistence; in-memory lockout still applies this process.
+    }
+  }
+
   private hashPasscode(passcode: string, saltHex: string): string {
     return crypto.scryptSync(passcode, Buffer.from(saltHex, "hex"), 64).toString("hex");
+  }
+
+  private hashPasscodeAsync(passcode: string, saltHex: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      crypto.scrypt(passcode, Buffer.from(saltHex, "hex"), 64, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey.toString("hex"));
+      });
+    });
   }
 
   getMode(): "env_token" | "claimed" | "unclaimed" {
@@ -413,10 +474,12 @@ export class AuthManager {
     if (cur.count >= MAX_FAILS_BEFORE_LOCKOUT) {
       const retrySec = Math.min(MAX_LOCKOUT_SEC, 60 * Math.pow(2, cur.count - MAX_FAILS_BEFORE_LOCKOUT));
       cur.lockoutUntilMs = now + retrySec * 1000;
-      this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number });
+      this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number; lastFailMs?: number });
+      this.saveLockouts();
       throw new AuthLockoutError(retrySec);
     }
-    this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number });
+    this.failByIp.set(clientKey, cur as { count: number; lockoutUntilMs: number; lastFailMs?: number });
+    this.saveLockouts();
     const left = MAX_FAILS_BEFORE_LOCKOUT - cur.count;
     throw new Error(cur.count >= 2 ? `${label} (${left} attempt${left === 1 ? "" : "s"} left)` : label);
   }
@@ -424,6 +487,7 @@ export class AuthManager {
   private clearFailures(clientKey?: string): void {
     if (clientKey) this.failByIp.delete(clientKey);
     else this.failByIp.clear();
+    this.saveLockouts();
   }
 
   claim(passcode: string): { token: string; expiresAt: number } {
@@ -504,22 +568,106 @@ export class AuthManager {
     this.clearFailures();
     return this.issueSessionToken("operator", generation);
   }
+
+  async claimAsync(passcode: string): Promise<{ token: string; expiresAt: number }> {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to claim");
+    if (this.envAccessToken) {
+      throw new Error("Operator passcode is already managed by CALIBRAIN_ACCESS_TOKEN");
+    }
+    if (this.claimedRecord) {
+      throw new Error("Operator access is already claimed; sign in with your passcode");
+    }
+    const parsed = validatePasscodeFormat(passcode);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = await this.hashPasscodeAsync(parsed.clean, salt);
+    const generation = (this.credentialGeneration || 0) + 1;
+    this.credentialGeneration = generation;
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });
+    this.clearFailures();
+    return this.issueSessionToken("operator", generation);
+  }
+
+  async loginAsync(passcode: string, clientKey = "global"): Promise<{ token: string; expiresAt: number }> {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to log in");
+    const now = Date.now();
+    this.assertNotLockedOut(clientKey, now);
+    const clean = (passcode || "").trim();
+    if (!clean) throw new Error("Passcode is required");
+    if (this.envAccessToken) {
+      if (!timingSafeEqualStr(clean, this.envAccessToken)) {
+        this.recordFailure(clientKey, now, "Invalid operator access token");
+      }
+      this.clearFailures(clientKey);
+      return this.issueSessionToken("env_operator");
+    }
+    if (!this.claimedRecord) {
+      throw new Error("Operator passcode has not been configured yet");
+    }
+    const computed = await this.hashPasscodeAsync(clean, this.claimedRecord.salt);
+    if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
+      this.recordFailure(clientKey, now, "Invalid passcode");
+    }
+    this.clearFailures(clientKey);
+    return this.issueSessionToken("operator");
+  }
+
+  async changePasscodeAsync(
+    currentPasscode: string | null,
+    newPasscode: string,
+    bypassCurrentCheck = false,
+    clientKey = "global",
+  ): Promise<{ token: string; expiresAt: number }> {
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to change passcode");
+    if (this.envAccessToken) {
+      throw new Error("Operator passcode is managed by CALIBRAIN_ACCESS_TOKEN");
+    }
+    const now = Date.now();
+    if (this.claimedRecord && !bypassCurrentCheck) {
+      this.assertNotLockedOut(clientKey, now);
+      const cur = (currentPasscode || "").trim();
+      if (!cur) throw new Error("Current passcode is required");
+      const computed = await this.hashPasscodeAsync(cur, this.claimedRecord.salt);
+      if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
+        this.recordFailure(clientKey, now, "Current passcode is incorrect");
+      }
+      this.clearFailures(clientKey);
+    }
+    const parsed = validatePasscodeFormat(newPasscode);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = await this.hashPasscodeAsync(parsed.clean, salt);
+    const generation = (this.credentialGeneration || 0) + 1;
+    this.credentialGeneration = generation;
+    this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });
+    this.clearFailures();
+    return this.issueSessionToken("operator", generation);
+  }
 }
 
 export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-XSS-Protection", "0");
-  const isApiOrStream = req.path.startsWith("/api/") || req.path === "/stream";
+  const isApi = req.path.startsWith("/api/");
   const envCsp = process.env.CSP_HEADER_VALUE?.trim();
   if (envCsp) {
     // Explicit opt-in for custom frame ancestors (e.g. embedding in a trusted host).
     res.setHeader("Content-Security-Policy", envCsp);
-  } else {
+  } else if (process.env.DENY_IFRAME_EMBEDDING === "1") {
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+  } else {
+    res.setHeader(
+      "Content-Security-Policy",
+      "frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com https://*.googleusercontent.com https://*.run.app"
+    );
   }
-  if (isApiOrStream) {
+  if (isApi) {
     res.setHeader("Cache-Control", "no-store");
   }
   next();
@@ -538,9 +686,19 @@ export function csrfProtectionMiddleware(req: Request, res: Response, next: Next
   if (typeof origin === "string" && origin.trim() && origin !== "null") {
     try {
       const originHost = new URL(origin).host.toLowerCase();
+      const hostHeader = String(req.headers.host || "").split(",")[0].trim().toLowerCase();
       const rawFwd = req.headers["x-forwarded-host"];
-      const expectedHost = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd || req.headers.host || "").split(",")[0].trim().toLowerCase();
-      if (expectedHost && originHost !== expectedHost) {
+      const fwdHost = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd || "").split(",")[0].trim().toLowerCase();
+      let appUrlHost = "";
+      if (process.env.APP_URL) {
+        try {
+          appUrlHost = new URL(process.env.APP_URL).host.toLowerCase();
+        } catch {
+          appUrlHost = "";
+        }
+      }
+      const allowedHosts = new Set([fwdHost, hostHeader, appUrlHost].filter(Boolean));
+      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
         return res.status(403).json({ error: `CSRF origin mismatch (${redactSecrets(originHost)})` });
       }
     } catch {

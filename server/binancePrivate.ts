@@ -154,6 +154,8 @@ export interface ClosedPnlRow {
   updated_ms: number;
   positionSide?: "BOTH" | "LONG" | "SHORT";
   side?: "Buy" | "Sell";
+  fee_incomplete?: boolean;
+  non_usdt_fee_assets?: string[];
 }
 
 export interface NormalizedIncomeRow {
@@ -554,8 +556,7 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
     const keyed = `${ord.symbol}:${posSide}`;
     if (ord.raw_type === "STOP_MARKET" || ord.raw_type === "STOP" || ord.order_type === "StopMarket") {
       slListMap.set(keyed, [...(slListMap.get(keyed) || []), ord]);
-      if (posSide !== "BOTH") slListMap.set(ord.symbol, [...(slListMap.get(ord.symbol) || []), ord]);
-      else slListMap.set(ord.symbol, [...(slListMap.get(ord.symbol) || []), ord]);
+      slListMap.set(ord.symbol, [...(slListMap.get(ord.symbol) || []), ord]);
     } else if (ord.raw_type === "TAKE_PROFIT_MARKET" || ord.raw_type === "TAKE_PROFIT" || ord.order_type === "TakeProfitMarket") {
       tpListMap.set(keyed, [...(tpListMap.get(keyed) || []), ord]);
       tpListMap.set(ord.symbol, [...(tpListMap.get(ord.symbol) || []), ord]);
@@ -578,7 +579,7 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
           if (o.positionSide && o.positionSide !== "BOTH") return o.positionSide === positionSide;
           return o.side === expectedExitSide;
         }
-        return !o.positionSide || o.positionSide === "BOTH" || o.side === expectedExitSide;
+        return (!o.positionSide || o.positionSide === "BOTH") && o.side === expectedExitSide;
       };
       const slOrders = (slListMap.get(key) || (positionSide === "BOTH" ? slListMap.get(p.symbol) : []) || []).filter(matchSideOrder);
       const tpOrders = (tpListMap.get(key) || (positionSide === "BOTH" ? tpListMap.get(p.symbol) : []) || []).filter(matchSideOrder);
@@ -616,7 +617,12 @@ export function normalizePositionRisk(raw: any[], openOrders: NormalizedOrder[] 
     });
 }
 
-export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
+export function aggregateClosedPnl(
+  userTrades: any[],
+  opts?: { includeOrderIds?: Iterable<string>; assetPrices?: Record<string, number> }
+): ClosedPnlRow[] {
+  const includeSet = opts?.includeOrderIds ? new Set(Array.from(opts.includeOrderIds, (id) => String(id))) : null;
+  const assetPrices = opts?.assetPrices || null;
   const byOrder = new Map<
     string,
     {
@@ -631,6 +637,7 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       lastTime: number;
       positionSide?: "BOTH" | "LONG" | "SHORT";
       side?: "Buy" | "Sell";
+      nonUsdtFeeAssets: Set<string>;
     }
   >();
 
@@ -643,7 +650,12 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
     const oid = String(t.orderId || "");
     if (!oid) continue;
     // Skip pure opening fills (realizedPnl === 0) unless already grouped with a closing fill
-    if (realized === 0 && !byOrder.has(oid)) continue;
+    // or explicitly identified as a closing/reduce-only fill (e.g., exact breakeven stop exit).
+    const isExplicitClose =
+      t.reduceOnly === true ||
+      t.closePosition === true ||
+      Boolean(includeSet && includeSet.has(oid));
+    if (realized === 0 && !byOrder.has(oid) && !isExplicitClose) continue;
 
     const psRaw = String(t.positionSide || "").toUpperCase();
     const posSide = (psRaw === "LONG" || psRaw === "SHORT" ? psRaw : psRaw === "BOTH" ? "BOTH" : undefined) as
@@ -666,11 +678,22 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       lastTime: ts,
       positionSide: posSide,
       side: ordSide,
+      nonUsdtFeeAssets: new Set<string>(),
     };
     cur.qty += qty;
     cur.quote += qty * px;
     cur.pnl += realized;
-    cur.fee += String(t.commissionAsset || "USDT").toUpperCase() === "USDT" ? fee : 0;
+    const commAsset = String(t.commissionAsset || "USDT").toUpperCase();
+    if (commAsset === "USDT") {
+      cur.fee += fee;
+    } else if (fee > 0) {
+      const convPx = Number(assetPrices?.[commAsset] ?? 0);
+      if (Number.isFinite(convPx) && convPx > 0) {
+        cur.fee += fee * convPx;
+      } else {
+        cur.nonUsdtFeeAssets.add(commAsset);
+      }
+    }
     cur.fills += 1;
     cur.firstTime = Math.min(cur.firstTime, ts);
     cur.lastTime = Math.max(cur.lastTime, ts);
@@ -693,6 +716,9 @@ export function aggregateClosedPnl(userTrades: any[]): ClosedPnlRow[] {
       updated_ms: g.lastTime,
       ...(g.positionSide ? { positionSide: g.positionSide } : {}),
       ...(g.side ? { side: g.side } : {}),
+      ...(g.nonUsdtFeeAssets.size > 0
+        ? { fee_incomplete: true, non_usdt_fee_assets: Array.from(g.nonUsdtFeeAssets).sort() }
+        : {}),
     }))
     .sort((a, b) => b.updated_ms - a.updated_ms);
 }
@@ -886,11 +912,15 @@ export class BinancePrivateClient {
     }
   }
 
-  async getClosedPnl(symbol?: string, limit = 100): Promise<ClosedPnlRow[]> {
+  async getClosedPnl(
+    symbol?: string,
+    limit = 100,
+    opts?: { includeOrderIds?: Iterable<string>; assetPrices?: Record<string, number> }
+  ): Promise<ClosedPnlRow[]> {
     const params: Record<string, any> = { limit: Math.min(1000, Math.max(10, limit)) };
     if (symbol) params.symbol = symbol.toUpperCase();
     const res = await this.request("GET", "/fapi/v1/userTrades", params);
-    return aggregateClosedPnl(res || []);
+    return aggregateClosedPnl(res || [], opts);
   }
 
   async getIncomeHistory(opts: {
@@ -1022,8 +1052,8 @@ export class BinancePrivateClient {
     try {
       return await this.request("POST", "/fapi/v1/leverage", { symbol: symbol.toUpperCase(), leverage: lev });
     } catch (err: any) {
-      // -4028: Leverage not modified (only safe if leverage already equals target)
-      if (err instanceof BinanceError && err.code === -4028) {
+      // -4028 can mean invalid leverage or unchanged; only treat as unchanged when Binance says "not modified"
+      if (err instanceof BinanceError && err.code === -4028 && /not modified/i.test(String(err.message || ""))) {
         return { leverage: lev, symbol, unchanged: true };
       }
       this.onDiagnostic?.("binance_leverage", `${symbol} leverage ${lev}x failed: ${err?.message || err}`, "error");
@@ -1157,7 +1187,8 @@ export class BinancePrivateClient {
     order: OrderRequest,
     algoType: string,
     filters?: InstrumentFilters,
-    dualSide = false
+    dualSide = false,
+    allowDualRetry = true
   ): Promise<NormalizedOrder> {
     const symbol = String(order.symbol || "").trim().toUpperCase();
     const clientAlgoId = (order.clientOrderId || generateClientOrderId("cb_alg")).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 36);
@@ -1208,11 +1239,17 @@ export class BinancePrivateClient {
     }
     if (isClosePos) params.closePosition = "true";
     if (order.reduceOnly && !isClosePos && !dualSide) params.reduceOnly = "true";
-    if (!isClosePos && order.qty != null && Number(order.qty) > 0) {
+    if (!isClosePos && order.qty != null) {
       const rawQty = Number(order.qty);
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        throw new BinanceValidationError(`${symbol} invalid quantity ${String(order.qty)} (must be > 0)`);
+      }
       const qtyStr = f ? formatStep(rawQty, f.qtyStep, "floor") : String(rawQty);
       const qNum = Number(qtyStr);
-      if (f && (!Number.isFinite(qNum) || qNum < f.minQty)) {
+      if (!Number.isFinite(qNum) || qNum <= 0) {
+        throw new BinanceValidationError(`${symbol} quantity ${qtyStr} rounds to 0 (step ${f?.qtyStep ?? "none"})`);
+      }
+      if (f && qNum < f.minQty) {
         throw new BinanceValidationError(`${symbol} quantity ${qtyStr} is below minQty ${f.minQty} (step ${f.qtyStep})`);
       }
       if (f && qNum > f.maxQty) {
@@ -1228,6 +1265,26 @@ export class BinancePrivateClient {
       if (!normalized.client_order_id) normalized.client_order_id = clientAlgoId;
       return normalized;
     } catch (err: any) {
+      if (err instanceof BinanceError && err.code === -4061 && allowDualRetry) {
+        this.dualSideFetchedAt = 0;
+        const freshDual = await this.getDualSidePosition(true);
+        let refreshedPositionSide = order.positionSide;
+        if (freshDual && (!refreshedPositionSide || refreshedPositionSide === "BOTH")) {
+          const isClosing = Boolean(order.reduceOnly || order.closePosition);
+          refreshedPositionSide = isClosing
+            ? order.side === "Buy" ? "SHORT" : "LONG"
+            : order.side === "Buy" ? "LONG" : "SHORT";
+        } else if (!freshDual) {
+          refreshedPositionSide = "BOTH";
+        }
+        return this.placeAlgoOrder(
+          { ...order, positionSide: refreshedPositionSide },
+          algoType,
+          filters,
+          freshDual,
+          false
+        );
+      }
       this.onDiagnostic?.("binance_algo_order_error", `${symbol} ${params.side} ${algoType} failed: ${err?.message || err}`, "error");
       // Idempotent reconciliation: a timed-out or ambiguous failure may have
       // created the order. Return the existing order instead of forcing a retry
@@ -1266,7 +1323,12 @@ export class BinancePrivateClient {
       else cancelParams.clientAlgoId = raw;
       try {
         const res = await this.request("DELETE", "/fapi/v1/algoOrder", cancelParams);
-        return normalizeBinanceAlgoOrder(res?.algoId != null ? res : { ...res, algoId: /^\d+$/.test(raw) ? raw : undefined, clientAlgoId: /^\d+$/.test(raw) ? undefined : raw, symbol: symbol.toUpperCase() });
+        const normalizedPayload = {
+          ...res,
+          ...(res?.algoId != null ? {} : { algoId: /^\d+$/.test(raw) ? raw : undefined, clientAlgoId: /^\d+$/.test(raw) ? undefined : raw, symbol: symbol.toUpperCase() }),
+          ...(res?.algoStatus || res?.status ? {} : { status: "CANCELED" }),
+        };
+        return normalizeBinanceAlgoOrder(normalizedPayload);
       } catch (err: any) {
         // -2011 unknown order -> treat like regular cancel miss
         if (err instanceof BinanceError && err.code === -2011) return null;
@@ -1695,6 +1757,7 @@ export class BinancePrivateStream {
   private baseBackoffMs: number;
   private maxBackoffMs: number;
   private wsPositionsMap = new Map<string, number>();
+  private positionsSeeded = false;
 
   constructor(
     apiKey: string,
@@ -1739,6 +1802,17 @@ export class BinancePrivateStream {
       reconnectAttempts: this.reconnectAttempts,
       lastError: this.lastError,
     };
+  }
+
+  seedPositions(positions: Array<{ symbol: string; positionSide?: string; size?: number; unrealised_pnl?: number }>): void {
+    this.wsPositionsMap.clear();
+    for (const p of positions) {
+      const size = Number(p.size || 0);
+      if (size <= 0) continue;
+      const pKey = `${String(p.symbol || "").toUpperCase()}:${p.positionSide || "BOTH"}`;
+      this.wsPositionsMap.set(pKey, Number(p.unrealised_pnl || 0));
+    }
+    this.positionsSeeded = true;
   }
 
   private clearTimers() {
@@ -1832,7 +1906,6 @@ export class BinancePrivateStream {
     this.stopped = false;
     this.generation++;
     this.reconnectAttempts = 0;
-    this.wsPositionsMap.clear();
     this.clearTimers();
     this.cleanupSocket();
     await this.connectOnce(this.generation);
@@ -1840,7 +1913,6 @@ export class BinancePrivateStream {
 
   private async connectOnce(gen: number): Promise<void> {
     if (this.stopped || gen !== this.generation) return;
-    this.wsPositionsMap.clear();
     try {
       const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
         method: "POST",

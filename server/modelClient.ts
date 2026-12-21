@@ -2,6 +2,20 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { type ModelSpec, type Settings } from "./config.ts";
 import { appleIntelligenceAvailable, appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
 import { BRACKET_IDS, RETURN_BIN_IDS } from "./quant.ts";
+import { secureProviderFetch } from "./providerSecurity.ts";
+import {
+  callAppleBridgeForecast,
+  callOpenAiCompatibleForecast,
+  extractFirstJsonObject,
+  validateProviderHttpUrl,
+} from "./secondaryProvider.ts";
+import { redactSecrets } from "./secrets.ts";
+
+function toFiniteStrict(raw: unknown): number {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return NaN;
+  if (typeof raw === "string" && raw.trim() === "") return NaN;
+  return Number(raw);
+}
 
 export class RateBudget {
   perHour: number;
@@ -90,9 +104,9 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>,
       let sum = 0;
       let valid = true;
       for (const id of ids) {
-        const v = Number(src[id]);
+        const v = toFiniteStrict(src[id]);
         if (!Number.isFinite(v) || v < 0 || v > 1) {
-          issues.push(`${qid}.${id}: non-finite or out-of-range probability ${v}`);
+          issues.push(`${qid}.${id}: non-finite or out-of-range probability ${String(src[id])}`);
           valid = false;
         }
         probs[id] = Number.isFinite(v) ? v : 0;
@@ -112,20 +126,25 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>,
       for (const id of ids) probs[id] = Math.round((probs[id] / sum) * 10000) / 10000;
       parsed[qid] = { type: "choice", probs };
     } else if (q.type === "noul") {
-      let p = Number(a.p ?? a.prob ?? a.probability ?? a.probs?.true ?? a.true);
+      const rawP = a.p ?? a.prob ?? a.probability ?? a.probs?.true ?? a.true;
+      let p = toFiniteStrict(rawP);
       if (!Number.isFinite(p) || p < 0 || p > 1) {
-        issues.push(`${qid}: invalid probability ${p}`);
+        issues.push(`${qid}: invalid probability ${String(rawP)}`);
         if (strict) continue;
         p = Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0.5));
       }
       parsed[qid] = { type: "noul", p: Math.round(p * 10000) / 10000 };
     } else if (q.type === "score") {
-      let score = Number(a.score ?? a.value ?? a.expected);
+      const rawScore = a.score ?? a.value ?? a.expected;
+      let score = toFiniteStrict(rawScore);
       if (!Number.isFinite(score) && Array.isArray(a.probs)) {
-        score = a.probs.reduce((acc: number, v: number, idx: number) => acc + Number(v) * idx, 0);
+        const nums = a.probs.map((v: unknown) => toFiniteStrict(v));
+        if (nums.length > 0 && nums.every((n: number) => Number.isFinite(n))) {
+          score = nums.reduce((acc: number, v: number, idx: number) => acc + v * idx, 0);
+        }
       }
       if (!Number.isFinite(score) || score < 0 || score > 4) {
-        issues.push(`${qid}: invalid score ${score}`);
+        issues.push(`${qid}: invalid score ${String(rawScore)}`);
         if (strict) continue;
         score = Math.max(0, Math.min(4, Number.isFinite(score) ? score : 2));
       }
@@ -340,7 +359,14 @@ export function symmetrizeParsed(orig: Record<string, ParsedAnswer>, mir: Record
     out.setup_quality = orig.setup_quality;
   }
 
-  if (orig.mean_reversion) out.mean_reversion = orig.mean_reversion;
+  if (orig.mean_reversion && mir.mean_reversion) {
+    out.mean_reversion = {
+      type: "noul",
+      p: avg(orig.mean_reversion.p ?? 0.5, mir.mean_reversion.p ?? 0.5),
+    };
+  } else if (orig.mean_reversion) {
+    out.mean_reversion = orig.mean_reversion;
+  }
   return out;
 }
 
@@ -545,7 +571,17 @@ export class ModelClient {
   }
 
   get configured(): boolean {
-    return Boolean(this.getApiKey());
+    const prov = this.provider;
+    if (prov === "openai_compatible") {
+      return Boolean(this.settings.secondary_ai_base_url?.trim() && this.settings.secondary_ai_model?.trim());
+    }
+    if (prov === "apple_bridge") {
+      return Boolean(this.settings.apple_bridge_url?.trim());
+    }
+    if (prov === "apple") {
+      return Boolean(this.appleAvailableFn());
+    }
+    return Boolean(this.getApiKey(prov));
   }
 
   private async callGeminiOnce(
@@ -775,6 +811,7 @@ export class ModelClient {
       let attempts = 0;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (opts?.signal?.aborted) throw new Error("Request aborted");
           attempts = attempt + 1;
           if (attempt > 0) opts?.onAttempt?.(attempts);
           const result = await this.appleGenerateFn(buildPrompt(missingIds), timeoutMs);
@@ -850,18 +887,66 @@ export class ModelClient {
           responseStatus: "success",
         };
       } catch (err: any) {
-        if (canFallback) {
+        const errMsg = String(err?.message || err);
+        if (canFallback && !opts?.signal?.aborted && !/hourly model budget/i.test(errMsg)) {
           const fb = await this.systemOne(state, questions, "gemini", opts);
           return {
             ...fb,
             requestedProvider: "apple",
             fallbackOccurred: true,
-            fallbackReason: String(err?.message || err),
+            fallbackReason: errMsg,
             responseStatus: "fallback",
           };
         }
         throw err;
       }
+    }
+    if (requestedProvider === "openai_compatible") {
+      const res = await callOpenAiCompatibleForecast({
+        baseUrl: this.settings.secondary_ai_base_url,
+        model: this.settings.secondary_ai_model,
+        apiKey: this.settings.secondary_ai_api_key,
+        state,
+        questions,
+        signal: opts?.signal,
+        timeoutMs: Math.max(5000, this.settings.kairos_timeout_s * 1000),
+        allowLocalEndpoint: this.settings.secondary_ai_allow_local,
+      });
+      return {
+        raw: res.raw,
+        latencyMs: res.latencyMs,
+        attempts: 1,
+        usage: res.usage ?? undefined,
+        requestedProvider: "openai_compatible",
+        actualProvider: "openai_compatible",
+        actualModel: res.actualModel,
+        fallbackOccurred: false,
+        fallbackReason: null,
+        responseStatus: "success",
+      };
+    }
+    if (requestedProvider === "apple_bridge") {
+      const res = await callAppleBridgeForecast({
+        bridgeUrl: this.settings.apple_bridge_url,
+        token: this.settings.apple_bridge_token,
+        state,
+        questions,
+        signal: opts?.signal,
+        timeoutMs: Math.max(5000, this.settings.kairos_timeout_s * 1000),
+        allowLocalEndpoint: this.settings.apple_bridge_allow_local,
+      });
+      return {
+        raw: res.raw,
+        latencyMs: res.latencyMs,
+        attempts: 1,
+        usage: res.usage ?? undefined,
+        requestedProvider: "apple_bridge",
+        actualProvider: "apple_bridge",
+        actualModel: res.actualModel,
+        fallbackOccurred: false,
+        fallbackReason: null,
+        responseStatus: "success",
+      };
     }
     if (requestedProvider !== "gemini") {
       throw new Error(`Unsupported model provider: ${requestedProvider}`);
@@ -907,6 +992,7 @@ export class ModelClient {
   async analyzeNewsHeadlines(
     items: Array<{ id: string; source: string; title: string; summary?: string; symbols?: string[]; market_wide?: boolean; published_ts?: number | null }>,
     trackedSymbols: string[],
+    providerOverride?: string,
   ): Promise<
     Array<{
       id: string;
@@ -933,19 +1019,81 @@ export class ModelClient {
       })),
     };
 
+    const targetProvider = providerOverride || this.provider;
     const geminiKey = this.getApiKey("gemini");
     let raw: any = null;
 
-    if (this.provider === "apple") {
-      if (this.appleAvailableFn()) {
-        try {
-          raw = await this.analyzeNewsWithApple(payload);
-        } catch (err) {
-          if (!geminiKey) throw err;
-        }
-      } else if (!geminiKey) {
+    if (targetProvider === "apple") {
+      if (!this.appleAvailableFn()) {
         throw new Error(this.settings.modelNotConfiguredMessage("apple"));
       }
+      raw = await this.analyzeNewsWithApple(payload);
+    } else if (targetProvider === "openai_compatible") {
+      const base = this.settings.secondary_ai_base_url;
+      const model = this.settings.secondary_ai_model;
+      const urlCheck = base ? validateProviderHttpUrl(base, { allowLocalEndpoint: this.settings.secondary_ai_allow_local }) : null;
+      if (!urlCheck?.ok || !model) {
+        throw new Error(this.settings.modelNotConfiguredMessage("openai_compatible"));
+      }
+      const endpoint = /\/chat\/completions$/i.test(urlCheck.url) ? urlCheck.url : `${urlCheck.url}/chat/completions`;
+      const key = String(this.settings.secondary_ai_api_key || "").trim();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (key) headers.Authorization = `Bearer ${key}`;
+      const prompt =
+        "You are a crypto derivatives news analyst.\n" +
+        'Return one valid JSON object only matching: {"forecasts":[{"id":"...","impact":"high|medium|low","sentiment":"bullish|bearish|neutral|mixed","horizon_min":60,"summary":"...","affected_symbols":[{"symbol":"BTCUSDT","direction":"bullish|bearish|neutral","confidence":0.5}]}]}.\n' +
+        "Analyze each headline for short-term perpetual futures impact (horizon_min 15..240) using only tracked_symbols for affected_symbols.\n" +
+        `Input:\n${JSON.stringify(payload)}\nReturn JSON now:`;
+      const res = await secureProviderFetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.1,
+        }),
+        timeoutMs: Math.max(8000, this.settings.kairos_timeout_s * 1000),
+        allowLocalEndpoint: this.settings.secondary_ai_allow_local,
+        extraSecrets: key ? [key] : [],
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new Error(`OpenAI-compatible news HTTP ${res.status}: ${redactSecrets(errText || res.statusText, key ? [key] : []).slice(0, 200)}`);
+      }
+      const data: any = await res.json();
+      const content = data?.choices?.[0]?.message?.content;
+      const text = typeof content === "string" ? content : "";
+      const parsed = extractFirstJsonObject(text);
+      if (!parsed || !Array.isArray(parsed.forecasts)) {
+        throw new Error("OpenAI-compatible provider returned invalid news forecasts");
+      }
+      raw = parsed;
+    } else if (targetProvider === "apple_bridge") {
+      const base = this.settings.apple_bridge_url;
+      const urlCheck = base ? validateProviderHttpUrl(base, { allowLocalEndpoint: this.settings.apple_bridge_allow_local }) : null;
+      if (!urlCheck?.ok) {
+        throw new Error(this.settings.modelNotConfiguredMessage("apple_bridge"));
+      }
+      const endpoint = /\/forecast$/i.test(urlCheck.url) ? urlCheck.url.replace(/\/forecast$/i, "/news") : `${urlCheck.url}/news`;
+      const token = String(this.settings.apple_bridge_token || "").trim();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await secureProviderFetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        timeoutMs: Math.max(8000, this.settings.kairos_timeout_s * 1000),
+        allowLocalEndpoint: this.settings.apple_bridge_allow_local,
+        extraSecrets: token ? [token] : [],
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new Error(`Apple bridge news HTTP ${res.status}: ${redactSecrets(errText || res.statusText, token ? [token] : []).slice(0, 200)}`);
+      }
+      const data: any = await res.json();
+      const parsed = Array.isArray(data?.forecasts) ? data : data?.raw && Array.isArray(data.raw.forecasts) ? data.raw : null;
+      if (!parsed) throw new Error("Apple bridge returned invalid news forecasts");
+      raw = parsed;
     }
 
     if (!raw) {
@@ -1085,6 +1233,44 @@ export class ModelClient {
         return { ok: true, provider: "apple", model: "apple-intelligence", latency_ms: latencyMs, sample: raw };
       } catch (err: any) {
         return { ok: false, provider: "apple", error: String(err?.message || err) };
+      }
+    }
+    if (provider === "openai_compatible") {
+      if (!this.settings.secondary_ai_base_url?.trim() || !this.settings.secondary_ai_model?.trim()) {
+        return { ok: false, provider, error: this.settings.modelNotConfiguredMessage("openai_compatible") };
+      }
+      const questions = {
+        direction: {
+          type: "noul",
+          instructions: "Smoke check: will BTCUSDT close higher in 5 minutes?",
+          criteria: { true: "Higher", false: "At or lower" },
+        },
+      };
+      const state = { instrument: "BTCUSDT", last_price: 95000, note: "connectivity check" };
+      try {
+        const { raw, latencyMs, actualModel } = await this.systemOne(state, questions, "openai_compatible", { noFallback: true });
+        return { ok: true, provider, model: actualModel, latency_ms: latencyMs, sample: raw };
+      } catch (err: any) {
+        return { ok: false, provider, error: String(err?.message || err) };
+      }
+    }
+    if (provider === "apple_bridge") {
+      if (!this.settings.apple_bridge_url?.trim()) {
+        return { ok: false, provider, error: this.settings.modelNotConfiguredMessage("apple_bridge") };
+      }
+      const questions = {
+        direction: {
+          type: "noul",
+          instructions: "Smoke check: will BTCUSDT close higher in 5 minutes?",
+          criteria: { true: "Higher", false: "At or lower" },
+        },
+      };
+      const state = { instrument: "BTCUSDT", last_price: 95000, note: "connectivity check" };
+      try {
+        const { raw, latencyMs, actualModel } = await this.systemOne(state, questions, "apple_bridge", { noFallback: true });
+        return { ok: true, provider, model: actualModel, latency_ms: latencyMs, sample: raw };
+      } catch (err: any) {
+        return { ok: false, provider, error: String(err?.message || err) };
       }
     }
     if (provider !== "gemini") {

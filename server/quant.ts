@@ -456,12 +456,12 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
   const decBars = st.closedBars(s.decision_tf);
   const atrBars = st.closedBars(s.atr_tf);
   const tfMin = s.decision_tf_minutes;
-  const bid1 = st.bids[0]?.[0] || Number(st.ticker.bid1Price || 0);
-  const ask1 = st.asks[0]?.[0] || Number(st.ticker.ask1Price || 0);
+  const bid1 = st.bids?.[0]?.[0] || Number(st.ticker?.bid1Price || 0);
+  const ask1 = st.asks?.[0]?.[0] || Number(st.ticker?.ask1Price || 0);
   const hasBbo = bid1 > 0 && ask1 > 0 && ask1 >= bid1;
-  const mid = hasBbo ? (bid1 + ask1) / 2 : Number(st.ticker.lastPrice || 0);
+  const mid = hasBbo ? (bid1 + ask1) / 2 : Number(st.ticker?.lastPrice || 0);
   const liveSpreadBp = hasBbo && mid > 0 ? ((ask1 - bid1) / mid) * 10000 : undefined;
-  const rawFundRate = Number(st.ticker.fundingRate);
+  const rawFundRate = Number(st.ticker?.fundingRate);
   const fundingRateBpPer8h = Number.isFinite(rawFundRate) ? rawFundRate * 10000 : undefined;
   const costOpts = { liveSpreadBp, fundingRateBpPer8h };
   let costs = computeCosts(s, costOpts);
@@ -485,8 +485,11 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
 
   if (s.bracket_mode === "vol") {
     const closes = decBars.map((b) => b.c);
-    const minStopCost = s.max_cost_r > 0 ? costs.stop_bp / s.max_cost_r : s.min_sl_bp_vol;
-    const minSl = Math.max(s.min_sl_bp_vol, minStopCost);
+    const computeMinSl = (c: ReturnType<typeof computeCosts>) => {
+      const minStopCost = s.max_cost_r > 0 ? c.stop_bp / s.max_cost_r : s.min_sl_bp_vol;
+      return Math.max(s.min_sl_bp_vol, minStopCost);
+    };
+    let minSl = computeMinSl(costs);
     const maxHorizon = Math.max(s.horizon_bars, Math.round(s.horizon_bars * s.max_horizon_mult));
     let hb = s.horizon_bars;
     let sig = garchHorizonBp(closes, hb);
@@ -494,13 +497,12 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
       while (sig != null && sig * s.sl_sigma < minSl && hb < maxHorizon) {
         hb = Math.min(maxHorizon, Math.ceil(hb * 1.35));
         sig = garchHorizonBp(closes, hb);
+        costs = computeCosts(s, { ...costOpts, horizonMin: hb * tfMin });
+        minSl = computeMinSl(costs);
         extended = true;
       }
     }
     horizonBars = hb;
-    if (hb !== s.horizon_bars) {
-      costs = computeCosts(s, { ...costOpts, horizonMin: hb * tfMin });
-    }
     sigmaBp = sig;
     const rawSl = sig != null ? sig * s.sl_sigma : (atrPct != null ? atrPct * 100 * s.sl_atr : s.min_sl_bp);
     slBp = Math.min(Math.max(rawSl, minSl), s.max_sl_bp);
@@ -510,6 +512,9 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
     slBp = Math.min(Math.max(rawSl, s.min_sl_bp), s.max_sl_bp);
     tpBp = slBp * (s.tp_atr / Math.max(0.1, s.sl_atr));
   }
+
+  const costs_long = computeCosts(s, { ...costOpts, horizonMin: horizonBars * tfMin, side: "long" });
+  const costs_short = computeCosts(s, { ...costOpts, horizonMin: horizonBars * tfMin, side: "short" });
 
   return {
     mode: s.bracket_mode,
@@ -521,6 +526,8 @@ export function bracketGeometry(st: SymbolState, s: Settings) {
     atr_pct: atrPct != null ? Math.round(atrPct * 1000) / 1000 : null,
     extended,
     costs,
+    costs_long,
+    costs_short,
   };
 }
 
@@ -795,6 +802,16 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       costs: {
         ...brk.costs,
         time_bp: brk.costs.neither_bp,
+        entry_mode: s.entry_mode,
+      },
+      costs_long: {
+        ...brk.costs_long,
+        time_bp: brk.costs_long.neither_bp,
+        entry_mode: s.entry_mode,
+      },
+      costs_short: {
+        ...brk.costs_short,
+        time_bp: brk.costs_short.neither_bp,
         entry_mode: s.entry_mode,
       },
       base_rates: base,

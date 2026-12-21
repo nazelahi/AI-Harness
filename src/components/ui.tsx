@@ -76,13 +76,14 @@ export const baseOf = (sym: string) => sym.replace(/USDT$|USDC$|PERP$/, "").repl
 export function CoinLogo({ symbol, size = 18 }: { symbol: string; size?: number }) {
   const base = baseOf(symbol);
   const file = COIN_LOGOS[base];
-  const [failed, setFailed] = useState(MISSING.has(base) || !file);
+  const [failedBase, setFailedBase] = useState<string | null>(null);
+  const failed = !file || MISSING.has(base) || failedBase === base;
   if (failed || !base)
     return <span className="coin coin-mono" style={{ width: size, height: size, fontSize: size * 0.42 }} aria-hidden="true">{base.slice(0, 2) || "?"}</span>;
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img className="coin" src={`/${file}`} width={size} height={size} alt="" aria-hidden="true" loading="lazy"
-      onError={() => { MISSING.add(base); setFailed(true); }} />
+      onError={() => { MISSING.add(base); setFailedBase(base); }} />
   );
 }
 
@@ -95,7 +96,7 @@ export function Sym({ symbol, size = 16, full = false }: { symbol: string; size?
 export function VenueLogo({ size = 16 }: { size?: number }) {
   return (
     <svg className="venue-logo" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
-      <rect width="24" height="24" rx="5" fill="#001f27" />
+      <rect width="24" height="24" rx="5" fill="var(--bg-2)" />
       <path d="M12 4.5L14.9 7.4L9.7 12.6L6.8 9.7L12 4.5ZM16.4 8.9L19.3 11.8L16.4 14.7L13.5 11.8L16.4 8.9ZM7.6 8.9L10.5 11.8L7.6 14.7L4.7 11.8L7.6 8.9ZM12 13.3L14.9 16.2L12 19.1L9.1 16.2L12 13.3Z" fill="#f0b90b" />
     </svg>
   );
@@ -138,7 +139,7 @@ export function ModelLogo({ provider, size = 16 }: { provider: string; size?: nu
       <svg className="model-logo gemini" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
         <path
           d="M12 2C12 7.5 16.5 12 22 12C16.5 12 12 16.5 12 22C12 16.5 7.5 12 2 12C7.5 12 12 7.5 12 2Z"
-          fill="#2dd4bf"
+          fill="var(--accent-hi)"
         />
       </svg>
     );

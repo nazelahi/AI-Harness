@@ -74,7 +74,7 @@ export function ValidHeroStrip({ v }: { v: any }) {
           <span className="ev-hunit">of {lab} labelled</span>
         </div>
         <div className="ev-meter-track" data-tip={`${ind} independent non-overlapping windows · ${lab} labelled · ${dec} total decisions`}>
-          <span style={{ width: `${labRatio * 100}%`, background: "rgba(45, 212, 191, 0.28)" }} />
+          <span style={{ width: `${labRatio * 100}%`, background: "color-mix(in srgb, var(--accent-hi) 30%, transparent)" }} />
           <span style={{ width: `${indRatio * 100}%`, background: "var(--accent-hi)" }} />
         </div>
         <div className="ev-hfoot">
@@ -208,8 +208,8 @@ export function SymbolForestPanel({ v }: { v: any }) {
     <div className="val-sym-grid">
       <div className="val-forest">
         <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="ev-svg">
-          <rect x={zx} y={PT} width={Math.max(0, W - PR - zx)} height={H - PT - PB} fill="rgba(46, 224, 165, 0.04)" />
-          <line x1={zx} x2={zx} y1={PT} y2={H - PB} stroke="#586e75" strokeDasharray="3 3" />
+          <rect x={zx} y={PT} width={Math.max(0, W - PR - zx)} height={H - PT - PB} fill="color-mix(in srgb, var(--up) 5%, transparent)" />
+          <line x1={zx} x2={zx} y1={PT} y2={H - PB} stroke="var(--faint)" strokeDasharray="3 3" />
           <text x={zx} y={10} textAnchor="middle">skill 0</text>
           <text x={PL} y={10} textAnchor="start">-{fx(maxAbs, 2)}</text>
           <text x={W - PR} y={10} textAnchor="end">+{fx(maxAbs, 2)}</text>
@@ -226,7 +226,7 @@ export function SymbolForestPanel({ v }: { v: any }) {
                 key={sym}
                 data-tip={`${sym} (${b.bracket.independent_windows} windows)\nBracket skill: ${sg(sk, 3)} · 90% CI ${ciTxt(b.bracket.ci90)}\nVerdict: ${b.bracket.verdict || "—"}\n${v.validated?.[sym]?.ok ? "Validated for strict trading" : v.validated?.[sym]?.why || ""}`}
               >
-                <line x1={PL} x2={W - PR} y1={cy} y2={cy} stroke="rgba(45, 212, 191, 0.08)" />
+                <line x1={PL} x2={W - PR} y1={cy} y2={cy} stroke="var(--line-2)" />
                 <text x={PL - 6} y={cy + 3} textAnchor="end" style={{ fill: validated ? "var(--up)" : "var(--text)", fontWeight: 600 }}>
                   {sym.replace(/USDT$/, "")}
                 </text>
@@ -300,8 +300,8 @@ export function HourEdgeChart({ rows }: { rows: any[] }) {
   const y0 = y(0);
 
   const sessions = [
-    { start: 0, end: 7, name: "Asia", bg: "rgba(45, 212, 191, 0.04)" },
-    { start: 7, end: 13, name: "Europe", bg: "rgba(56, 189, 248, 0.04)" },
+    { start: 0, end: 7, name: "Asia", bg: "color-mix(in srgb, var(--accent-hi) 5%, transparent)" },
+    { start: 7, end: 13, name: "Europe", bg: "color-mix(in srgb, var(--info) 5%, transparent)" },
     { start: 13, end: 21, name: "US", bg: "rgba(217, 164, 38, 0.04)" },
     { start: 21, end: 24, name: "Late", bg: "rgba(148, 163, 184, 0.03)" },
   ];
@@ -316,7 +316,7 @@ export function HourEdgeChart({ rows }: { rows: any[] }) {
           </text>
         </g>
       ))}
-      <line x1={PL} x2={W - PR} y1={y0} y2={y0} stroke="#586e75" strokeDasharray="3 3" />
+      <line x1={PL} x2={W - PR} y1={y0} y2={y0} stroke="var(--faint)" strokeDasharray="3 3" />
       <text x={PL - 6} y={y0 + 3} textAnchor="end">0R</text>
       <text x={PL - 6} y={PT + 6} textAnchor="end">+{fx(mx, 2)}</text>
       <text x={PL - 6} y={H - PB} textAnchor="end">-{fx(mx, 2)}</text>
@@ -428,7 +428,7 @@ export function WalkForwardVisual({ wf }: { wf: any }) {
                 data-tip={`Fold ${f.fold} (train ${f.train_windows} / test ${f.test_windows})\nWeight w: ${fx(f.weight_model, 2)} · OOS skill: ${sg(f.oos_bracket_skill, 3)}\nPolicy: ${sg(pR, 2)}R (${f.policy_trades}t) vs Base-only: ${sg(bR, 2)}R (${f.base_only_trades}t)`}
               >
                 <rect x={cx - bw - 2} y={pR >= 0 ? y(pR) : y0} width={bw} height={Math.max(2, Math.abs(y(pR) - y0))} rx={2} fill="var(--up)" fillOpacity={0.85} />
-                <rect x={cx + 2} y={bR >= 0 ? y(bR) : y0} width={bw} height={Math.max(2, Math.abs(y(bR) - y0))} rx={2} fill="#38bdf8" fillOpacity={0.65} />
+                <rect x={cx + 2} y={bR >= 0 ? y(bR) : y0} width={bw} height={Math.max(2, Math.abs(y(bR) - y0))} rx={2} fill="var(--info)" fillOpacity={0.65} />
                 <text x={cx} y={H - 8} textAnchor="middle">F{f.fold}</text>
               </g>
             );
@@ -436,7 +436,7 @@ export function WalkForwardVisual({ wf }: { wf: any }) {
         </svg>
         <div className="ev-leg-row" style={{ marginTop: 4 }}>
           <span className="ev-leg"><i className="sw" style={{ background: "var(--up)" }} />Policy OOS R</span>
-          <span className="ev-leg"><i className="sw" style={{ background: "#38bdf8" }} />Base-only OOS R</span>
+          <span className="ev-leg"><i className="sw" style={{ background: "var(--info)" }} />Base-only OOS R</span>
         </div>
       </div>
 

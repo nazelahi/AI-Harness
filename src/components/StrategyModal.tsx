@@ -278,7 +278,7 @@ function BracketSchematic({
     <div className="strat-vcard">
       <div className="strat-vh">
         <span>Bracket &amp; R-payoff geometry</span>
-        <span className="muted mono">{isVol ? `${fx(draft.sl_sigma || 1, 1)}σ GARCH` : `1.5× ATR`} · {fx(rr, 2)}R target</span>
+        <span className="muted mono">{isVol ? `${fx(draft.sl_sigma || 1, 1)}σ GARCH` : `${fx(bounds?.sl_atr ?? 1.5, 1)}× ATR`} · {fx(rr, 2)}R target</span>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" className="strat-svg" aria-label="Bracket payoff schematic">
         <line x1={padL} y1={52} x2={W - padR} y2={52} stroke="rgba(148,163,184,0.22)" strokeWidth={1} />

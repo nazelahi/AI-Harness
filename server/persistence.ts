@@ -14,6 +14,8 @@ export interface PersistedIncomeRecord {
 }
 
 export interface PersistedRiskState {
+  venue?: string;
+  halted_reason?: string | null;
   day_key: string;
   day_start_ts: number;
   day_start_equity: number | null;
@@ -66,6 +68,7 @@ export interface PersistedEngineState {
   emergency_failures?: any[];
   diagnostics?: any[];
   risk_state?: PersistedRiskState;
+  risk_state_by_venue?: Record<string, PersistedRiskState>;
 }
 
 export interface PersistenceDiagnostics {

@@ -542,8 +542,8 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
   seedMarket(eng, "BTCUSDT", 50000);
 
   const submitted: any[] = [];
-  let liveShortPos = false;
-  let liveLongPos = false;
+  let liveShortQty = 0;
+  let liveLongQty = 0;
   eng.privateClient = baseClient({
     setLeverage: async () => {
       // Market moves between sizing and order submission; engine should re-sample latest BBO for maker limit price
@@ -555,8 +555,8 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
     },
     getPositions: async () => {
       const rows: any[] = [];
-      if (liveLongPos) rows.push({ symbol: "BTCUSDT", side: "long", positionSide: "BOTH", size: 0.05, entry_price: 50006, mark_price: 50006, stop_loss: null, take_profit: null });
-      if (liveShortPos) rows.push({ symbol: "BTCUSDT", side: "short", positionSide: "BOTH", size: 0.05, entry_price: 50004, mark_price: 50004, stop_loss: null, take_profit: null });
+      if (liveLongQty > 0) rows.push({ symbol: "BTCUSDT", side: "long", positionSide: "BOTH", size: liveLongQty, entry_price: 50006, mark_price: 50006, stop_loss: null, take_profit: null });
+      if (liveShortQty > 0) rows.push({ symbol: "BTCUSDT", side: "short", positionSide: "BOTH", size: liveShortQty, entry_price: 50004, mark_price: 50004, stop_loss: null, take_profit: null });
       return rows;
     },
     placeOrder: async (ord: any) => {
@@ -581,8 +581,8 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
         };
       }
       // IOC fallback fills
-      if (ord.side === "Buy") liveLongPos = true;
-      if (ord.side === "Sell") liveShortPos = true;
+      if (ord.side === "Buy") liveLongQty = Number(ord.qty);
+      if (ord.side === "Sell") liveShortQty = Number(ord.qty);
       return {
         order_id: `ioc-${ord.side}`,
         client_order_id: ord.clientOrderId,
@@ -609,7 +609,7 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
   assert.equal(eng.trades[0].protection_verified, true);
 
   // Reset position for Short test
-  liveLongPos = false;
+  liveLongQty = 0;
   eng.trades[0].status = "closed";
   eng.trades[0].closed_ts = Date.now() / 1000;
   submitted.length = 0;
