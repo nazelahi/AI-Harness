@@ -35,6 +35,19 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
   const totalUpnl = ov?.account?.wallet?.unrealized_pnl;
   const maxPos = ov?.settings?.max_positions;
   const [logCollapsed, setLogCollapsed] = useState(true);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 760px)").matches : false
+  );
+  const [mobileShowAll, setMobileShowAll] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 760px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const showLogBody = !logCollapsed || isMobile;
   const [panelAreas, setPanelAreas] = useState<Record<string, string>>(() => {
     if (typeof window === "undefined") return DEFAULT_PANEL_AREAS;
     try {
@@ -164,9 +177,22 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
   });
 
   return (
-    <main className="view on" style={hidden ? { display: "none" } : undefined}>
+    <main className={`view on${mobileShowAll ? " mob-show-all" : ""}`} style={hidden ? { display: "none" } : undefined}>
+      {isMobile && (
+        <div className="mob-view-bar" role="region" aria-label="Monitor layout">
+          <span className="mob-view-lbl">Monitor panels</span>
+          <span className="seg" role="group" aria-label="Show core or all panels">
+            <button type="button" className={!mobileShowAll ? "on" : ""} aria-pressed={!mobileShowAll} onClick={() => setMobileShowAll(false)}>
+              Core
+            </button>
+            <button type="button" className={mobileShowAll ? "on" : ""} aria-pressed={mobileShowAll} onClick={() => setMobileShowAll(true)}>
+              All panels
+            </button>
+          </span>
+        </div>
+      )}
       <NeuralCorePanel hidden={hidden} />
-      <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}`}>
+      <div className={`grid-mon${logCollapsed ? " log-dock-collapsed" : " log-dock-open"}${mobileShowAll ? " mob-show-all" : ""}`}>
         <section {...dragPanelProps("mon", "a-mon")}>
           <Ph code="MON" right={<><span className="live"><span className="pulse" />live</span><button className="mini" onClick={() => setState({ modal: { kind: "universe" } })} data-tip="Choose which perps the bot watches and trades (UNIV)">Edit list</button></>}>
             <span className="drag-handle" title="Drag header to swap panel">⠿</span> Markets
@@ -217,10 +243,11 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
           <Stats />
         </section>
 
-        <section className={`pnl a-log floating-log${logCollapsed ? " collapsed" : ""}`}>
+        <section className={`pnl a-log floating-log${logCollapsed && !isMobile ? " collapsed" : ""}`}>
           <div
             className="ph floating-log-head"
             onClick={(e) => {
+              if (isMobile) return;
               if ((e.target as HTMLElement).closest("button") && !(e.target as HTMLElement).closest(".float-collapse-btn")) return;
               setLogCollapsed((c) => !c);
             }}
@@ -267,7 +294,7 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
               </span>
             </span>
           </div>
-          {!logCollapsed && (
+          {showLogBody && (
             <div className="floating-split">
               <div className="floating-pane floating-pane-dec">
                 <div className="floating-subh">
@@ -961,7 +988,14 @@ function Account() {
     const slPx = Number(pos.sl || 0);
     const entryPx = Number(pos.entry || refPx || 0);
     if (sz > 0 && slPx > 0 && entryPx > 0) {
-      openRiskUsd += Math.abs(entryPx - slPx) * sz;
+      const side = String(pos.side || "").toLowerCase();
+      const riskPerUnit =
+        side === "long"
+          ? Math.max(0, entryPx - slPx)
+          : side === "short"
+            ? Math.max(0, slPx - entryPx)
+            : Math.abs(entryPx - slPx);
+      openRiskUsd += riskPerUnit * sz;
     }
   }
   const openRiskPct = equity > 0 ? (openRiskUsd / equity) * 100 : 0;
@@ -1972,7 +2006,7 @@ function Blotter() {
             <tr key={d.id} className={`click ${d.symbol === symbol ? "sel" : ""}`} onClick={() => openDecision(d.id)}>
               <td className="muted">{dt(d.ts)}</td><td className="sym"><Sym symbol={d.symbol} size={14} /></td>
               <td>{d.error_kind ? <span className="tag err">{d.error_kind}</span> : <><span className={`tag ${d.action}`}>{d.action || "—"}</span>{d.exploration && <> <span className="tag xp">explore</span></>}{d.probe && <> <span className="tag flat">{d.probe}</span></>}</>}</td>
-              <td className="r">{isNum(d.price) ? String(d.price) : "—"}</td>
+              <td className="r">{isNum(d.price) ? px(d.price) : "—"}</td>
               <td className={`r ${ud(d.ev_long_r)}`}>{sg(d.ev_long_r, 3)}</td><td className={`r ${ud(d.ev_short_r)}`}>{sg(d.ev_short_r, 3)}</td>
               <td className="r">{fx(d.setup_quality, 2)}</td><td className="r">{fx(d.sl_bp / 100, 2)}/{fx(d.tp_bp / 100, 2)}</td><td className="r">{fx(d.latency_ms, 0)}</td>
               <td>{l && !l.unlabelable ? <>L {l.long.outcome.replace("_first", "").toUpperCase()} · S {l.short.outcome.replace("_first", "").toUpperCase()} · <span className={ud(l.return_pct)}>{sg(l.return_pct, 2, "%")}</span></> : <span className="muted">pending, scored after {horizon}m</span>}</td>

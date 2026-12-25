@@ -283,7 +283,12 @@ export class NeuralCoreHub {
       const list = this.symbolOrder.get(ev.symbol) || [];
       list.unshift(ev.decisionId);
       while (list.length > MAX_DECISIONS_PER_SYMBOL) {
-        list.pop();
+        const dropSymId = list.pop();
+        if (dropSymId && dropSymId !== ev.decisionId) {
+          this.decisions.delete(dropSymId);
+          const ri = this.recentIds.indexOf(dropSymId);
+          if (ri >= 0) this.recentIds.splice(ri, 1);
+        }
       }
       this.symbolOrder.set(ev.symbol, list);
 
@@ -332,7 +337,18 @@ export class NeuralCoreHub {
       if (ev.confidence != null) summary.confidence = ev.confidence;
       const pid = Number((ev.metadata as any)?.persistedDecisionId);
       if (Number.isInteger(pid) && pid > 0) summary.persistedDecisionId = pid;
-    } else if (ev.eventType === "failed" && (ev.stage === "AI_GEMINI" || ev.stage === "AI_APPLE" || ev.stage === "AI_PRIMARY" || ev.stage === "AI_SECONDARY" || ev.stage === "MARKET_DATA")) {
+    } else if (
+      ev.eventType === "failed" &&
+      (ev.stage === "AI_GEMINI" ||
+        ev.stage === "AI_APPLE" ||
+        ev.stage === "AI_PRIMARY" ||
+        ev.stage === "AI_SECONDARY" ||
+        ev.stage === "AI_CONSENSUS" ||
+        ev.stage === "FORECAST_INTEGRITY" ||
+        ev.stage === "RISK_AUTHORIZATION" ||
+        ev.stage === "EXECUTION" ||
+        ev.stage === "MARKET_DATA")
+    ) {
       // Only mark failed if FINAL_DECISION hasn't already completed successfully
       if (!summary.completedAt) {
         summary.finalStatus = "failed";

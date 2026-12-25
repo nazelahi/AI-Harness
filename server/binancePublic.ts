@@ -409,7 +409,7 @@ export class BinancePublicFeed {
 
   async pollDerivs(symbol: string, fullHistory = false): Promise<void> {
     const st = this.store.get(symbol);
-    let anySuccess = false;
+    let okCount = 0;
 
     const tasks = [
       binanceGet(MAINNET_REST, "/fapi/v1/premiumIndex", { symbol })
@@ -422,7 +422,7 @@ export class BinancePublicFeed {
               fundingRate: Number(res.lastFundingRate),
               nextFundingTime: Number(res.nextFundingTime),
             };
-            anySuccess = true;
+            okCount++;
           }
         })
         .catch((err) => this.reportError(`premium_index:${symbol}`, err)),
@@ -436,7 +436,7 @@ export class BinancePublicFeed {
               openInterest: Number(oi.openInterest),
               openInterestValue: mark > 0 ? Number(oi.openInterest) * mark : st.ticker.openInterestValue,
             };
-            anySuccess = true;
+            okCount++;
           }
         })
         .catch((err) => this.reportError(`open_interest:${symbol}`, err)),
@@ -455,7 +455,7 @@ export class BinancePublicFeed {
               if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) merged.set(ts, val);
             }
             st.oi_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-200);
-            anySuccess = true;
+            okCount++;
           }
         })
         .catch((err) => this.reportError(`oi_hist:${symbol}`, err)),
@@ -477,7 +477,7 @@ export class BinancePublicFeed {
               }
             }
             st.ls_ratio = Array.from(merged.values()).sort((a, b) => a[0] - b[0]).slice(-120);
-            anySuccess = true;
+            okCount++;
           }
         })
         .catch((err) => this.reportError(`ls_ratio:${symbol}`, err)),
@@ -495,14 +495,14 @@ export class BinancePublicFeed {
               if (Number.isFinite(ts) && Number.isFinite(rate)) merged.set(ts, rate);
             }
             st.funding_history = Array.from(merged.entries()).sort((a, b) => a[0] - b[0]).slice(-48);
-            anySuccess = true;
+            okCount++;
           }
         })
         .catch((err) => this.reportError(`funding_rate:${symbol}`, err)),
     ];
 
     await Promise.allSettled(tasks);
-    if (anySuccess) {
+    if (okCount === tasks.length) {
       st.derivs_ts = Date.now() / 1000;
     }
   }
@@ -958,11 +958,13 @@ export class BinancePublicFeed {
     });
 
     ws.on("close", () => {
+      const stillTracked = this.socketMeta.has(ws);
       this.sockets.delete(ws);
       this.socketMeta.delete(ws);
       if (this.sockets.size === 0) {
         this.store.ws_connected = false;
       }
+      if (!stillTracked) return;
       if (!this.stopped && gen === this.generation && this.sockets.size === 0) {
         this.scheduleReconnect(gen);
       } else if (!this.stopped && gen === this.generation) {

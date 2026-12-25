@@ -861,7 +861,7 @@ export function QuestionScoresVisual({
       metric: label,
       score: Number(q[key] || 0),
       clim: Number(q[`${key}_climatology`] || 0),
-      unif: Number(q[`${key}_uniform`] || 0),
+      unif: isNum(q[`${key}_uniform`]) ? Number(q[`${key}_uniform`]) : undefined,
       skill: isNum(q.skill_vs_climatology) ? Number(q.skill_vs_climatology) : null,
       extra: `acc ${fx(q.accuracy_argmax, 2)} / maj ${fx(q.accuracy_majority_baseline, 2)}`,
     });

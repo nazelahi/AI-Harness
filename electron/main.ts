@@ -7,6 +7,7 @@ let mainWindow: BrowserWindow | null = null;
 let server: http.Server | null = null;
 let engine: EngineType | null = null;
 let closeDbFn: (() => void) | null = null;
+let viteServer: { close: () => Promise<void> } | null = null;
 let serverUrl = "";
 
 app.setName("AI Harness");
@@ -44,6 +45,7 @@ async function startBackend(): Promise<string> {
       server: { middlewareMode: true },
       appType: "spa",
     });
+    viteServer = vite;
     expressApp.use(vite.middlewares);
   }
 
@@ -168,8 +170,20 @@ app.on("before-quit", () => {
     dbClosed = true;
     closeDbFn?.();
   };
+  if (viteServer) {
+    const v = viteServer;
+    viteServer = null;
+    void v.close().catch(() => {});
+  }
   if (server && typeof server.close === "function") {
     server.close(finishClose);
+    if (typeof (server as any).closeAllConnections === "function") {
+      try {
+        (server as any).closeAllConnections();
+      } catch {
+        // ignore
+      }
+    }
     const t = setTimeout(finishClose, 1500);
     t.unref?.();
   } else {

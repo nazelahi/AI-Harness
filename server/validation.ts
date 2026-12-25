@@ -340,8 +340,15 @@ export function computePerformanceMetrics(
   const riskFreeRate = opts.riskFreeRate ?? 0;
   const annualizationAssumption = `sqrt(${tradesPerYear}) trades/year, rf=${riskFreeRate}`;
 
-  const preds = rows.map((r) => r.predictedPUp);
-  const actuals = rows.map((r) => r.actualUp);
+  const probPairs = rows.filter(
+    (r) =>
+      typeof r.predictedPUp === "number" &&
+      Number.isFinite(r.predictedPUp) &&
+      typeof r.actualUp === "number" &&
+      Number.isFinite(r.actualUp)
+  );
+  const preds = probPairs.map((r) => r.predictedPUp);
+  const actuals = probPairs.map((r) => r.actualUp);
   const tradeRs = rows
     .filter((r) => r.executed && r.netR != null && Number.isFinite(r.netR))
     .map((r) => r.netR as number);

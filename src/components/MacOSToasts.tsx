@@ -111,7 +111,7 @@ function ToastCard({ toast }: { toast: MacOSToast }) {
   const isDn = toast.action === "short" || toast.action === "sell" || toast.type === "error";
   const isErr = toast.type === "error";
   const isTrade = toast.type === "trade";
-  const progressPct = Math.max(0, Math.min(100, (toast.remainingMs / toast.duration) * 100));
+  const progressPct = toast.duration > 0 ? Math.max(0, Math.min(100, (toast.remainingMs / toast.duration) * 100)) : 0;
 
   const Icon = isErr ? AlertTriangle : isTrade ? Zap : isUp ? TrendingUp : toast.action === "short" || toast.action === "sell" ? TrendingDown : Minus;
 

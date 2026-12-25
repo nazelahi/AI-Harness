@@ -7,6 +7,7 @@ import { Settings, VENUES } from "../server/config.ts";
 import { Engine } from "../server/engine.ts";
 import { BinanceError } from "../server/binancePrivate.ts";
 import { closeDb, initDb } from "../server/db.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-p7-"));
@@ -43,8 +44,8 @@ function seedFreshMarket(eng: Engine, symbol: string, price: number, opts: { sta
   };
 }
 
-function mkDecision(id: number, symbol: string, side: "long" | "short", price: number): any {
-  return {
+function mkDecision(id: number, symbol: string, side: "long" | "short", price: number, eng?: Engine): any {
+  const dec: any = {
     id,
     run_id: 1,
     ts: Date.now() / 1000,
@@ -68,6 +69,7 @@ function mkDecision(id: number, symbol: string, side: "long" | "short", price: n
     probe_of: null,
     qset_version: "perp-v2",
   };
+  return eng ? withApprovedTestSignalContract(eng, dec) : dec;
 }
 
 function mockClient(overrides: Record<string, any> = {}) {
@@ -161,12 +163,12 @@ test("Phase 7 failure injection: strict maker rejects missing/stale/crossed BBO 
 
     // 1. Stale BBO -> ZERO orders placed
     seedFreshMarket(eng, "BTCUSDT", 50000, { staleBook: true });
-    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, eng));
     assert.equal(ordersPlaced.length, 0, "stale BBO in strict maker mode must never silently fall back to Market");
 
     // 2. Missing BBO -> ZERO orders placed
     seedFreshMarket(eng, "BTCUSDT", 50000, { missingBbo: true });
-    await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "long", 50000, eng));
     assert.equal(ordersPlaced.length, 0, "missing BBO in strict maker mode must never silently fall back to Market");
 
     // 3. Explicit maker_allow_market_fallback = true -> places Market order AND records fallback audit fields!
@@ -189,7 +191,7 @@ test("Phase 7 failure injection: strict maker rejects missing/stale/crossed BBO 
         };
       },
     });
-    await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "long", 50000, eng));
     assert.equal(ordersPlaced.length, 1);
     assert.equal(ordersPlaced[0].orderType, "Market");
     const tr = eng.trades[0];
@@ -225,7 +227,7 @@ test("Phase 7 failure injection: duplicate WS execution frame and uncertain time
         throw err;
       },
     });
-    await (eng as any).executeSignal(mkDecision(10, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(mkDecision(10, "BTCUSDT", "long", 50000, eng));
     assert.equal(attempts, 1, "must never blindly retry uncertain order");
     assert.equal(eng.trades[0].order_state, "uncertain");
     assert.equal(eng.s.trading_enabled, false, "must halt trading on uncertain submission");

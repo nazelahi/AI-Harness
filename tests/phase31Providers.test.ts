@@ -16,6 +16,7 @@ import {
   evaluateConsensus,
   lookupProviderReliability,
   makeCalibrationKey,
+  selectAdaptiveProviderCandidates,
   type ProviderForecastInput,
   type ProviderOutcomeObservation,
 } from "../server/consensus.ts";
@@ -1011,3 +1012,274 @@ test(
     }
   })
 );
+
+test(
+  "Full adaptive provider selection: allowlist, health/calibration/latency ranking, standby list, and minProviders=3",
+  withTempEnv(async (dir) => {
+    // 1. selectAdaptiveProviderCandidates ranks strictly inside approvedProviders
+    const sel = selectAdaptiveProviderCandidates({
+      approvedProviders: ["gemini", "openai_compatible", "apple_bridge"],
+      preferredPrimary: "openai_compatible",
+      preferredSecondary: "gemini",
+      targetCount: 2,
+      candidates: [
+        { providerId: "apple", configured: true, healthState: "AVAILABLE", latencyMs: 5, calibrated: true, sampleSize: 80 }, // unapproved -> MUST be excluded
+        { providerId: "openai_compatible", configured: true, healthState: "UNAVAILABLE", latencyMs: 10, calibrated: true, sampleSize: 50 }, // unhealthy -> standby
+        { providerId: "apple_bridge", configured: true, healthState: "AVAILABLE", latencyMs: 80, calibrated: false, sampleSize: 0 }, // healthy uncalibrated -> #2
+        { providerId: "gemini", configured: true, healthState: "AVAILABLE", latencyMs: 120, calibrated: true, sampleSize: 40 }, // healthy calibrated -> #1
+      ],
+    });
+    assert.deepEqual(sel.selected, ["gemini", "apple_bridge"]);
+    assert.deepEqual(sel.standby, ["openai_compatible"]);
+    assert.deepEqual(sel.excluded, ["apple"]);
+    assert.equal(sel.roles.gemini, "primary");
+    assert.equal(sel.roles.apple_bridge, "secondary");
+    assert.equal(sel.roles.openai_compatible, "fallback");
+    assert.ok(sel.selectionLog.some((x) => x.provider === "apple" && !x.selected && /allowlist/.test(x.reason)));
+
+    // 2. Latency tie-breaker when health, calibration, and preference match
+    const latSel = selectAdaptiveProviderCandidates({
+      approvedProviders: ["openai_compatible", "apple_bridge", "gemini"],
+      targetCount: 2,
+      candidates: [
+        { providerId: "gemini", configured: true, healthState: "AVAILABLE", latencyMs: 400, calibrated: false },
+        { providerId: "apple_bridge", configured: true, healthState: "AVAILABLE", latencyMs: 90, calibrated: false },
+        { providerId: "openai_compatible", configured: true, healthState: "AVAILABLE", latencyMs: 150, calibrated: false },
+      ],
+    });
+    assert.deepEqual(latSel.selected, ["apple_bridge", "openai_compatible"]);
+    assert.deepEqual(latSel.standby, ["gemini"]);
+
+    // 3. Engine updateProviderConfiguration allows min_providers=3 with 3 approved providers and rejects > approved count
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    const eng = new Engine(s, { persistenceDir: dir });
+    await eng.updateProviderConfiguration({
+      operating_mode: "ADAPTIVE_PROVIDER",
+      approved_providers: ["gemini", "openai_compatible", "apple_bridge"],
+      min_providers: 3,
+      confirm_weaken_authorization: true,
+    });
+    assert.equal(eng.s.min_providers, 3);
+    await assert.rejects(
+      () =>
+        eng.updateProviderConfiguration({
+          operating_mode: "ADAPTIVE_PROVIDER",
+          approved_providers: ["gemini", "openai_compatible"],
+          min_providers: 3,
+          confirm_weaken_authorization: true,
+        }),
+      /cannot exceed approved_providers/
+    );
+
+    // 4. evaluateConsensus honors minProviders=3 in ADAPTIVE_PROVIDER mode
+    const costs = computeCosts(s);
+    const rel = {
+      ...mkCalibratedStats("gemini", "gemini-2.5-flash", 25),
+      ...mkCalibratedStats("openai_compatible", "llama3.1:8b", 25),
+      ...mkCalibratedStats("apple_bridge", "apple-bridge", 25),
+    };
+    const threeOk = evaluateConsensus(
+      [
+        mkParsedForecastInput("gemini", "gemini-2.5-flash", { snapshotId: "snap-3", forecastTs: 1_700_000_000_000 }),
+        mkParsedForecastInput("openai_compatible", "llama3.1:8b", { snapshotId: "snap-3", forecastTs: 1_700_000_000_000 }),
+        mkParsedForecastInput("apple_bridge", "apple-bridge", { snapshotId: "snap-3", forecastTs: 1_700_000_000_000 }),
+      ],
+      rel,
+      {
+        operatingMode: "ADAPTIVE_PROVIDER",
+        fallbackPolicy: "allow_single_provider",
+        isLiveVenue: true,
+        maxProbDisagreement: 0.2,
+        maxEvDisagreementR: 0.3,
+        minSampleForWeighting: 15,
+        approvedProviders: ["gemini", "openai_compatible", "apple_bridge"],
+        minProviders: 3,
+        allowSingleProviderLive: false,
+        requiredProviders: ["gemini", "openai_compatible", "apple_bridge"],
+        slBp: 50,
+        tpBp: 100,
+        costs,
+        expectedSnapshotId: "snap-3",
+        expectedSymbol: "BTCUSDT",
+        expectedTimeframe: "5",
+        expectedHorizonMin: 60,
+        maxForecastAgeS: 120,
+        nowMs: 1_700_000_001_000,
+      }
+    );
+    assert.equal(threeOk.status, "AGREEMENT");
+    assert.equal(threeOk.authorized, true);
+    assert.equal(threeOk.usableProviders.length, 3);
+
+    const onlyTwo = evaluateConsensus(
+      [
+        mkParsedForecastInput("gemini", "gemini-2.5-flash", { snapshotId: "snap-3", forecastTs: 1_700_000_000_000 }),
+        mkParsedForecastInput("openai_compatible", "llama3.1:8b", { snapshotId: "snap-3", forecastTs: 1_700_000_000_000 }),
+        mkParsedForecastInput("apple_bridge", "apple-bridge", { snapshotId: "snap-3", status: "timeout" }),
+      ],
+      rel,
+      {
+        operatingMode: "ADAPTIVE_PROVIDER",
+        fallbackPolicy: "allow_single_provider",
+        isLiveVenue: true,
+        maxProbDisagreement: 0.2,
+        maxEvDisagreementR: 0.3,
+        minSampleForWeighting: 15,
+        approvedProviders: ["gemini", "openai_compatible", "apple_bridge"],
+        minProviders: 3,
+        allowSingleProviderLive: false,
+        requiredProviders: ["gemini", "openai_compatible", "apple_bridge"],
+        slBp: 50,
+        tpBp: 100,
+        costs,
+        expectedSnapshotId: "snap-3",
+        expectedSymbol: "BTCUSDT",
+        expectedTimeframe: "5",
+        expectedHorizonMin: 60,
+        maxForecastAgeS: 120,
+        nowMs: 1_700_000_001_000,
+      }
+    );
+    assert.equal(onlyTwo.authorized, false);
+    assert.equal(onlyTwo.status, "PROVIDER_FAILURE");
+  })
+);
+
+test(
+  "Strict test-inference acceptance rejects any validationIssues/warnings and out-of-range mean_reversion.score without marking AVAILABLE",
+  withTempEnv(async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "AIzaTestFakeKeyStrictValidation123";
+    try {
+      const s = new Settings();
+      s.require_all_seven_questions = false;
+      const repairedRaw = validRawForecast(0.66, 0.55, 0.25);
+      (repairedRaw as any).setup_quality = { type: "score", score: 9.5 }; // out-of-range score -> triggers parser/integrity issue
+      const badScoreAdapter = new GeminiProviderAdapter(s, {
+        platformCapabilities: detectPlatformCapabilities({ platform: "linux", isBrowserOnly: false }),
+        geminiConnectivityFn: async () => ({ ok: true, latencyMs: 10, modelFound: true }),
+        geminiForecastFn: async () => ({
+          raw: repairedRaw as any,
+          actualModel: "gemini-2.5-flash",
+          latencyMs: 20,
+          attempts: 1,
+          provider: "gemini",
+          requestedProvider: "gemini",
+          actualProvider: "gemini",
+          fallbackOccurred: false,
+          fallbackReason: null,
+          responseStatus: "success",
+        }),
+      });
+      const r1 = await badScoreAdapter.testInference();
+      assert.equal(r1.ok, false);
+      assert.equal(r1.schemaValid, false);
+      assert.equal(r1.state, "ERROR");
+      assert.equal(r1.health.available, false);
+      assert.equal(r1.health.verified, false);
+      assert.equal(r1.health.totalSuccesses, 0);
+      assert.equal(r1.health.totalFailures, 1);
+
+      const badMrRaw = validRawForecast(0.66, 0.55, 0.25);
+      (badMrRaw as any).mean_reversion = { type: "score", score: 5.5 };
+      const badMrAdapter = new GeminiProviderAdapter(s, {
+        platformCapabilities: detectPlatformCapabilities({ platform: "linux", isBrowserOnly: false }),
+        geminiConnectivityFn: async () => ({ ok: true, latencyMs: 10, modelFound: true }),
+        geminiForecastFn: async () => ({
+          raw: badMrRaw as any,
+          actualModel: "gemini-2.5-flash",
+          latencyMs: 20,
+          attempts: 1,
+          provider: "gemini",
+          requestedProvider: "gemini",
+          actualProvider: "gemini",
+          fallbackOccurred: false,
+          fallbackReason: null,
+          responseStatus: "success",
+        }),
+      });
+      const r2 = await badMrAdapter.testInference();
+      assert.equal(r2.ok, false);
+      assert.equal(r2.schemaValid, false);
+      assert.equal(r2.health.available, false);
+      assert.equal(r2.health.totalSuccesses, 0);
+      assert.equal(r2.health.totalFailures, 1);
+    } finally {
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+      else delete process.env.GEMINI_API_KEY;
+    }
+  })
+);
+
+test(
+  "Persisted provider health history survives Engine restart, filters history, and isolates model changes",
+  withTempEnv(async (dir) => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "AIzaTestFakeKeyHealthHistory123";
+    try {
+      const s1 = new Settings();
+      s1.venue = "binance-testnet";
+      s1.health_ttl_s = 60;
+      const eng1 = new Engine(s1, { persistenceDir: dir });
+
+      // Record an inference outcome through Engine's updateProviderHealth path
+      (eng1 as any).updateProviderHealth({
+        provider: "gemini",
+        model: s1.getModelId("gemini"),
+        status: "ok",
+        latencyMs: 135,
+        parsed: null,
+        error: null,
+      });
+      (eng1 as any).updateProviderHealth({
+        provider: "gemini",
+        model: s1.getModelId("gemini"),
+        status: "error",
+        latencyMs: 250,
+        parsed: null,
+        error: "transient 503",
+      });
+      const snap1 = eng1.getProvidersHealthSnapshot();
+      assert.equal(snap1.history.length, 2);
+      assert.equal(snap1.health.gemini.totalRequests, 2);
+      assert.equal(snap1.health.gemini.totalSuccesses, 1);
+      assert.equal(snap1.health.gemini.totalFailures, 1);
+
+      // Restart: new Engine hydrates latest health counters & retains history
+      const s2 = new Settings();
+      s2.venue = "binance-testnet";
+      s2.health_ttl_s = 60;
+      const eng2 = new Engine(s2, { persistenceDir: dir });
+      const snap2 = eng2.getProvidersHealthSnapshot();
+      assert.equal(snap2.health.gemini.totalRequests, 2);
+      assert.equal(snap2.health.gemini.totalSuccesses, 1);
+      assert.equal(snap2.health.gemini.totalFailures, 1);
+      assert.equal(snap2.health.gemini.consecutiveFailures, 1);
+      assert.equal(snap2.history.length, 2);
+      assert.equal(eng2.getProviderHealthHistory({ providerId: "gemini", limit: 1 }).length, 1);
+
+      // Changing model clears carried-over verification while preserving historical counters
+      const prevModelEnv = process.env.CTB_GEMINI_MODEL;
+      process.env.CTB_GEMINI_MODEL = "gemini-different-model";
+      try {
+        const s3 = new Settings();
+        s3.venue = "binance-testnet";
+        const eng3 = new Engine(s3, { persistenceDir: dir });
+        const h3 = eng3.getProvidersHealthSnapshot().health.gemini;
+        assert.equal(h3.state, "CONFIGURED");
+        assert.equal(h3.verified, false);
+        assert.equal(h3.totalRequests, 2);
+      } finally {
+        if (prevModelEnv !== undefined) process.env.CTB_GEMINI_MODEL = prevModelEnv;
+        else delete process.env.CTB_GEMINI_MODEL;
+      }
+    } finally {
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+      else delete process.env.GEMINI_API_KEY;
+    }
+  })
+);
+
+
+

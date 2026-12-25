@@ -80,6 +80,7 @@ export interface PersistenceDiagnostics {
   recovered_from_backup: boolean;
   corrupt_backup_path: string | null;
   last_load_error: string | null;
+  last_db_sync_error?: string | null;
 }
 
 export const STATE_VERSION = 1;
@@ -147,6 +148,7 @@ export class StatePersistence {
     recovered_from_backup: false,
     corrupt_backup_path: null,
     last_load_error: null,
+    last_db_sync_error: null,
   };
 
   constructor(
@@ -296,8 +298,10 @@ export class StatePersistence {
       try {
         syncSnapshotToDb(snap);
         this.lastDbSyncError = null;
+        this.diagnostics.last_db_sync_error = null;
       } catch (dbErr: any) {
         const msg = String(dbErr?.message || dbErr).slice(0, 200);
+        this.diagnostics.last_db_sync_error = msg;
         if (msg !== this.lastDbSyncError) {
           this.lastDbSyncError = msg;
           this.onDiagnostic?.(`SQLite snapshot sync failed: ${msg}`, "warn");
@@ -332,6 +336,11 @@ export class StatePersistence {
     if (!primary.state || !fs.existsSync(this.filePath)) return null;
     const dest = `${this.filePath}.backup.${Date.now()}`;
     fs.copyFileSync(this.filePath, dest);
+    try {
+      fs.chmodSync(dest, 0o600);
+    } catch {
+      // ignore chmod failures on filesystems that don't support POSIX modes
+    }
     return dest;
   }
 

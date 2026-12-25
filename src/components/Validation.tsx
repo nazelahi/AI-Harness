@@ -1,7 +1,7 @@
 "use client";
 // VALID: is there an edge, where does it live, does it survive costs, and is it still there?
 // Every model-quality number here uses independent windows only (see /api/validation).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, post } from "@/lib/api";
 import { setState, useStore } from "@/lib/store";
 import { useRuns } from "./Views";
@@ -44,7 +44,10 @@ export function ValidationView() {
   const [err, setErr] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
+  const reqSeqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     const q = new URLSearchParams();
     Object.entries(f).forEach(([k, val]) => val && q.set(k, val));
     try {
@@ -54,12 +57,14 @@ export function ValidationView() {
         api("/api/strategies").catch(() => null),
         api("/api/portfolio-risk").catch(() => null),
       ]);
+      if (reqId !== reqSeqRef.current) return;
       setV(valData);
       if (siData) setSi(siData);
       if (stratRes) setStratData(stratRes);
       if (portRes) setPortRisk(portRes);
       setErr(null);
     } catch (e: any) {
+      if (reqId !== reqSeqRef.current) return;
       setErr(e.message);
     }
   }, [f]);
@@ -173,12 +178,13 @@ export function ValidationView() {
                 <button
                   type="button"
                   className={currentMode === "pinned" ? "on" : ""}
-                  disabled={actionBusy}
+                  disabled={actionBusy || (!pinnedId && strategiesList.length === 0)}
                   onClick={() => {
                     const fallbackId =
                       pinnedId ||
                       strategiesList.find((r: any) => r.lifecycle_state !== "SUSPENDED" && r.lifecycle_state !== "RETIRED")?.strategy_id ||
                       strategiesList[0]?.strategy_id;
+                    if (!fallbackId) return;
                     return handleModeToggle("pinned", fallbackId);
                   }}
                 >

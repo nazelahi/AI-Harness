@@ -188,6 +188,113 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_consensus_ts ON consensus_records(ts DESC)`,
     ],
   },
+  {
+    version: 6,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS provider_health_latest (
+        provider_id TEXT PRIMARY KEY,
+        model_id TEXT,
+        state TEXT NOT NULL,
+        connectivity_ok INTEGER,
+        model_available INTEGER,
+        last_checked_at INTEGER,
+        last_successful_inference_at INTEGER,
+        last_failure_at INTEGER,
+        verified_at INTEGER,
+        expires_at INTEGER,
+        latency_ms REAL,
+        last_error TEXT,
+        failure_reason TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        total_requests INTEGER NOT NULL DEFAULT 0,
+        total_successes INTEGER NOT NULL DEFAULT 0,
+        total_failures INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS provider_health_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT,
+        source TEXT NOT NULL,
+        state TEXT NOT NULL,
+        available INTEGER NOT NULL DEFAULT 0,
+        verified INTEGER NOT NULL DEFAULT 0,
+        connectivity_ok INTEGER,
+        model_available INTEGER,
+        latency_ms REAL,
+        error TEXT,
+        failure_reason TEXT,
+        total_requests INTEGER NOT NULL DEFAULT 0,
+        total_successes INTEGER NOT NULL DEFAULT 0,
+        total_failures INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_successful_inference_at INTEGER
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_prov_health_hist_provider_ts ON provider_health_history(provider_id, ts DESC, id DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_prov_health_hist_ts ON provider_health_history(ts DESC, id DESC)`,
+    ],
+  },
+  {
+    version: 7,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS signals (
+        signal_id TEXT PRIMARY KEY,
+        decision_id INTEGER,
+        snapshot_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        proposed_side TEXT NOT NULL,
+        strategy_id TEXT,
+        strategy_version TEXT,
+        market_regime TEXT,
+        forecast_horizon INTEGER NOT NULL,
+        forecast_ts INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        probability_up REAL NOT NULL,
+        probability_down REAL NOT NULL,
+        probability_neutral REAL NOT NULL,
+        expected_return REAL,
+        expected_value REAL,
+        uncertainty REAL,
+        confidence REAL,
+        validation_status TEXT NOT NULL,
+        authorization_status TEXT NOT NULL,
+        lifecycle_state TEXT NOT NULL,
+        calibrated INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals(symbol, forecast_ts DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_signals_lifecycle_ts ON signals(lifecycle_state, forecast_ts DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_signals_strategy_ts ON signals(strategy_id, forecast_ts DESC)`,
+      `CREATE TABLE IF NOT EXISTS signal_outcomes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        signal_id TEXT NOT NULL,
+        trade_id INTEGER UNIQUE,
+        symbol TEXT NOT NULL,
+        strategy_id TEXT,
+        strategy_version TEXT,
+        side TEXT NOT NULL,
+        horizon_min INTEGER,
+        entry_price REAL,
+        exit_price REAL,
+        fees_usdt REAL,
+        slippage_bp REAL,
+        funding_usdt REAL,
+        realized_net_pnl_usdt REAL,
+        realized_r REAL,
+        outcome_label TEXT NOT NULL,
+        forecast_correct INTEGER,
+        trade_profitable INTEGER,
+        eval_ts INTEGER NOT NULL,
+        payload_json TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_signal_outcomes_signal ON signal_outcomes(signal_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_signal_outcomes_ts ON signal_outcomes(eval_ts DESC)`,
+    ],
+  },
 ];
 
 function migrateDb(conn: SqliteDb): void {
@@ -313,10 +420,25 @@ const TERMINAL_TRADE_STATUSES = "('closed','unfilled','cancelled','failed','expi
 const TERMINAL_TRADE_CAP = 50_000;
 const EVENT_CAP = 5_000;
 
+let syncedTradeCache = new Map<number, string>();
+let syncedEventCache = new Map<number, string>();
+let lastSyncedDb: any = null;
+
+function resetSyncCaches(): void {
+  syncedTradeCache = new Map();
+  syncedEventCache = new Map();
+  lastSyncedDb = null;
+}
+
 export function syncSnapshotToDb(state: PersistedEngineState): void {
   const conn = initDb();
   if (!conn) {
     throw new Error(`SQLite unavailable${dbLastError ? `: ${dbLastError}` : ""}`);
+  }
+  const isFirstSyncForDb = lastSyncedDb !== conn;
+  if (isFirstSyncForDb) {
+    syncedTradeCache = new Map();
+    syncedEventCache = new Map();
   }
   try {
     conn.exec("BEGIN");
@@ -327,8 +449,14 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
     const upsertTrade = conn.prepare(
       "INSERT OR REPLACE INTO trades (id, symbol, side, status, pnl, opened_at, closed_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     );
+    const nextTradeCache = new Map<number, string>();
+    let tradesInsertedOrChanged = false;
     for (const t of state.trades) {
       if (t && typeof t.id === "number") {
+        const payload = JSON.stringify(t);
+        nextTradeCache.set(t.id, payload);
+        if (syncedTradeCache.get(t.id) === payload) continue;
+        tradesInsertedOrChanged = true;
         const pnl =
           typeof t.pnl_usdt === "number"
             ? t.pnl_usdt
@@ -357,30 +485,43 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
           pnl,
           openedAt,
           closedAt,
-          JSON.stringify(t)
+          payload
         );
       }
     }
-    conn.exec(
-      `DELETE FROM trades WHERE status IN ${TERMINAL_TRADE_STATUSES} AND id NOT IN (SELECT id FROM trades WHERE status IN ${TERMINAL_TRADE_STATUSES} ORDER BY id DESC LIMIT ${TERMINAL_TRADE_CAP})`
-    );
+    if (isFirstSyncForDb || tradesInsertedOrChanged) {
+      conn.exec(
+        `DELETE FROM trades WHERE status IN ${TERMINAL_TRADE_STATUSES} AND id NOT IN (SELECT id FROM trades WHERE status IN ${TERMINAL_TRADE_STATUSES} ORDER BY id DESC LIMIT ${TERMINAL_TRADE_CAP})`
+      );
+    }
 
     const upsertEvent = conn.prepare(
       "INSERT OR REPLACE INTO events (id, ts, level, msg, payload) VALUES (?, ?, ?, ?, ?)"
     );
+    const nextEventCache = new Map<number, string>();
+    let eventsInsertedOrChanged = false;
     for (const ev of state.events) {
       if (ev && typeof ev.id === "number") {
+        const payload = JSON.stringify(ev);
+        nextEventCache.set(ev.id, payload);
+        if (syncedEventCache.get(ev.id) === payload) continue;
+        eventsInsertedOrChanged = true;
         upsertEvent.run(
           ev.id,
           typeof ev.ts === "number" ? ev.ts : null,
           ev.level ?? null,
           ev.msg ?? null,
-          JSON.stringify(ev)
+          payload
         );
       }
     }
-    conn.exec(`DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ${EVENT_CAP})`);
+    if (isFirstSyncForDb || eventsInsertedOrChanged) {
+      conn.exec(`DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ${EVENT_CAP})`);
+    }
     conn.exec("COMMIT");
+    syncedTradeCache = nextTradeCache;
+    syncedEventCache = nextEventCache;
+    lastSyncedDb = conn;
   } catch (err) {
     try {
       conn.exec("ROLLBACK");
@@ -497,6 +638,348 @@ export function readRiskIncidentsDb(limit = 100): RiskIncidentRow[] {
       message: String(r.message),
       resolved: Boolean(r.resolved),
     }));
+  } catch {
+    return [];
+  }
+}
+
+export interface PersistedSignalRow {
+  signal_id: string;
+  decision_id: number | null;
+  snapshot_id: string;
+  symbol: string;
+  market_type: string;
+  direction: string;
+  proposed_side: string;
+  strategy_id: string | null;
+  strategy_version: string | null;
+  market_regime: string | null;
+  forecast_horizon: number;
+  forecast_ts: number;
+  expires_at: number;
+  probability_up: number;
+  probability_down: number;
+  probability_neutral: number;
+  expected_return: number | null;
+  expected_value: number | null;
+  uncertainty: number | null;
+  confidence: number | null;
+  validation_status: string;
+  authorization_status: string;
+  lifecycle_state: string;
+  calibrated: boolean;
+  payload: Record<string, any>;
+  updated_at: number;
+}
+
+export interface SignalOutcomeRow {
+  id?: number;
+  signal_id: string;
+  trade_id: number | null;
+  symbol: string;
+  strategy_id: string | null;
+  strategy_version: string | null;
+  side: string;
+  horizon_min: number | null;
+  entry_price: number | null;
+  exit_price: number | null;
+  fees_usdt: number | null;
+  slippage_bp: number | null;
+  funding_usdt: number | null;
+  realized_net_pnl_usdt: number | null;
+  realized_r: number | null;
+  outcome_label: string;
+  forecast_correct: boolean | null;
+  trade_profitable: boolean | null;
+  eval_ts: number;
+  payload?: Record<string, any> | null;
+}
+
+export function recordSignalDb(row: Omit<PersistedSignalRow, "updated_at">): boolean {
+  const conn = initDb();
+  if (!conn) return false;
+  try {
+    conn
+      .prepare(
+        `INSERT OR REPLACE INTO signals (
+          signal_id, decision_id, snapshot_id, symbol, market_type, direction, proposed_side,
+          strategy_id, strategy_version, market_regime, forecast_horizon, forecast_ts, expires_at,
+          probability_up, probability_down, probability_neutral, expected_return, expected_value,
+          uncertainty, confidence, validation_status, authorization_status, lifecycle_state,
+          calibrated, payload_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.signal_id,
+        row.decision_id,
+        row.snapshot_id,
+        row.symbol,
+        row.market_type,
+        row.direction,
+        row.proposed_side,
+        row.strategy_id,
+        row.strategy_version,
+        row.market_regime,
+        row.forecast_horizon,
+        row.forecast_ts,
+        row.expires_at,
+        row.probability_up,
+        row.probability_down,
+        row.probability_neutral,
+        row.expected_return,
+        row.expected_value,
+        row.uncertainty,
+        row.confidence,
+        row.validation_status,
+        row.authorization_status,
+        row.lifecycle_state,
+        row.calibrated ? 1 : 0,
+        JSON.stringify(row.payload ?? {}),
+        Date.now()
+      );
+    // Keep table bounded to latest 10,000 signals
+    conn
+      .prepare(
+        `DELETE FROM signals WHERE signal_id IN (
+          SELECT signal_id FROM signals ORDER BY forecast_ts DESC LIMIT -1 OFFSET 10000
+        )`
+      )
+      .run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function updateSignalLifecycleDb(
+  signalId: string,
+  lifecycleState: string,
+  reason?: string | null,
+  opts?: { authorizationStatus?: string | null; reasons?: string[] | null }
+): boolean {
+  const conn = initDb();
+  if (!conn || !signalId) return false;
+  try {
+    const existing = conn
+      .prepare("SELECT lifecycle_state, authorization_status, payload_json FROM signals WHERE signal_id = ?")
+      .get(signalId) as any;
+    if (!existing) return false;
+    let payload: Record<string, any> = {};
+    try {
+      payload = JSON.parse(String(existing.payload_json || "{}"));
+    } catch {
+      payload = {};
+    }
+    const prevState = String(existing.lifecycle_state || payload.lifecycleState || "UNKNOWN");
+    const nextAuth = opts?.authorizationStatus || String(existing.authorization_status || payload.authorizationStatus || "");
+    payload.lifecycleState = lifecycleState;
+    if (opts?.authorizationStatus) {
+      payload.authorizationStatus = opts.authorizationStatus;
+    }
+    const allReasons: string[] = [];
+    if (reason && String(reason).trim()) allReasons.push(String(reason).trim());
+    if (Array.isArray(opts?.reasons)) {
+      for (const r of opts.reasons) {
+        if (r && String(r).trim()) allReasons.push(String(r).trim());
+      }
+    }
+    if (allReasons.length > 0) {
+      const reasons = Array.isArray(payload.rejectionReasons) ? [...payload.rejectionReasons] : [];
+      for (const r of allReasons) {
+        if (!reasons.includes(r)) reasons.push(r);
+      }
+      payload.rejectionReasons = reasons;
+    }
+    const history = Array.isArray(payload.lifecycleHistory) ? [...payload.lifecycleHistory] : [];
+    history.push({
+      from: prevState,
+      to: lifecycleState,
+      ts: Date.now(),
+      reason: allReasons[0] ?? null,
+    });
+    payload.lifecycleHistory = history.slice(-40);
+    conn
+      .prepare(
+        "UPDATE signals SET lifecycle_state = ?, authorization_status = ?, payload_json = ?, updated_at = ? WHERE signal_id = ?"
+      )
+      .run(lifecycleState, nextAuth || existing.authorization_status, JSON.stringify(payload), Date.now(), signalId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function mapSignalRow(r: any): PersistedSignalRow {
+  let payload: Record<string, any> = {};
+  try {
+    payload = JSON.parse(String(r.payload_json || "{}"));
+  } catch {
+    payload = {};
+  }
+  return {
+    signal_id: String(r.signal_id),
+    decision_id: r.decision_id != null ? Number(r.decision_id) : null,
+    snapshot_id: String(r.snapshot_id),
+    symbol: String(r.symbol),
+    market_type: String(r.market_type),
+    direction: String(r.direction),
+    proposed_side: String(r.proposed_side),
+    strategy_id: r.strategy_id != null ? String(r.strategy_id) : null,
+    strategy_version: r.strategy_version != null ? String(r.strategy_version) : null,
+    market_regime: r.market_regime != null ? String(r.market_regime) : null,
+    forecast_horizon: Number(r.forecast_horizon || 0),
+    forecast_ts: Number(r.forecast_ts || 0),
+    expires_at: Number(r.expires_at || 0),
+    probability_up: Number(r.probability_up || 0),
+    probability_down: Number(r.probability_down || 0),
+    probability_neutral: Number(r.probability_neutral || 0),
+    expected_return: r.expected_return != null ? Number(r.expected_return) : null,
+    expected_value: r.expected_value != null ? Number(r.expected_value) : null,
+    uncertainty: r.uncertainty != null ? Number(r.uncertainty) : null,
+    confidence: r.confidence != null ? Number(r.confidence) : null,
+    validation_status: String(r.validation_status),
+    authorization_status: String(r.authorization_status),
+    lifecycle_state: String(r.lifecycle_state),
+    calibrated: Boolean(r.calibrated),
+    payload,
+    updated_at: Number(r.updated_at || 0),
+  };
+}
+
+export function readSignalsDb(opts?: {
+  symbol?: string;
+  lifecycleState?: string;
+  strategyId?: string;
+  limit?: number;
+}): PersistedSignalRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  const limit = Math.max(1, Math.min(500, Math.trunc(opts?.limit ?? 100)));
+  const where: string[] = [];
+  const params: any[] = [];
+  if (opts?.symbol) {
+    where.push("symbol = ?");
+    params.push(opts.symbol.toUpperCase());
+  }
+  if (opts?.lifecycleState) {
+    where.push("lifecycle_state = ?");
+    params.push(opts.lifecycleState.toUpperCase());
+  }
+  if (opts?.strategyId) {
+    where.push("strategy_id = ?");
+    params.push(opts.strategyId);
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  try {
+    const rows = conn
+      .prepare(`SELECT * FROM signals ${clause} ORDER BY forecast_ts DESC LIMIT ?`)
+      .all(...params, limit) as any[];
+    return rows.map(mapSignalRow);
+  } catch {
+    return [];
+  }
+}
+
+export function readSignalByIdDb(signalId: string): PersistedSignalRow | null {
+  const conn = initDb();
+  if (!conn || !signalId) return null;
+  try {
+    const row = conn.prepare("SELECT * FROM signals WHERE signal_id = ?").get(signalId) as any;
+    return row ? mapSignalRow(row) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function recordSignalOutcomeDb(row: SignalOutcomeRow): boolean {
+  const conn = initDb();
+  if (!conn || !row.signal_id) return false;
+  try {
+    conn
+      .prepare(
+        `INSERT OR REPLACE INTO signal_outcomes (
+          signal_id, trade_id, symbol, strategy_id, strategy_version, side, horizon_min,
+          entry_price, exit_price, fees_usdt, slippage_bp, funding_usdt,
+          realized_net_pnl_usdt, realized_r, outcome_label, forecast_correct,
+          trade_profitable, eval_ts, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.signal_id,
+        row.trade_id,
+        row.symbol,
+        row.strategy_id,
+        row.strategy_version,
+        row.side,
+        row.horizon_min,
+        row.entry_price,
+        row.exit_price,
+        row.fees_usdt,
+        row.slippage_bp,
+        row.funding_usdt,
+        row.realized_net_pnl_usdt,
+        row.realized_r,
+        row.outcome_label,
+        row.forecast_correct == null ? null : row.forecast_correct ? 1 : 0,
+        row.trade_profitable == null ? null : row.trade_profitable ? 1 : 0,
+        row.eval_ts,
+        JSON.stringify(row.payload ?? {})
+      );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readSignalOutcomesDb(opts?: { signalId?: string; symbol?: string; limit?: number }): SignalOutcomeRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  const limit = Math.max(1, Math.min(500, Math.trunc(opts?.limit ?? 100)));
+  const where: string[] = [];
+  const params: any[] = [];
+  if (opts?.signalId) {
+    where.push("signal_id = ?");
+    params.push(opts.signalId);
+  }
+  if (opts?.symbol) {
+    where.push("symbol = ?");
+    params.push(opts.symbol.toUpperCase());
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  try {
+    const rows = conn
+      .prepare(`SELECT * FROM signal_outcomes ${clause} ORDER BY eval_ts DESC LIMIT ?`)
+      .all(...params, limit) as any[];
+    return rows.map((r) => {
+      let payload: Record<string, any> = {};
+      try {
+        payload = JSON.parse(String(r.payload_json || "{}"));
+      } catch {
+        payload = {};
+      }
+      return {
+        id: Number(r.id),
+        signal_id: String(r.signal_id),
+        trade_id: r.trade_id != null ? Number(r.trade_id) : null,
+        symbol: String(r.symbol),
+        strategy_id: r.strategy_id != null ? String(r.strategy_id) : null,
+        strategy_version: r.strategy_version != null ? String(r.strategy_version) : null,
+        side: String(r.side),
+        horizon_min: r.horizon_min != null ? Number(r.horizon_min) : null,
+        entry_price: r.entry_price != null ? Number(r.entry_price) : null,
+        exit_price: r.exit_price != null ? Number(r.exit_price) : null,
+        fees_usdt: r.fees_usdt != null ? Number(r.fees_usdt) : null,
+        slippage_bp: r.slippage_bp != null ? Number(r.slippage_bp) : null,
+        funding_usdt: r.funding_usdt != null ? Number(r.funding_usdt) : null,
+        realized_net_pnl_usdt: r.realized_net_pnl_usdt != null ? Number(r.realized_net_pnl_usdt) : null,
+        realized_r: r.realized_r != null ? Number(r.realized_r) : null,
+        outcome_label: String(r.outcome_label),
+        forecast_correct: r.forecast_correct == null ? null : Boolean(r.forecast_correct),
+        trade_profitable: r.trade_profitable == null ? null : Boolean(r.trade_profitable),
+        eval_ts: Number(r.eval_ts),
+        payload,
+      };
+    });
   } catch {
     return [];
   }
@@ -874,6 +1357,224 @@ export function readConsensusDb(opts?: { symbol?: string; limit?: number }): Con
   }
 }
 
+export interface PersistedProviderHealthRow {
+  provider_id: string;
+  model_id: string | null;
+  state: string;
+  connectivity_ok: boolean | null;
+  model_available: boolean | null;
+  last_checked_at: number | null;
+  last_successful_inference_at: number | null;
+  last_failure_at: number | null;
+  verified_at: number | null;
+  expires_at: number | null;
+  latency_ms: number | null;
+  last_error: string | null;
+  failure_reason: string | null;
+  consecutive_failures: number;
+  total_requests: number;
+  total_successes: number;
+  total_failures: number;
+  updated_at: number;
+}
+
+export interface ProviderHealthHistoryRow {
+  id: number;
+  ts: number;
+  provider_id: string;
+  model_id: string | null;
+  source: string;
+  state: string;
+  available: boolean;
+  verified: boolean;
+  connectivity_ok: boolean | null;
+  model_available: boolean | null;
+  latency_ms: number | null;
+  error: string | null;
+  failure_reason: string | null;
+  total_requests: number;
+  total_successes: number;
+  total_failures: number;
+  consecutive_failures: number;
+  last_successful_inference_at: number | null;
+}
+
+export function recordProviderHealthDb(input: {
+  provider_id: string;
+  model_id?: string | null;
+  source: "connectivity_check" | "test_inference" | "consensus_inference" | "config_reset";
+  state: string;
+  available: boolean;
+  verified: boolean;
+  connectivity_ok?: boolean | null;
+  model_available?: boolean | null;
+  last_checked_at?: number | null;
+  last_successful_inference_at?: number | null;
+  last_failure_at?: number | null;
+  verified_at?: number | null;
+  expires_at?: number | null;
+  latency_ms?: number | null;
+  last_error?: string | null;
+  failure_reason?: string | null;
+  consecutive_failures: number;
+  total_requests: number;
+  total_successes: number;
+  total_failures: number;
+  ts?: number;
+}): boolean {
+  const conn = initDb();
+  if (!conn) return false;
+  const ts = Math.trunc(input.ts ?? Date.now());
+  const providerId = String(input.provider_id || "").trim().toLowerCase();
+  if (!providerId) return false;
+  try {
+    conn
+      .prepare(
+        `INSERT OR REPLACE INTO provider_health_latest (
+          provider_id, model_id, state, connectivity_ok, model_available,
+          last_checked_at, last_successful_inference_at, last_failure_at,
+          verified_at, expires_at, latency_ms, last_error, failure_reason,
+          consecutive_failures, total_requests, total_successes, total_failures, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        providerId,
+        input.model_id ?? null,
+        String(input.state || "NOT_VERIFIED"),
+        input.connectivity_ok == null ? null : input.connectivity_ok ? 1 : 0,
+        input.model_available == null ? null : input.model_available ? 1 : 0,
+        input.last_checked_at ?? null,
+        input.last_successful_inference_at ?? null,
+        input.last_failure_at ?? null,
+        input.verified_at ?? null,
+        input.expires_at ?? null,
+        input.latency_ms ?? null,
+        input.last_error ?? null,
+        input.failure_reason ?? null,
+        Math.max(0, Math.trunc(input.consecutive_failures || 0)),
+        Math.max(0, Math.trunc(input.total_requests || 0)),
+        Math.max(0, Math.trunc(input.total_successes || 0)),
+        Math.max(0, Math.trunc(input.total_failures || 0)),
+        ts
+      );
+    conn
+      .prepare(
+        `INSERT INTO provider_health_history (
+          ts, provider_id, model_id, source, state, available, verified,
+          connectivity_ok, model_available, latency_ms, error, failure_reason,
+          total_requests, total_successes, total_failures, consecutive_failures,
+          last_successful_inference_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        ts,
+        providerId,
+        input.model_id ?? null,
+        input.source,
+        String(input.state || "NOT_VERIFIED"),
+        input.available ? 1 : 0,
+        input.verified ? 1 : 0,
+        input.connectivity_ok == null ? null : input.connectivity_ok ? 1 : 0,
+        input.model_available == null ? null : input.model_available ? 1 : 0,
+        input.latency_ms ?? null,
+        input.last_error ?? null,
+        input.failure_reason ?? null,
+        Math.max(0, Math.trunc(input.total_requests || 0)),
+        Math.max(0, Math.trunc(input.total_successes || 0)),
+        Math.max(0, Math.trunc(input.total_failures || 0)),
+        Math.max(0, Math.trunc(input.consecutive_failures || 0)),
+        input.last_successful_inference_at ?? null
+      );
+    // Keep history bounded at 1000 rows per provider
+    conn
+      .prepare(
+        `DELETE FROM provider_health_history
+         WHERE provider_id = ?
+           AND id NOT IN (
+             SELECT id FROM provider_health_history
+             WHERE provider_id = ?
+             ORDER BY ts DESC, id DESC
+             LIMIT 1000
+           )`
+      )
+      .run(providerId, providerId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readProviderHealthLatestDb(): PersistedProviderHealthRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  try {
+    const rows = conn.prepare(`SELECT * FROM provider_health_latest ORDER BY provider_id ASC`).all() as any[];
+    return rows.map((r) => ({
+      provider_id: String(r.provider_id),
+      model_id: r.model_id != null ? String(r.model_id) : null,
+      state: String(r.state),
+      connectivity_ok: r.connectivity_ok == null ? null : Boolean(r.connectivity_ok),
+      model_available: r.model_available == null ? null : Boolean(r.model_available),
+      last_checked_at: r.last_checked_at != null ? Number(r.last_checked_at) : null,
+      last_successful_inference_at: r.last_successful_inference_at != null ? Number(r.last_successful_inference_at) : null,
+      last_failure_at: r.last_failure_at != null ? Number(r.last_failure_at) : null,
+      verified_at: r.verified_at != null ? Number(r.verified_at) : null,
+      expires_at: r.expires_at != null ? Number(r.expires_at) : null,
+      latency_ms: r.latency_ms != null ? Number(r.latency_ms) : null,
+      last_error: r.last_error != null ? String(r.last_error) : null,
+      failure_reason: r.failure_reason != null ? String(r.failure_reason) : null,
+      consecutive_failures: Number(r.consecutive_failures || 0),
+      total_requests: Number(r.total_requests || 0),
+      total_successes: Number(r.total_successes || 0),
+      total_failures: Number(r.total_failures || 0),
+      updated_at: Number(r.updated_at || 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function readProviderHealthHistoryDb(opts?: {
+  providerId?: string | null;
+  limit?: number;
+}): ProviderHealthHistoryRow[] {
+  const conn = initDb();
+  if (!conn) return [];
+  try {
+    const limit = Math.max(1, Math.min(Math.trunc(Number(opts?.limit) || 100), 500));
+    const pid = opts?.providerId ? String(opts.providerId).trim().toLowerCase() : null;
+    const rows = pid
+      ? (conn
+          .prepare(`SELECT * FROM provider_health_history WHERE provider_id = ? ORDER BY ts DESC, id DESC LIMIT ?`)
+          .all(pid, limit) as any[])
+      : (conn
+          .prepare(`SELECT * FROM provider_health_history ORDER BY ts DESC, id DESC LIMIT ?`)
+          .all(limit) as any[]);
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ts: Number(r.ts),
+      provider_id: String(r.provider_id),
+      model_id: r.model_id != null ? String(r.model_id) : null,
+      source: String(r.source),
+      state: String(r.state),
+      available: Boolean(r.available),
+      verified: Boolean(r.verified),
+      connectivity_ok: r.connectivity_ok == null ? null : Boolean(r.connectivity_ok),
+      model_available: r.model_available == null ? null : Boolean(r.model_available),
+      latency_ms: r.latency_ms != null ? Number(r.latency_ms) : null,
+      error: r.error != null ? String(r.error) : null,
+      failure_reason: r.failure_reason != null ? String(r.failure_reason) : null,
+      total_requests: Number(r.total_requests || 0),
+      total_successes: Number(r.total_successes || 0),
+      total_failures: Number(r.total_failures || 0),
+      consecutive_failures: Number(r.consecutive_failures || 0),
+      last_successful_inference_at: r.last_successful_inference_at != null ? Number(r.last_successful_inference_at) : null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Consistent SQLite backup via VACUUM INTO (includes committed WAL content).
  * Returns the destination path. Throws on failure — callers must handle.
@@ -901,6 +1602,7 @@ export function checkDatabaseIntegrity(): string {
 }
 
 export function closeDb(): void {
+  resetSyncCaches();
   if (!db) return;
   try {
     db.close();

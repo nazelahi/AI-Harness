@@ -1926,7 +1926,12 @@ export class BinancePrivateStream {
       }
       if (this.stopped || gen !== this.generation) return;
 
+      const isReconnect = this.lastRenewTs != null && this.lastRenewTs > 0;
       this.listenKey = String(data.listenKey);
+      if (isReconnect) {
+        this.wsPositionsMap.clear();
+        this.positionsSeeded = false;
+      }
       this.lastRenewTs = Date.now() / 1000;
       const wsUrl = `${this.venueSpec.private_ws}/${this.listenKey}`;
       const ws = this.wsFactory(wsUrl);

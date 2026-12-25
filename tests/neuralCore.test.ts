@@ -7,6 +7,8 @@ import {
   applyNeuralCoreSnapshot,
   buildInspectorFromDecision,
   deriveEdgeActive,
+  getStageEvent,
+  stageMatches,
   type NeuralCoreEvent,
   type NeuralCoreProviderAvailability,
 } from "../src/lib/neuralCore.ts";
@@ -294,3 +296,32 @@ test("neural core: Signal Detail Inspector maps persisted record faithfully with
   assert.equal(view.spreadBp, 1.2);
   assert.equal(view.action, "flat");
 });
+
+test("neural core: dynamic AI_PRIMARY and AI_SECONDARY stages map cleanly to graph nodes and edges", () => {
+  const ts = 1_760_000_090_000;
+  let state = INITIAL_NEURAL_CORE_STATE;
+  state = applyNeuralCoreEvent(state, makeEv({
+    eventId: "d1-fe", seq: 1, decisionId: "dyn1", symbol: "BTCUSDT", stage: "FEATURE_ENGINE", eventType: "completed", status: "completed", timestamp: ts,
+  }));
+  state = applyNeuralCoreEvent(state, makeEv({
+    eventId: "d1-p", seq: 2, decisionId: "dyn1", symbol: "BTCUSDT", stage: "AI_PRIMARY", eventType: "completed", status: "completed", timestamp: ts + 100, provider: "openai_compatible", direction: "LONG", confidence: 0.72, durationMs: 320,
+  }));
+  state = applyNeuralCoreEvent(state, makeEv({
+    eventId: "d1-s", seq: 3, decisionId: "dyn1", symbol: "BTCUSDT", stage: "AI_SECONDARY", eventType: "completed", status: "completed", timestamp: ts + 120, provider: "gemini", direction: "LONG", confidence: 0.68, durationMs: 410,
+  }));
+  state = applyNeuralCoreEvent(state, makeEv({
+    eventId: "d1-c", seq: 4, decisionId: "dyn1", symbol: "BTCUSDT", stage: "AI_CONSENSUS", eventType: "started", status: "processing", timestamp: ts + 130,
+  }));
+
+  const cur = state.bySymbol["BTCUSDT"];
+  assert.equal(getStageEvent(cur, "AI_GEMINI")?.provider, "openai_compatible");
+  assert.equal(getStageEvent(cur, "AI_APPLE")?.provider, "gemini");
+  assert.equal(stageMatches("AI_PRIMARY", "AI_GEMINI"), true);
+  assert.equal(stageMatches("AI_SECONDARY", "AI_APPLE"), true);
+  assert.equal(stageMatches("AI_PRIMARY", "AI_APPLE"), false);
+  assert.equal(deriveEdgeActive(cur, "FEATURE_ENGINE", "AI_GEMINI"), "active");
+  assert.equal(deriveEdgeActive(cur, "FEATURE_ENGINE", "AI_APPLE"), "active");
+  assert.equal(deriveEdgeActive(cur, "AI_GEMINI", "AI_CONSENSUS"), "pulse");
+  assert.equal(deriveEdgeActive(cur, "AI_APPLE", "AI_CONSENSUS"), "pulse");
+});
+

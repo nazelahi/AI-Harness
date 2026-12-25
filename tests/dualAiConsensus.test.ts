@@ -1130,3 +1130,78 @@ test("Phase 2.1 Engine integration: EV/prob disagreement blocks entry, live cali
     cleanup();
   }
 });
+
+test("Full adaptive provider selection: Engine promotes approved standby provider on identical snapshot and excludes unapproved provider", async () => {
+  const { dir, cleanup } = makeTempEnv();
+  try {
+    const s = new Settings();
+    s.venue = "binance-testnet";
+    s.consensus_mode = "ADAPTIVE_PROVIDER";
+    s.primary_provider = "gemini";
+    s.consensus_secondary_provider = "openai_compatible";
+    s.approved_providers = ["gemini", "openai_compatible", "apple_bridge"]; // apple is NOT approved
+    s.min_providers = 2;
+    s.trading_enabled = false;
+    s.strategy_selection_enabled = true;
+    s.consensus_timeout_s = 2;
+
+    const eng = new Engine(s, { persistenceDir: dir });
+    eng.probe_rate = 0;
+    const { t0 } = seedUptrendBars(eng, "BTCUSDT", true);
+
+    const seenSnaps: Record<string, string> = {};
+    let appleCalled = false;
+    eng.dualProviderOverrides = {
+      gemini: {
+        available: true,
+        model: "gemini-mock",
+        forecast: async (snap) => {
+          seenSnaps.gemini = snap.snapshot_id;
+          return rawForecast(0.64, 0.21, 0.18, 0.67, 0.74);
+        },
+      },
+      openai_compatible: {
+        available: true,
+        model: "ollama-mock",
+        forecast: async (snap) => {
+          seenSnaps.openai_compatible = snap.snapshot_id;
+          throw new Error("ollama connection reset");
+        },
+      },
+      apple_bridge: {
+        available: true,
+        model: "apple-bridge-mock",
+        forecast: async (snap) => {
+          seenSnaps.apple_bridge = snap.snapshot_id;
+          return rawForecast(0.61, 0.24, 0.2, 0.65, 0.71);
+        },
+      },
+      apple: {
+        available: true,
+        model: "apple-unapproved",
+        forecast: async () => {
+          appleCalled = true;
+          return rawForecast(0.9, 0.05, 0.05, 0.9, 0.9);
+        },
+      },
+    };
+
+    const dec = await eng.decide("BTCUSDT", false, { manual: true, barTimeMs: t0 + 100 * 300_000 });
+    assert.ok(dec);
+    assert.equal(appleCalled, false, "unapproved provider must never be called or promoted");
+    assert.ok(seenSnaps.gemini && seenSnaps.apple_bridge);
+    assert.equal(seenSnaps.gemini, seenSnaps.apple_bridge, "standby fallback must use identical snapshot_id");
+    assert.equal(dec.decision_json.consensus_status, "AGREEMENT");
+    assert.equal(dec.decision_json.consensus_direction, "LONG");
+    assert.equal(dec.decision_json.consensus_authorized, true);
+    const selLog = dec.decision_json.consensus_selection_log as Array<any>;
+    assert.ok(Array.isArray(selLog));
+    assert.ok(selLog.some((x) => x.provider === "apple_bridge" && x.role === "fallback" && x.selected === true));
+    assert.ok(selLog.some((x) => x.provider === "apple" && x.selected === false && /allowlist/.test(x.reason)));
+
+    eng.stop();
+  } finally {
+    cleanup();
+  }
+});
+

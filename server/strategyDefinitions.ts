@@ -14,6 +14,7 @@ export type CanonicalStrategyRegime =
   | "HIGH_VOLATILITY"
   | "LOW_VOLATILITY"
   | "BREAKOUT"
+  | "REVERSAL"
   | "UNKNOWN";
 
 export interface StrategyFeatureBlock {
@@ -133,6 +134,11 @@ function round3(v: number): number {
   return Math.round(v * 1000) / 1000;
 }
 
+function isSpotMarket(marketType: string): boolean {
+  const m = String(marketType || "").trim().toLowerCase();
+  return m === "spot" || m === "binance-spot";
+}
+
 function forecastEvForDirection(
   dir: "LONG" | "SHORT" | "BOTH" | "NEUTRAL" | "NONE",
   evLongR?: number | null,
@@ -230,7 +236,7 @@ export const TREND_MOMENTUM_STRATEGY: StrategyDefinition = {
   version: "1.0.0",
   name: "Trend Momentum",
   family: "TREND_FOLLOWING",
-  supportedMarkets: ["binance-futures", "futures"],
+  supportedMarkets: ["binance-futures", "futures", "binance-spot", "spot"],
   supportedSymbols: [],
   supportedTimeframes: ["1", "5", "15", "60"],
   supportedRegimes: ["STRONG_UPTREND", "WEAK_UPTREND", "STRONG_DOWNTREND", "WEAK_DOWNTREND", "BREAKOUT"],
@@ -303,6 +309,9 @@ export const TREND_MOMENTUM_STRATEGY: StrategyDefinition = {
     if (er != null && er < 0.2) {
       invalidatingConditions.push(`low trend efficiency ratio (${er.toFixed(2)})`);
     }
+    if (isSpotMarket(input.marketType) && directionalPreference === "SHORT") {
+      invalidatingConditions.push("spot market cannot open SHORT directional positions");
+    }
 
     const adxScore = clamp01((adx - 14) / 26);
     const alignScore = directionalPreference === "NONE" ? 0 : (bullVotes === 3 || bearVotes === 3 ? 1 : 0.65);
@@ -351,10 +360,10 @@ export const MEAN_REVERSION_STRATEGY: StrategyDefinition = {
   version: "1.0.0",
   name: "Range Mean Reversion",
   family: "MEAN_REVERSION",
-  supportedMarkets: ["binance-futures", "futures"],
+  supportedMarkets: ["binance-futures", "futures", "binance-spot", "spot"],
   supportedSymbols: [],
   supportedTimeframes: ["5", "15", "60"],
-  supportedRegimes: ["RANGE_BOUND", "LOW_VOLATILITY", "WEAK_UPTREND", "WEAK_DOWNTREND"],
+  supportedRegimes: ["RANGE_BOUND", "LOW_VOLATILITY", "WEAK_UPTREND", "WEAK_DOWNTREND", "REVERSAL"],
   requiredFeatures: [
     "decision_tf.bollinger_position_0_to_1",
     "decision_tf.rsi14",
@@ -413,6 +422,9 @@ export const MEAN_REVERSION_STRATEGY: StrategyDefinition = {
     if (stretchedLow) directionalPreference = "LONG";
     else if (stretchedHigh) directionalPreference = "SHORT";
     else invalidatingConditions.push(`no stretched reversion setup (BB=${bbPos.toFixed(2)}, RSI=${rsi.toFixed(1)})`);
+    if (isSpotMarket(input.marketType) && directionalPreference === "SHORT") {
+      invalidatingConditions.push("spot market cannot open SHORT directional positions");
+    }
 
     const stretchScore =
       directionalPreference === "LONG"
@@ -460,7 +472,7 @@ export const VOL_BREAKOUT_STRATEGY: StrategyDefinition = {
   version: "1.0.0",
   name: "Volatility Expansion Breakout",
   family: "BREAKOUT",
-  supportedMarkets: ["binance-futures", "futures"],
+  supportedMarkets: ["binance-futures", "futures", "binance-spot", "spot"],
   supportedSymbols: [],
   supportedTimeframes: ["5", "15", "60"],
   supportedRegimes: ["BREAKOUT", "HIGH_VOLATILITY", "STRONG_UPTREND", "STRONG_DOWNTREND"],
@@ -514,6 +526,9 @@ export const VOL_BREAKOUT_STRATEGY: StrategyDefinition = {
     if (rangePos >= 0.8 && mom12 > 0) directionalPreference = "LONG";
     else if (rangePos <= 0.2 && mom12 < 0) directionalPreference = "SHORT";
     else invalidatingConditions.push(`price not pressing range boundary with momentum (pos=${rangePos.toFixed(2)}, mom=${mom12.toFixed(2)}%)`);
+    if (isSpotMarket(input.marketType) && directionalPreference === "SHORT") {
+      invalidatingConditions.push("spot market cannot open SHORT directional positions");
+    }
 
     const volScore = clamp01((volRatio - 0.8) / 1.5);
     const boundaryScore = directionalPreference === "LONG" ? clamp01((rangePos - 0.65) / 0.35) : directionalPreference === "SHORT" ? clamp01((0.35 - rangePos) / 0.35) : 0;
@@ -567,6 +582,7 @@ export const ORDER_FLOW_STRATEGY: StrategyDefinition = {
     "STRONG_DOWNTREND",
     "WEAK_DOWNTREND",
     "BREAKOUT",
+    "REVERSAL",
     "RANGE_BOUND",
   ],
   requiredFeatures: [

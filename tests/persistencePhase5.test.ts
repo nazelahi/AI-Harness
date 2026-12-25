@@ -64,10 +64,17 @@ test("Phase 5 [schema]: initDb creates WAL schema, migrations ledger, indexes; r
     assert.ok(indexes.has("idx_trades_symbol_status"));
     assert.ok(indexes.has("idx_events_ts"));
     const uv = (conn.prepare("PRAGMA user_version").get() as any).user_version;
-    assert.equal(uv, 5);
-    for (const t of ["risk_incidents", "execution_audit", "strategy_registry", "strategy_health_events", "neural_core_events", "consensus_records"]) assert.ok(tables.has(t), `missing migrated table ${t}`);
+    assert.equal(uv, 7);
+    for (const t of ["risk_incidents", "execution_audit", "strategy_registry", "strategy_health_events", "neural_core_events", "consensus_records", "provider_health_latest", "provider_health_history", "signals", "signal_outcomes"]) assert.ok(tables.has(t), `missing migrated table ${t}`);
     assert.ok(indexes.has("idx_neural_events_symbol_ts"));
     assert.ok(indexes.has("idx_consensus_symbol_ts"));
+    assert.ok(indexes.has("idx_prov_health_hist_provider_ts"));
+    assert.ok(indexes.has("idx_prov_health_hist_ts"));
+    assert.ok(indexes.has("idx_signals_symbol_ts"));
+    assert.ok(indexes.has("idx_signals_lifecycle_ts"));
+    assert.ok(indexes.has("idx_signals_strategy_ts"));
+    assert.ok(indexes.has("idx_signal_outcomes_signal"));
+    assert.ok(indexes.has("idx_signal_outcomes_ts"));
     const journal = (conn.prepare("PRAGMA journal_mode").get() as any).journal_mode;
     assert.equal(String(journal).toLowerCase(), "wal");
 
@@ -123,7 +130,7 @@ test("Phase 5 [migration]: running migrations on a copy of an existing database 
     ]);
     const evRows = conn.prepare("SELECT id FROM events").all() as any[];
     assert.equal(evRows.length, 1);
-    assert.equal((conn.prepare("PRAGMA user_version").get() as any).user_version, 5);
+    assert.equal((conn.prepare("PRAGMA user_version").get() as any).user_version, 7);
     assert.equal(checkDatabaseIntegrity(), "ok");
   } finally {
     closeDb();

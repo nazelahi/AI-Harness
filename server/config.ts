@@ -352,26 +352,35 @@ export function saveEnv(updates: Record<string, string>): void {
     if (v === undefined || v === null) continue;
     if (typeof v === "number" && !Number.isFinite(v)) continue;
     if (v === "NaN" || v === "Infinity" || v === "-Infinity") continue;
-    process.env[k] = String(v);
+    const strVal = String(v);
     if (SECRET_ENV_KEYS.has(k)) {
-      secretUpdates[k] = v;
+      secretUpdates[k] = strVal;
     } else {
-      plainUpdates[k] = v;
+      plainUpdates[k] = strVal.replace(/[\r\n]+/g, " ");
     }
   }
   if (Object.keys(secretUpdates).length) {
-    // Persist secrets before reporting success; failures must surface to callers.
+    // Persist secrets before mutating process.env or reporting success; failures must surface to callers.
     defaultVault.setMany(secretUpdates);
+    for (const [k, v] of Object.entries(secretUpdates)) {
+      process.env[k] = v;
+    }
   }
   if (!Object.keys(plainUpdates).length) return;
+  let dbOk = false;
+  let fileOk = false;
+  let lastErr: unknown = null;
   try {
     const existingRaw = readKvFromDb("settings_env");
     const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, string>) : {};
     writeKvToDb("settings_env", JSON.stringify({ ...existing, ...plainUpdates }));
+    dbOk = true;
   } catch (err: any) {
+    lastErr = err;
     console.warn("settings_env db write failed:", String(err?.message || err));
   }
   const envPath = path.resolve(process.cwd(), ".env");
+  const tmpPath = `${envPath}.tmp.${process.pid}.${Date.now()}`;
   try {
     let lines: string[] = [];
     if (fs.existsSync(envPath)) {
@@ -389,9 +398,24 @@ export function saveEnv(updates: Record<string, string>): void {
     for (const [k, v] of Object.entries(plainUpdates)) {
       if (!seen.has(k)) out.push(`${k}=${v}`);
     }
-    fs.writeFileSync(envPath, out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n", { mode: 0o600 });
+    const content = out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n";
+    fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+    fs.renameSync(tmpPath, envPath);
+    fileOk = true;
   } catch (err: any) {
+    lastErr = err;
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
     console.warn("env file write failed:", String(err?.message || err));
+  }
+  if (!dbOk && !fileOk) {
+    throw new Error(`Failed to persist settings: ${String((lastErr as any)?.message || lastErr || "unknown error")}`);
+  }
+  for (const [k, v] of Object.entries(plainUpdates)) {
+    process.env[k] = v;
   }
 }
 
@@ -714,7 +738,7 @@ export class Settings {
     this._apple_bridge_token_init = (process.env.CTB_APPLE_BRIDGE_TOKEN || src.CTB_APPLE_BRIDGE_TOKEN || "").trim();
     this.consensus_timeout_s = envNum("CTB_CONSENSUS_TIMEOUT_S", 20, src);
     this.health_ttl_s = Math.max(5, envInt("CTB_PROVIDER_HEALTH_TTL_S", 300, src));
-    this.min_providers = Math.max(1, Math.min(2, envInt("CTB_MIN_PROVIDERS", 1, src)));
+    this.min_providers = Math.max(1, Math.min(4, envInt("CTB_MIN_PROVIDERS", 1, src)));
     if (src.CTB_APPROVED_PROVIDERS !== undefined) {
       const parsedApproved = src.CTB_APPROVED_PROVIDERS.split(",")
         .map((p) => normalizeProviderId(p))
@@ -757,7 +781,7 @@ export class Settings {
   }
 
   get venue_spec(): VenueSpec {
-    return VENUES[this.venue];
+    return VENUES[this.venue as VenueName] || VENUES["binance-testnet"];
   }
 
   get shadow_costs(): boolean {
@@ -959,11 +983,11 @@ export class Settings {
   }
 
   get binance_api_key(): string {
-    return this.binance_keys[this.venue][0];
+    return this.binance_keys[this.venue]?.[0] || "";
   }
 
   get binance_api_secret(): string {
-    return this.binance_keys[this.venue][1];
+    return this.binance_keys[this.venue]?.[1] || "";
   }
 
   get bybit_api_key(): string {

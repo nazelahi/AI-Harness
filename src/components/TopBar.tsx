@@ -28,7 +28,7 @@ export function useNow(ms = 1000) {
 /** The AI Harness mark: geometric AI monogram with a teal spark node. */
 function BrandMark() {
   return (
-    <svg className="brand-svg" viewBox="0 0 64 64" width="24" height="24" aria-hidden="true">
+    <svg className="brand-svg" viewBox="6 9 52 44" width="22" height="19" aria-hidden="true">
       <path
         fillRule="evenodd"
         d="M 19.5 13 H 26.5 L 38 51 H 31 L 28.6 42 H 17.4 L 15 51 H 8 Z M 23 21.5 L 19 36 H 27 Z"
@@ -200,6 +200,7 @@ export function AppHeader() {
   const locked = auth.checked && auth.requiresAuth && !auth.authenticated;
   const input = useRef<HTMLInputElement>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState(0);
@@ -215,6 +216,7 @@ export function AppHeader() {
     }
     return () => {
       if (flashTimer.current) clearTimeout(flashTimer.current);
+      if (blurTimer.current) clearTimeout(blurTimer.current);
     };
   }, []);
 
@@ -287,9 +289,9 @@ export function AppHeader() {
 
   return (
     <header className="app-header">
-      <div className="brand" title="AI Harness: forward-testing harness for classification models">
+      <div className="brand" role="img" aria-label="AI Harness" title="AI Harness: forward-testing harness for classification models">
         <BrandMark />
-        <span className="brand-name">AI <i>Harness</i></span>
+        <span className="brand-name" aria-hidden="true"><i>Harness</i></span>
       </div>
       <form className="cmd" autoComplete="off" onSubmit={onSubmit} role="search">
         <Search className="search-ic" size={15} strokeWidth={1.6} aria-hidden="true" />
@@ -299,8 +301,20 @@ export function AppHeader() {
           ref={input}
           value={query}
           onChange={(e) => { setQuery(e.target.value); setOpen(true); setSel(0); setNavigated(false); }}
-          onFocus={() => setOpen(true)}
-          onBlur={() => setTimeout(() => setOpen(false), 120)}
+          onFocus={() => {
+            if (blurTimer.current) {
+              clearTimeout(blurTimer.current);
+              blurTimer.current = null;
+            }
+            setOpen(true);
+          }}
+          onBlur={() => {
+            if (blurTimer.current) clearTimeout(blurTimer.current);
+            blurTimer.current = setTimeout(() => {
+              blurTimer.current = null;
+              setOpen(false);
+            }, 120);
+          }}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown" && suggestions.length) {
               e.preventDefault();

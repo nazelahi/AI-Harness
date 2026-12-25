@@ -39,6 +39,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   const authLimiter = new RateLimiter(60_000, 12);
   const controlLimiter = new RateLimiter(60_000, 40);
+  const emergencyLimiter = new RateLimiter(60_000, 20);
   const modelLimiter = new RateLimiter(60_000, 20);
 
   app.disable("x-powered-by");
@@ -111,8 +112,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.post("/api/auth/logout", (req, res) => {
     const tok = auth.extractBearer(req);
-    if (tok) auth.revokeToken(tok);
-    auditSecurity(req, "info", "Operator signed out");
+    const revoked = tok ? auth.revokeToken(tok) : false;
+    if (revoked) auditSecurity(req, "info", "Operator signed out");
     return res.json({ ok: true });
   });
 
@@ -600,7 +601,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     return res.json({ trading_enabled: engine.s.trading_enabled, halted_reason: engine.haltedReason });
   });
 
-  app.post("/api/close", requireRateLimit(controlLimiter, "close"), async (req, res) => {
+  app.post("/api/close", requireRateLimit(emergencyLimiter, "close"), async (req, res) => {
     if (!engine.privateClient) return res.status(400).json({ error: `no Binance ${engine.s.venue} keys configured` });
     const symbol = String(req.body?.symbol || "").trim().toUpperCase();
     if (!SYMBOL_RE.test(symbol)) return res.status(400).json({ error: "valid symbol is required" });
@@ -674,7 +675,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     }
   });
 
-  app.post("/api/kill", requireRateLimit(controlLimiter, "kill"), async (req, res) => {
+  app.post("/api/kill", requireRateLimit(emergencyLimiter, "kill"), async (req, res) => {
     if (engine.s.venue === "binance" && !isLocalDirectRequest(req) && !req.body?.confirm_live) {
       return res.status(400).json({
         error: "Remote live KILL switch requires confirm_live=true",
@@ -727,14 +728,32 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         ceiling,
       });
     }
+    const prevTf = {
+      decision_tf: engine.s.decision_tf,
+      horizon_bars: engine.s.horizon_bars,
+      atr_tf: engine.s.atr_tf,
+      rph: engine.s.kairos_max_requests_per_hour,
+      budget: engine.budget.perHour,
+    };
     const updates = engine.s.applyTfProfile(tf);
+    if (raiseBudget) {
+      updates.CTB_KAIROS_MAX_RPH = String(need);
+    }
+    try {
+      saveEnv(updates);
+    } catch (err: any) {
+      engine.s.decision_tf = prevTf.decision_tf;
+      engine.s.horizon_bars = prevTf.horizon_bars;
+      engine.s.atr_tf = prevTf.atr_tf;
+      engine.s.kairos_max_requests_per_hour = prevTf.rph;
+      engine.budget.perHour = prevTf.budget;
+      return res.status(500).json({ error: redactSecrets(String(err?.message || err)) });
+    }
     engine.feed.decisionTf = tf;
     if (raiseBudget) {
       engine.s.kairos_max_requests_per_hour = need;
       engine.budget.perHour = need;
-      updates.CTB_KAIROS_MAX_RPH = String(need);
     }
-    saveEnv(updates);
     engine.fitCalibrator();
     const p = TF_PROFILES[tf];
     auditSecurity(req, "info", `Decision timeframe switched to ${p.label}`);
@@ -772,31 +791,41 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         if (k in body && k !== "exploration_mode") cfgSubset[k] = body[k];
       }
       const parsed = s.parseConfig(cfgSubset);
-      for (const [k, v] of Object.entries(parsed)) (s as any)[k] = v;
+      let nextExploration: boolean | undefined;
       if ("exploration_mode" in body) {
         const rawExp = body.exploration_mode;
         if (typeof rawExp === "boolean") {
-          s.exploration_mode = rawExp;
+          nextExploration = rawExp;
         } else if (typeof rawExp === "number" && (rawExp === 0 || rawExp === 1)) {
-          s.exploration_mode = rawExp === 1;
+          nextExploration = rawExp === 1;
         } else if (typeof rawExp === "string") {
           const low = rawExp.trim().toLowerCase();
-          if (["1", "true", "yes", "on"].includes(low)) s.exploration_mode = true;
-          else if (["0", "false", "no", "off"].includes(low)) s.exploration_mode = false;
+          if (["1", "true", "yes", "on"].includes(low)) nextExploration = true;
+          else if (["0", "false", "no", "off"].includes(low)) nextExploration = false;
           else throw new Error("exploration_mode must be true/false");
         } else {
           throw new Error("exploration_mode must be true/false");
         }
       }
+      let nextProbeRate: number | undefined;
       if ("probe_rate" in body) {
-        engine.probe_rate = Math.max(0, Math.min(Number(body.probe_rate) || 0, 0.5));
-        s.probe_rate = engine.probe_rate;
+        const pr = Number(body.probe_rate);
+        if (!Number.isFinite(pr) || pr < 0 || pr > 0.5) {
+          throw new Error("probe_rate must be a number between 0 and 0.5");
+        }
+        nextProbeRate = pr;
       }
       saveEnv({
         ...s.configEnv(parsed),
-        ...("exploration_mode" in body ? { CTB_EXPLORATION: s.exploration_mode ? "1" : "0" } : {}),
-        ...("probe_rate" in body ? { CTB_PROBE_RATE: String(engine.probe_rate) } : {}),
+        ...(nextExploration !== undefined ? { CTB_EXPLORATION: nextExploration ? "1" : "0" } : {}),
+        ...(nextProbeRate !== undefined ? { CTB_PROBE_RATE: String(nextProbeRate) } : {}),
       });
+      for (const [k, v] of Object.entries(parsed)) (s as any)[k] = v;
+      if (nextExploration !== undefined) s.exploration_mode = nextExploration;
+      if (nextProbeRate !== undefined) {
+        engine.probe_rate = nextProbeRate;
+        s.probe_rate = nextProbeRate;
+      }
       auditSecurity(req, "info", `Settings updated (${Object.keys(body).filter((k) => allowed.includes(k) || k === "probe_rate").join(", ")})`);
       engine.emit("event", engine.recordEvent("info", "settings", "settings updated"));
       engine.emit("settings", {});
@@ -1111,9 +1140,14 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (emergencySym) {
       return res.status(409).json({ error: `${emergencySym} has an unresolved emergency failure; resolve it before removing it from the universe` });
     }
+    const inflightSym = dropped.find((sym) => engine.inflight.has(sym));
+    if (inflightSym) {
+      return res.status(409).json({ error: `${inflightSym} has a decision in flight; wait for it to finish before removing it from the universe` });
+    }
     const perDec = s.symmetrize ? 2 : 1;
     const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (perDec + 3 * engine.probe_rate));
     const updates: Record<string, string> = { CTB_SYMBOLS: syms.join(",") };
+    let raiseBudgetTo: number | null = null;
     if (need > s.kairos_max_requests_per_hour) {
       if (!req.body?.raise_budget) {
         return res.status(409).json({
@@ -1129,11 +1163,19 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
           ceiling,
         });
       }
-      s.kairos_max_requests_per_hour = need;
-      engine.budget.perHour = need;
+      raiseBudgetTo = need;
       updates.CTB_KAIROS_MAX_RPH = String(need);
     }
-    saveEnv(updates);
+    try {
+      saveEnv(updates);
+    } catch (err: any) {
+      return res.status(500).json({ error: redactSecrets(String(err?.message || err)) });
+    }
+    if (raiseBudgetTo != null) {
+      s.kairos_max_requests_per_hour = raiseBudgetTo;
+      engine.budget.perHour = raiseBudgetTo;
+    }
+    const added = syms.filter((x) => !s.symbols.includes(x));
     for (const sym of dropped) {
       delete engine.store.state[sym];
       delete engine.latest_state[sym];
@@ -1141,12 +1183,16 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     s.symbols = syms;
     engine.store.symbols = [...syms];
     for (const sym of syms) engine.store.get(sym);
-    engine.feed.stop();
-    try {
-      await engine.feed.warmup();
-    } catch (err: any) {
-      engine.recordDiagnostic("market_data", "warn", `Warmup error after symbol update: ${String(err?.message || err)}`);
-    } finally {
+    if (added.length > 0 || dropped.length > 0) {
+      // Keep the existing stream live while warming up newly added symbols so open positions keep real-time ticks.
+      if (added.length > 0) {
+        try {
+          await engine.feed.warmup();
+        } catch (err: any) {
+          engine.recordDiagnostic("market_data", "warn", `Warmup error after symbol update: ${String(err?.message || err)}`);
+        }
+      }
+      engine.feed.stop();
       engine.feed.start();
     }
     auditSecurity(req, "info", `Universe updated to ${syms.join(", ")}`);
@@ -1236,6 +1282,66 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     return res.json(engine.getStrategyPerformanceSnapshots());
   });
 
+  app.get("/api/strategies/performance", (_req, res) => {
+    return res.json(engine.getStrategiesPerformanceReport());
+  });
+
+  // ------------------------------------------------------------------ Phase 4 Signal Contract, Calibration & Attribution APIs
+  app.get("/api/signals", (req, res) => {
+    const rawLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 100;
+    const symbol = typeof req.query.symbol === "string" && req.query.symbol.trim()
+      ? req.query.symbol.trim().toUpperCase()
+      : undefined;
+    if (symbol && !SYMBOL_RE.test(symbol)) {
+      return res.status(400).json({ error: "valid symbol is required" });
+    }
+    const lifecycleState = typeof req.query.lifecycleState === "string" && req.query.lifecycleState.trim()
+      ? req.query.lifecycleState.trim().toUpperCase()
+      : undefined;
+    const strategyId = typeof req.query.strategyId === "string" && req.query.strategyId.trim()
+      ? req.query.strategyId.trim()
+      : undefined;
+    const signals = engine.getSignals({ symbol, lifecycleState, strategyId, limit });
+    return res.json({ count: signals.length, signals });
+  });
+
+  app.get("/api/signals/quality", (_req, res) => {
+    return res.json(engine.getSignalQualityReport());
+  });
+
+  app.get("/api/signals/calibration", (_req, res) => {
+    return res.json(engine.getSignalCalibrationReport());
+  });
+
+  app.get("/api/signals/performance", (_req, res) => {
+    return res.json(engine.getSignalPerformanceReport());
+  });
+
+  app.get("/api/signals/rejections", (req, res) => {
+    const rawLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 100;
+    return res.json(engine.getSignalRejectionsReport(limit));
+  });
+
+  app.get("/api/signals/attribution", (req, res) => {
+    const rawLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 100;
+    return res.json(engine.getSignalAttributionReport(limit));
+  });
+
+  app.get("/api/signals/:signalId", (req, res) => {
+    const signalId = String(req.params.signalId || "").trim();
+    if (!signalId || signalId.length > 160) {
+      return res.status(400).json({ error: "valid signalId is required" });
+    }
+    const signal = engine.getSignalById(signalId);
+    if (!signal) {
+      return res.status(404).json({ error: "Signal not found" });
+    }
+    return res.json(signal);
+  });
+
   app.get("/api/consensus", (req, res) => {
     const rawLimit = Number(req.query.limit ?? 50);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.trunc(rawLimit))) : 50;
@@ -1272,6 +1378,23 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/providers/health", (_req, res) => {
     res.json(engine.getProvidersHealthSnapshot());
+  });
+
+  app.get("/api/providers/health/history", (req, res) => {
+    let providerId: string | null = null;
+    if (req.query.providerId !== undefined && String(req.query.providerId).trim() !== "") {
+      const clean = normalizeProviderId(String(req.query.providerId));
+      if (!clean) {
+        return res.status(400).json({ error: `Invalid providerId: ${String(req.query.providerId)}` });
+      }
+      providerId = clean;
+    }
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 100;
+    return res.json({
+      providerId,
+      history: engine.getProviderHealthHistory({ providerId, limit }),
+    });
   });
 
   app.get("/api/providers/calibration", (req, res) => {
@@ -1574,6 +1697,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 }
 
 export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthManager) {
+  const MAX_BUFFERED_BYTES = 1_048_576; // 1 MiB backpressure ceiling
   const wss = new WebSocketServer({
     server,
     path: "/ws",
@@ -1583,6 +1707,69 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
     },
   });
 
+  const safeSend = (ws: WebSocket, payload: string, dropWhenBackpressured = false) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (dropWhenBackpressured && ws.bufferedAmount > MAX_BUFFERED_BYTES) return;
+    try {
+      ws.send(payload);
+    } catch {
+      // socket may have closed between readyState check and send
+    }
+  };
+
+  // Shared tick snapshot computed once per PUSH_MS interval instead of re-serializing per client.
+  let cachedTickRows = new Map<string, { row: Record<string, any>; sig: string }>();
+  const refreshSharedTicks = () => {
+    const next = new Map<string, { row: Record<string, any>; sig: string }>();
+    for (const sym of engine.s.symbols) {
+      const st = engine.store.get(sym);
+      const t = st.ticker;
+      const tn = st.testnet_ticker;
+      const row = {
+        last: t.lastPrice ?? null,
+        mark: t.markPrice ?? null,
+        bid: t.bid1Price ?? null,
+        ask: t.ask1Price ?? null,
+        testnet_last: tn?.lastPrice ?? null,
+        pct24h: t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null,
+      };
+      next.set(sym, { row, sig: JSON.stringify(row) });
+    }
+    cachedTickRows = next;
+  };
+  const sharedTickTimer = setInterval(() => {
+    if (wss.clients.size === 0) return;
+    refreshSharedTicks();
+  }, PUSH_MS);
+  sharedTickTimer.unref?.();
+
+  // Reap half-open dead sockets so timers and subscriber entries never leak.
+  const heartbeatTimer = setInterval(() => {
+    for (const ws of wss.clients) {
+      const alive = (ws as any).__cbAlive;
+      if (alive === false) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      (ws as any).__cbAlive = false;
+      try {
+        if (typeof ws.ping === "function" && ws.readyState === WebSocket.OPEN) ws.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 30_000);
+  heartbeatTimer.unref?.();
+
+  wss.on("close", () => {
+    clearInterval(sharedTickTimer);
+    clearInterval(heartbeatTimer);
+  });
+
   wss.on("connection", (ws: WebSocket, req) => {
     if (!auth.isAuthenticatedRequest(req)) {
       engine.recordDiagnostic("security", "warn", `Rejected unauthenticated /ws connection`);
@@ -1590,17 +1777,24 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
       return;
     }
 
+    (ws as any).__cbAlive = true;
+    ws.on("pong", () => {
+      (ws as any).__cbAlive = true;
+    });
+
     const clientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const watch = { symbol: engine.s.symbols[0] || "BTCUSDT", tf: engine.s.decision_tf || "5" };
     engine.feed.setClientWatch(clientId, watch.symbol, watch.tf);
     const lastSent = new Map<string, string>();
+    if (cachedTickRows.size === 0) refreshSharedTicks();
 
     const sub = (payload: string) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+      safeSend(ws, payload, false);
     };
     engine.subscribers.add(sub);
 
     ws.on("message", (raw) => {
+      (ws as any).__cbAlive = true;
       try {
         const m = JSON.parse(raw.toString());
         if (m?.op === "watch") {
@@ -1615,23 +1809,14 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
 
     const timer = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > MAX_BUFFERED_BYTES) return;
       const ticks: Record<string, any> = {};
       for (const sym of engine.s.symbols) {
-        const st = engine.store.get(sym);
-        const t = st.ticker;
-        const tn = st.testnet_ticker;
-        const row = {
-          last: t.lastPrice ?? null,
-          mark: t.markPrice ?? null,
-          bid: t.bid1Price ?? null,
-          ask: t.ask1Price ?? null,
-          testnet_last: tn?.lastPrice ?? null,
-          pct24h: t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null,
-        };
-        const sig = JSON.stringify(row);
-        if (lastSent.get(sym) !== sig) {
-          lastSent.set(sym, sig);
-          ticks[sym] = row;
+        const cached = cachedTickRows.get(sym);
+        if (!cached) continue;
+        if (lastSent.get(sym) !== cached.sig) {
+          lastSent.set(sym, cached.sig);
+          ticks[sym] = cached.row;
         }
       }
 
@@ -1660,7 +1845,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
       }
       if (Object.keys(out).length) {
         out.ts = Date.now() / 1000;
-        ws.send(JSON.stringify({ kind: "market", data: out }));
+        safeSend(ws, JSON.stringify({ kind: "market", data: out }), true);
       }
     }, PUSH_MS);
 

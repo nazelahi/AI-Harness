@@ -18,6 +18,7 @@ import {
   BinancePrivateStream,
   parseInstrumentFilters,
 } from "../server/binancePrivate.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 class MockWebSocket extends EventEmitter {
   static OPEN = 1;
@@ -115,8 +116,8 @@ function seedMarket(eng: Engine, sym = "BTCUSDT", price = 50000, opts: { withFil
   return st;
 }
 
-function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000) {
-  return {
+function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000, eng?: Engine) {
+  const dec = {
     id,
     run_id: 1,
     ts: Date.now() / 1000,
@@ -142,6 +143,7 @@ function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "
     },
     state_json: { close: price },
   };
+  return eng ? withApprovedTestSignalContract(eng, dec) : dec;
 }
 
 function baseClient(overrides: Record<string, any> = {}) {
@@ -449,7 +451,7 @@ test("SL/TP brackets anchor to actual entry/fill price (for both Long and Short)
   });
 
   // 1. Long signal generated at 50000, fills at 50100 (+0.2%): sl=50bp -> 49849.50, tp=100bp -> 50601.00
-  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, eng));
   const longTrade = eng.trades.find((t) => t.side === "long")!;
   assert.ok(longTrade);
   assert.equal(longTrade.entry_price, 50100);
@@ -464,7 +466,7 @@ test("SL/TP brackets anchor to actual entry/fill price (for both Long and Short)
 
   // 2. Short signal generated at 50000, live market at 49920, fills at 49900: sl=50bp -> 50149.50, tp=100bp -> 49401.00
   seedMarket(eng, "BTCUSDT", 49920);
-  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000));
+  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000, eng));
   const shortTrade = eng.trades.find((t) => t.side === "short")!;
   assert.ok(shortTrade);
   assert.equal(shortTrade.entry_price, 49900);
@@ -492,7 +494,7 @@ test("executeSignal fails closed on getDualSidePosition error, logs One-Way oppo
       return {};
     },
   });
-  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, eng));
   assert.equal(placed, 0);
   assert.ok(eng.diagnostics.some((d) => d.message.includes("position-mode lookup failed")));
 
@@ -505,7 +507,7 @@ test("executeSignal fails closed on getDualSidePosition error, logs One-Way oppo
       return {};
     },
   });
-  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000));
+  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000, eng));
   assert.equal(placed, 0);
   assert.ok(eng.diagnostics.some((d) => d.message.includes("One-Way mode has active LONG position; opposite SHORT signal skipped")));
 
@@ -531,7 +533,7 @@ test("executeSignal fails closed on getDualSidePosition error, logs One-Way oppo
       return baseClient().placeOrder(ord);
     },
   });
-  await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "short", 50000));
+  await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "short", 50000, eng));
   assert.equal(resolvedCalled, 1);
   assert.equal(placed, 1);
 });
@@ -599,7 +601,7 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
   });
 
   // Long: GTX uses refreshed bid 50004, throws -5022, immediately falls back to IOC
-  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, eng));
   assert.equal(submitted.length, 2);
   assert.equal(submitted[0].timeInForce, "PostOnly");
   assert.equal(submitted[0].price, "50004", "GTX maker price must reflect post-setLeverage BBO");
@@ -615,7 +617,7 @@ test("maker entry refreshes BBO before GTX submission and immediately falls back
   submitted.length = 0;
 
   // Short: GTX returns Expired (0 fill), immediately falls back to IOC
-  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50005));
+  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50005, eng));
   assert.equal(submitted.length, 2);
   assert.equal(submitted[0].timeInForce, "PostOnly");
   assert.equal(submitted[0].side, "Sell");
@@ -656,12 +658,12 @@ test("reconcileDailyAccounting allows BNB COMMISSION / COMMISSION_REBATE while s
     },
   });
 
-  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+  await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, eng));
   assert.equal(eng.riskState.accounting_state, "COMPLETE");
   assert.equal(placed, 1, "BNB fee discount / rebate rows must NOT lock auto-trading");
 
   mode = "bnb_pnl";
-  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000));
+  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short", 50000, eng));
   assert.equal(eng.riskState.accounting_state, "INCOMPLETE", "non-USD REALIZED_PNL must still fail closed");
   assert.equal(placed, 1);
 });

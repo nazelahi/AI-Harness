@@ -8,6 +8,7 @@ import { closeDb, writeKvToDb } from "../server/db.ts";
 import { Engine } from "../server/engine.ts";
 import { StatePersistence, validatePersistedState } from "../server/persistence.ts";
 import { SecretVault } from "../server/secrets.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-test-"));
@@ -663,39 +664,40 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
       } as any;
     });
 
-    const mkDec = (id: number, symbol: string, price: number) => ({
-      id,
-      run_id: 1,
-      ts: Date.now() / 1000,
-      symbol,
-      decision_tf: "5",
-      model_provider: "gemini",
-      action: "long" as const,
-      price,
-      sl_bp: 50,
-      tp_bp: 100,
-      horizon_min: 15,
-      latency_ms: 50,
-      error_kind: null,
-      error_msg: null,
-      issues_json: [],
-      parsed_json: null,
-      decision_json: {
-        ev_long_r: 0.25,
-        strategy_id: "trend-momentum-v1",
-        strategy_version: "1.0.0",
-        strategy_config_version: "1.0.0",
-        strategy_directional_preference: "LONG",
-        strategy_selection_status: "SELECTED",
-        strategy_risk_scale: 1,
-      },
-      state_json: null,
-      label_json: null,
-      attempts: 1,
-      probe: null,
-      probe_of: null,
-      qset_version: "perp-v2",
-    });
+    const mkDec = (id: number, symbol: string, price: number) =>
+      withApprovedTestSignalContract(eng, {
+        id,
+        run_id: 1,
+        ts: Date.now() / 1000,
+        symbol,
+        decision_tf: "5",
+        model_provider: "gemini",
+        action: "long" as const,
+        price,
+        sl_bp: 50,
+        tp_bp: 100,
+        horizon_min: 15,
+        latency_ms: 50,
+        error_kind: null,
+        error_msg: null,
+        issues_json: [],
+        parsed_json: null,
+        decision_json: {
+          ev_long_r: 0.25,
+          strategy_id: "trend-momentum-v1",
+          strategy_version: "1.0.0",
+          strategy_config_version: "1.0.0",
+          strategy_directional_preference: "LONG",
+          strategy_selection_status: "SELECTED",
+          strategy_risk_scale: 1,
+        },
+        state_json: null,
+        label_json: null,
+        attempts: 1,
+        probe: null,
+        probe_of: null,
+        qset_version: "perp-v2",
+      });
 
     const p1 = (eng as any).executeSignal(mkDec(1, "BTCUSDT", 50000));
     const p2 = (eng as any).executeSignal(mkDec(2, "ETHUSDT", 3000));
@@ -725,8 +727,8 @@ test("Engine.executeSignal serializes concurrent entries and prevents false orph
   }
 });
 
-function makeTestDecision(id: number, symbol: string, action: "long" | "short", price: number) {
-  return {
+function makeTestDecision(id: number, symbol: string, action: "long" | "short", price: number, eng?: Engine) {
+  const dec = {
     id,
     run_id: 1,
     ts: Date.now() / 1000,
@@ -751,6 +753,7 @@ function makeTestDecision(id: number, symbol: string, action: "long" | "short", 
     probe_of: null,
     qset_version: "perp-v2",
   };
+  return eng ? withApprovedTestSignalContract(eng, dec) : dec;
 }
 
 test("Phase 1: Hedge Mode simultaneous LONG/SHORT, LONG-only & SHORT-only closures, partial closure guard, and full verified closure", async () => {
@@ -888,8 +891,8 @@ test("Phase 1: Hedge Mode simultaneous LONG/SHORT, LONG-only & SHORT-only closur
     } as any;
 
     // 1. Open simultaneous LONG and SHORT on BTCUSDT
-    await (eng as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000));
-    await (eng as any).executeSignal(makeTestDecision(2, "BTCUSDT", "short", 50000));
+    await (eng as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000, eng));
+    await (eng as any).executeSignal(makeTestDecision(2, "BTCUSDT", "short", 50000, eng));
 
     const openTrades = eng.trades.filter((t) => t.status === "open");
     assert.equal(openTrades.length, 2, "must allow simultaneous LONG and SHORT in Hedge Mode");
@@ -975,7 +978,7 @@ test("Phase 1: Uncertain order submission preserves provisional trade, halts, an
       },
     } as any;
 
-    await (eng1 as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000));
+    await (eng1 as any).executeSignal(makeTestDecision(1, "BTCUSDT", "long", 50000, eng1));
     assert.equal(placeAttempts, 1, "uncertain order must NOT be retried blindly");
     assert.equal(eng1.s.trading_enabled, false);
     assert.ok(eng1.haltedReason?.includes("Uncertain order submission"));
@@ -1279,7 +1282,7 @@ test("Phase 1: Protective failure triggers side-targeted emergency close; failed
     } as any;
 
     // 1. Protective failure triggers targeted emergency close of BTCUSDT LONG ONLY (SHORT remains intact!)
-    await (eng as any).executeSignal(makeTestDecision(101, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(makeTestDecision(101, "BTCUSDT", "long", 50000, eng));
     assert.equal(targetedCloses.length, 1);
     assert.equal(targetedCloses[0].opts.preferredSide, "long");
     assert.equal(targetedCloses[0].opts.positionSide, "LONG");
@@ -1291,7 +1294,7 @@ test("Phase 1: Protective failure triggers side-targeted emergency close; failed
     allowEmergencyClose = false;
     eng.haltedReason = null;
     eng.s.trading_enabled = true;
-    await (eng as any).executeSignal(makeTestDecision(102, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(makeTestDecision(102, "BTCUSDT", "long", 50000, eng));
 
     assert.ok(eng.emergencyFailures.some((f) => !f.resolved && f.symbol === "BTCUSDT" && f.side === "long"));
     assert.ok((eng.accountState?.emergency_failures?.length ?? 0) >= 1);
@@ -1309,7 +1312,7 @@ test("Phase 1: Protective failure triggers side-targeted emergency close; failed
 
     // New signal on ETHUSDT must be blocked while halted / emergency failure unresolved
     eng.s.trading_enabled = true;
-    await (eng as any).executeSignal(makeTestDecision(103, "ETHUSDT", "long", 3000));
+    await (eng as any).executeSignal(makeTestDecision(103, "ETHUSDT", "long", 3000, eng));
     assert.equal(secondaryOrderCalled, false);
 
     // 3. Kill switch stops active maker timers and returns verified_flat=false when remaining positions cannot close

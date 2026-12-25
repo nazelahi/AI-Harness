@@ -156,6 +156,13 @@ export interface AIProviderAdapter {
   testInference(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<TestInferenceResult>;
   generateForecast(req: ProviderForecastRequest): Promise<NormalizedProviderForecast>;
   getHealth(nowMs?: number): ProviderHealthRecord;
+  hydrateHealth(snapshot: Partial<ProviderHealthRecord> & { state?: ProviderAvailabilityState }): void;
+  recordOutcome(outcome: {
+    status: "ok" | "error" | "timeout" | "unavailable" | "invalid";
+    latencyMs?: number | null;
+    error?: string | null;
+    ts?: number;
+  }): ProviderHealthRecord;
   dispose(): void;
 }
 
@@ -454,6 +461,71 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
     };
   }
 
+  hydrateHealth(snapshot: Partial<ProviderHealthRecord> & { state?: ProviderAvailabilityState }): void {
+    const cfg = this.getConfigurationStatus();
+    if (!cfg.configured) return;
+    if (snapshot.state) this.healthState.state = snapshot.state;
+    if (snapshot.connectivityOk !== undefined) this.healthState.connectivityOk = snapshot.connectivityOk;
+    if (snapshot.modelAvailable !== undefined) this.healthState.modelAvailable = snapshot.modelAvailable;
+    if (snapshot.lastCheckedAt !== undefined) this.healthState.lastCheckedAt = snapshot.lastCheckedAt;
+    if (snapshot.lastSuccessfulInferenceAt !== undefined) {
+      this.healthState.lastSuccessfulInferenceAt = snapshot.lastSuccessfulInferenceAt;
+    }
+    if (snapshot.lastFailureAt !== undefined) this.healthState.lastFailureAt = snapshot.lastFailureAt;
+    if (snapshot.verifiedAt !== undefined) this.healthState.verifiedAt = snapshot.verifiedAt;
+    if (snapshot.expiresAt !== undefined) this.healthState.expiresAt = snapshot.expiresAt;
+    if (snapshot.latencyMs !== undefined) this.healthState.latencyMs = snapshot.latencyMs;
+    if (snapshot.lastError !== undefined) this.healthState.lastError = snapshot.lastError;
+    if (snapshot.failureReason !== undefined) this.healthState.failureReason = snapshot.failureReason;
+    if (snapshot.consecutiveFailures !== undefined) this.healthState.consecutiveFailures = snapshot.consecutiveFailures;
+    if (snapshot.totalRequests !== undefined) this.healthState.totalRequests = snapshot.totalRequests;
+    if (snapshot.totalSuccesses !== undefined) this.healthState.totalSuccesses = snapshot.totalSuccesses;
+    if (snapshot.totalFailures !== undefined) this.healthState.totalFailures = snapshot.totalFailures;
+  }
+
+  recordOutcome(outcome: {
+    status: "ok" | "error" | "timeout" | "unavailable" | "invalid";
+    latencyMs?: number | null;
+    error?: string | null;
+    ts?: number;
+  }): ProviderHealthRecord {
+    const ts = outcome.ts ?? this.nowFn();
+    this.healthState.totalRequests += 1;
+    this.healthState.lastCheckedAt = ts;
+    if (outcome.latencyMs != null && Number.isFinite(outcome.latencyMs)) {
+      this.healthState.latencyMs = Math.max(0, outcome.latencyMs);
+    }
+    if (outcome.status === "ok") {
+      this.healthState.totalSuccesses += 1;
+      this.healthState.consecutiveFailures = 0;
+      this.healthState.lastSuccessfulInferenceAt = ts;
+      this.healthState.verifiedAt = ts;
+      this.healthState.expiresAt = ts + this.healthTtlMs;
+      this.healthState.connectivityOk = true;
+      this.healthState.modelAvailable = true;
+      this.healthState.lastError = null;
+      this.healthState.failureReason = null;
+      this.healthState.state = "AVAILABLE";
+    } else if (outcome.status === "unavailable") {
+      const msg = redactSecrets(outcome.error || `${this.getIdentity().providerName} unavailable`);
+      this.healthState.totalFailures += 1;
+      this.healthState.consecutiveFailures += 1;
+      this.healthState.lastFailureAt = ts;
+      this.healthState.lastError = msg;
+      this.healthState.failureReason = msg;
+      this.healthState.state = "UNAVAILABLE";
+    } else {
+      const msg = redactSecrets(outcome.error || `provider ${outcome.status}`);
+      this.healthState.totalFailures += 1;
+      this.healthState.consecutiveFailures += 1;
+      this.healthState.lastFailureAt = ts;
+      this.healthState.lastError = msg;
+      this.healthState.failureReason = msg;
+      this.healthState.state = this.healthState.consecutiveFailures >= 3 ? "ERROR" : "DEGRADED";
+    }
+    return this.getHealth(ts);
+  }
+
   async healthCheck(opts: HealthCheckOptions = {}): Promise<ProviderHealthRecord> {
     if (this.disposed) {
       this.healthState.state = "UNAVAILABLE";
@@ -607,13 +679,18 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
         ...integrity.missingCore.map((m) => `missing ${m}`),
         ...integrity.invalidValues,
         ...integrity.sumErrors,
+        ...integrity.warnings,
       ];
-      if (!integrity.ok) {
+      if (!integrity.ok || schemaIssues.length > 0 || integrity.warnings.length > 0) {
         schemaIssues.push(...integrityReasons);
-        const schemaMsg = `Forecast schema validation failed: ${schemaIssues.join("; ")}`;
+        const schemaMsg = `Strict test-inference schema validation failed: ${schemaIssues.join("; ")}`;
         const failedAt = this.nowFn();
-        this.healthState.totalFailures += 1;
-        this.healthState.consecutiveFailures += 1;
+        // Roll back optimistic success if generateForecast had accepted it
+        if (this.healthState.lastSuccessfulInferenceAt === forecast.timestamp) {
+          this.healthState.totalSuccesses = Math.max(0, this.healthState.totalSuccesses - 1);
+          this.healthState.totalFailures += 1;
+          this.healthState.consecutiveFailures += 1;
+        }
         this.healthState.lastCheckedAt = failedAt;
         this.healthState.lastFailureAt = failedAt;
         this.healthState.lastSuccessfulInferenceAt = null;
@@ -631,8 +708,8 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
         modelId: forecast.modelId,
         state: this.healthState.state,
         latencyMs: forecast.latencyMs,
-        schemaValid: integrity.ok && forecast.validationIssues.length === 0,
-        validationIssues: [...schemaIssues, ...integrity.warnings],
+        schemaValid: true,
+        validationIssues: [],
         error: null,
         isolated: true,
         forecast,
@@ -683,13 +760,18 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
       const integrityCheck = validateSevenQuestionForecast(parsed, {
         requireAllSevenDimensions: Boolean(req.isTestInference || this.settings.require_all_seven_questions),
       });
-      if (!integrityCheck.ok) {
+      if (!integrityCheck.ok || (req.isTestInference && (issues.length > 0 || integrityCheck.warnings.length > 0))) {
         const reasons = [
           ...integrityCheck.missingCore.map((m) => `missing ${m}`),
           ...integrityCheck.invalidValues,
           ...integrityCheck.sumErrors,
+          ...(req.isTestInference ? [...issues, ...integrityCheck.warnings] : []),
         ];
-        throw new Error(`Invalid ${id.providerId} forecast probabilities: ${reasons.join("; ")}`);
+        throw new Error(
+          req.isTestInference
+            ? `Strict test-inference schema validation failed: ${reasons.join("; ")}`
+            : `Invalid ${id.providerId} forecast probabilities: ${reasons.join("; ")}`
+        );
       }
 
       const slBp = req.slBp ?? 45;
@@ -1360,6 +1442,32 @@ export class ProviderRegistry {
       openai_compatible: this.adapters.openai_compatible.getHealth(nowMs),
       apple_bridge: this.adapters.apple_bridge.getHealth(nowMs),
     };
+  }
+
+  hydrateAllHealth(
+    records: Array<Partial<ProviderHealthRecord> & { providerId: string; state?: ProviderAvailabilityState }>
+  ): void {
+    for (const r of records) {
+      const ad = this.getAdapter(r.providerId);
+      if (!ad) continue;
+      const curModel = ad.getIdentity().modelId;
+      // Do not carry over verification status across model changes (keep only counters reset-free on matching model)
+      const sameModel = !r.modelId || !curModel || r.modelId.trim().toLowerCase() === curModel.trim().toLowerCase();
+      if (sameModel) {
+        ad.hydrateHealth(r);
+      } else {
+        ad.hydrateHealth({
+          totalRequests: r.totalRequests,
+          totalSuccesses: r.totalSuccesses,
+          totalFailures: r.totalFailures,
+          consecutiveFailures: 0,
+          state: "CONFIGURED",
+          lastSuccessfulInferenceAt: null,
+          verifiedAt: null,
+          expiresAt: null,
+        });
+      }
+    }
   }
 
   /**

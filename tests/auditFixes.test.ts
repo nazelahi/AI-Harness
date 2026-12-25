@@ -19,6 +19,7 @@ import { StatePersistence } from "../server/persistence.ts";
 import { closeDb, initDb, recordConsensusDb, readConsensusDb } from "../server/db.ts";
 import { createApp } from "../server/app.ts";
 import { Engine } from "../server/engine.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 test("Audit A: config editable kairos_news_max_per_hour, envBool blank default, and dynamic secret getters", () => {
   const prevExplore = process.env.CTB_EXPLORATION;
@@ -574,6 +575,7 @@ test("Audit D: uncertain IOC fallback preserves provisional trade with cb_fb cli
     closeDb();
     initDb();
     const s = new Settings();
+    s.trading_enabled = true;
     s.maker_fallback_taker = true;
     s.min_edge_r = 0;
     s.max_spread_bp = 1000;
@@ -588,10 +590,27 @@ test("Audit D: uncertain IOC fallback preserves provisional trade with cb_fb cli
     } as any;
     (eng as any).getVenueBbo = async () => ({ bid1: 50_000, ask1: 50_001 });
 
+    const fbDec = withApprovedTestSignalContract(eng, {
+      id: 77,
+      run_id: 1,
+      ts: Date.now() / 1000,
+      symbol: "BTCUSDT",
+      decision_tf: "5",
+      model_provider: "gemini",
+      action: "long",
+      price: 50_000,
+      sl_bp: 50,
+      tp_bp: 100,
+      horizon_min: 30,
+      decision_json: { ev_long_r: 0.4, ev_short_r: -0.2, strategy_id: "test" },
+    });
+    eng.decisions.unshift(fbDec as any);
+
     const tr = {
       id: 101,
       run_id: 1,
       decision_id: 77,
+      signal_id: fbDec.decision_json.signal_id,
       symbol: "BTCUSDT",
       side: "long",
       position_side: "LONG",
@@ -743,7 +762,7 @@ test("Audit E: post-leverage maker->market fallback resizes order against MARKET
     });
     (eng as any).applyLeverageBracket = async () => 5;
 
-    const dec: any = {
+    const dec: any = withApprovedTestSignalContract(eng, {
       id: 88,
       run_id: 1,
       ts: nowSec,
@@ -757,7 +776,7 @@ test("Audit E: post-leverage maker->market fallback resizes order against MARKET
       horizon_min: 30,
       latency_ms: 10,
       decision_json: { ev_long_r: 0.5, ev_short_r: -0.2, exploration: false, strategy_id: "test" },
-    };
+    });
     await (eng as any).executeSignal(dec);
     assert.equal(placedOrders.length, 1, `Expected order placement; diagnostics: ${JSON.stringify(eng.diagnostics.slice(0, 5))}`);
     assert.equal(placedOrders[0].orderType, "Market");

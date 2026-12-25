@@ -179,6 +179,11 @@ export function validateSevenQuestionForecast(
     if (typeof mp !== "number" || !Number.isFinite(mp) || mp < 0 || mp > 1) {
       invalidValues.push(`mean_reversion.p=${String(mp)}`);
     }
+  } else if (parsed.mean_reversion?.score != null) {
+    const ms = parsed.mean_reversion.score;
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > 4) {
+      invalidValues.push(`mean_reversion.score=${String(ms)}`);
+    }
   }
 
   if (parsed.setup_quality?.score == null) {

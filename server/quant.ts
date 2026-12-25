@@ -55,8 +55,16 @@ export function ema(values: number[], period: number): number | null {
 }
 
 export function rsi(closes: number[], period = 14): number | null {
-  const clean = closes.filter((v) => Number.isFinite(v) && v > 0);
-  if (clean.length < period + 1 || period <= 0) return null;
+  if (period <= 0 || closes.length < period + 1) return null;
+  let start = 0;
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (!Number.isFinite(closes[i]) || closes[i] <= 0) {
+      start = i + 1;
+      break;
+    }
+  }
+  const clean = closes.slice(start);
+  if (clean.length < period + 1) return null;
   let gain = 0;
   let loss = 0;
   for (let i = 1; i <= period; i++) {
@@ -104,12 +112,22 @@ export function adx(highs: number[], lows: number[], closes: number[], period = 
   const plusDm: number[] = [];
   const minusDm: number[] = [];
   for (let i = 1; i < closes.length; i++) {
+    if (
+      !Number.isFinite(highs[i]) ||
+      !Number.isFinite(highs[i - 1]) ||
+      !Number.isFinite(lows[i]) ||
+      !Number.isFinite(lows[i - 1]) ||
+      !Number.isFinite(closes[i - 1])
+    ) {
+      continue;
+    }
     const upMove = highs[i] - highs[i - 1];
     const dnMove = lows[i - 1] - lows[i];
     plusDm.push(upMove > dnMove && upMove > 0 ? upMove : 0);
     minusDm.push(dnMove > upMove && dnMove > 0 ? dnMove : 0);
     trs.push(Math.max(highs[i] - lows[i], Math.abs(highs[i] - closes[i - 1]), Math.abs(lows[i] - closes[i - 1])));
   }
+  if (trs.length < period * 2) return null;
   let trSum = trs.slice(0, period).reduce((a, b) => a + b, 0);
   let pSum = plusDm.slice(0, period).reduce((a, b) => a + b, 0);
   let mSum = minusDm.slice(0, period).reduce((a, b) => a + b, 0);
@@ -186,12 +204,80 @@ export function tfBlock(bars: Bar[]) {
   const bbMean = bbWin.reduce((acc, v) => acc + v, 0) / bbWin.length;
   const bbStd = Math.sqrt(bbWin.reduce((acc, v) => acc + (v - bbMean) ** 2, 0) / bbWin.length);
   const bbPos = bbStd > 0 ? (price - (bbMean - 2 * bbStd)) / (4 * bbStd) : 0.5;
+  const bbWidthPct = bbMean > 0 ? ((4 * bbStd) / bbMean) * 100 : null;
   const v20 = vols.length >= 20 ? vols.slice(-20).reduce((acc, v) => acc + v, 0) / 20 : null;
   const volRatio = v20 && v20 > 0 ? vols[vols.length - 1] / v20 : null;
+
+  // MACD (12, 26, 9) — strictly causal on closed candles
+  let macdLine: number | null = null;
+  let macdSignal: number | null = null;
+  let macdHist: number | null = null;
+  if (closes.length >= 35) {
+    const k12 = 2 / 13;
+    const k26 = 2 / 27;
+    let e12 = closes.slice(0, 12).reduce((acc, v) => acc + v, 0) / 12;
+    let e26 = closes.slice(0, 26).reduce((acc, v) => acc + v, 0) / 26;
+    const macdSeries: number[] = [];
+    for (let i = 12; i < 26; i++) e12 = closes[i] * k12 + e12 * (1 - k12);
+    macdSeries.push(e12 - e26);
+    for (let i = 26; i < closes.length; i++) {
+      e12 = closes[i] * k12 + e12 * (1 - k12);
+      e26 = closes[i] * k26 + e26 * (1 - k26);
+      macdSeries.push(e12 - e26);
+    }
+    const sigVal = ema(macdSeries, 9);
+    const lastMacd = macdSeries[macdSeries.length - 1];
+    if (sigVal != null && Number.isFinite(lastMacd)) {
+      macdLine = price > 0 ? Math.round(((lastMacd / price) * 100) * 10000) / 10000 : null;
+      macdSignal = price > 0 ? Math.round(((sigVal / price) * 100) * 10000) / 10000 : null;
+      macdHist = price > 0 ? Math.round((((lastMacd - sigVal) / price) * 100) * 10000) / 10000 : null;
+    }
+  }
+
+  // Rate of change (10 bars)
+  const roc10 = closes.length >= 11 && closes[closes.length - 11] > 0
+    ? (price / closes[closes.length - 11] - 1) * 100
+    : null;
+
+  // Higher-high / lower-low market structure & S/R distances (causal 20-bar split into prior 10 vs recent 10)
+  let structure: "hh_hl" | "lh_ll" | "range" | "mixed" = "mixed";
+  let distSwingHighPct: number | null = null;
+  let distSwingLowPct: number | null = null;
+  if (highs.length >= 20 && lows.length >= 20) {
+    const prevHigh = Math.max(...highs.slice(-20, -10));
+    const recHigh = Math.max(...highs.slice(-10));
+    const prevLow = Math.min(...lows.slice(-20, -10));
+    const recLow = Math.min(...lows.slice(-10));
+    if (recHigh > prevHigh && recLow > prevLow) structure = "hh_hl";
+    else if (recHigh < prevHigh && recLow < prevLow) structure = "lh_ll";
+    else if (recHigh <= prevHigh && recLow >= prevLow) structure = "range";
+    const h20 = Math.max(prevHigh, recHigh);
+    const l20 = Math.min(prevLow, recLow);
+    if (price > 0) {
+      distSwingHighPct = Math.round(((h20 / price - 1) * 100) * 1000) / 1000;
+      distSwingLowPct = Math.round(((price / l20 - 1) * 100) * 1000) / 1000;
+    }
+  }
+
+  // Volatility expansion / contraction ratio (ATR7 / ATR21)
+  const atr7 = atr(highs, lows, closes, 7);
+  const atr21 = atr(highs, lows, closes, 21);
+  const volExpansionRatio = atr7 != null && atr21 != null && atr21 > 0
+    ? Math.round((atr7 / atr21) * 1000) / 1000
+    : null;
+
+  // Trend exhaustion score [0..1] combining extreme RSI and stretched EMA20 distance
+  let exhaustionScore: number | null = null;
+  if (r != null && e20 != null && e20 > 0 && a != null && a > 0) {
+    const rsiStretch = Math.max(0, Math.abs(r - 50) - 18) / 32;
+    const zDist = Math.abs(price - e20) / (2.5 * a);
+    exhaustionScore = Math.round(Math.max(0, Math.min(1, 0.55 * rsiStretch + 0.45 * Math.min(1, zDist))) * 1000) / 1000;
+  }
 
   return {
     close: price,
     return_last_12_bars_pct: ret12 != null ? Math.round(ret12 * 1000) / 1000 : null,
+    roc_10_pct: roc10 != null ? Math.round(roc10 * 1000) / 1000 : null,
     price_vs_ema20_pct: e20 ? Math.round(((price / e20 - 1) * 100) * 1000) / 1000 : null,
     price_vs_ema50_pct: e50 ? Math.round(((price / e50 - 1) * 100) * 1000) / 1000 : null,
     price_vs_ema200_pct: e200 ? Math.round(((price / e200 - 1) * 100) * 1000) / 1000 : null,
@@ -201,7 +287,17 @@ export function tfBlock(bars: Bar[]) {
     atr14_pct: a && price ? Math.round(((a / price) * 100) * 1000) / 1000 : null,
     adx14: d ? Math.round(d.adx * 10) / 10 : null,
     di_plus_minus_di: d ? Math.round(d.diDiff * 10) / 10 : null,
+    macd_pct: macdLine,
+    macd_signal_pct: macdSignal,
+    macd_hist_pct: macdHist,
+    macd_hist: macdHist,
     bollinger_position_0_to_1: Math.round(bbPos * 1000) / 1000,
+    bollinger_width_pct: bbWidthPct != null ? Math.round(bbWidthPct * 1000) / 1000 : null,
+    vol_expansion_ratio: volExpansionRatio,
+    structure,
+    dist_to_swing_high_pct: distSwingHighPct,
+    dist_to_swing_low_pct: distSwingLowPct,
+    trend_exhaustion_score: exhaustionScore,
     volume_vs_20bar_avg: volRatio != null ? Math.round(volRatio * 100) / 100 : null,
     chg_5_bars_pct: chg5 != null ? Math.round(chg5 * 1000) / 1000 : null,
     chg_20_bars_pct: chg20 != null ? Math.round(chg20 * 1000) / 1000 : null,
@@ -227,7 +323,27 @@ export function binMidpointsR(slBp: number, tpBp: number): number[] {
   ];
 }
 
-export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: number) {
+export type BaseRateBucket = "high_vol" | "trend_up" | "trend_down" | "range";
+
+export function regimeToBaseRateBucket(regimeDetail: { trend_state?: string | null; vol_state?: string | null; regime?: string | null } | null | undefined): BaseRateBucket | null {
+  if (!regimeDetail) return null;
+  const vol = String(regimeDetail.vol_state || "").toLowerCase();
+  const trend = String(regimeDetail.trend_state || "").toLowerCase();
+  const reg = String(regimeDetail.regime || "").toLowerCase();
+  if (vol.includes("high") || vol.includes("extreme") || reg.includes("high_vol")) return "high_vol";
+  if (trend.includes("up") || reg.includes("uptrend") || reg === "trend_up") return "trend_up";
+  if (trend.includes("down") || reg.includes("downtrend") || reg === "trend_down") return "trend_down";
+  if (reg.includes("range") || trend.includes("flat") || trend.includes("neutral") || trend.includes("range")) return "range";
+  return null;
+}
+
+export interface BaseRatesOptions {
+  regimeBucket?: BaseRateBucket | null;
+  minConditionedWindows?: number;
+  shrinkK?: number;
+}
+
+export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: number, opts?: BaseRatesOptions) {
   if (bars.length < horizon + 20) return null;
   const sl = slBp / 10000;
   const tp = tpBp / 10000;
@@ -237,7 +353,43 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
   const binCounts = new Array(7).fill(0);
   let upCount = 0;
   let bigCount = 0;
+
+  const targetBucket = opts?.regimeBucket ?? null;
+  const condLongCounts = [0, 0, 0];
+  const condShortCounts = [0, 0, 0];
+  const condBinCounts = new Array(7).fill(0);
+  let condUpCount = 0;
+  let condBigCount = 0;
+  let condWindows = 0;
+
   const startIdx = Math.max(0, bars.length - horizon - 288);
+
+  // Compute causal bar-range volatility series for bucket classification
+  const barRanges: number[] = new Array(bars.length).fill(0);
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    barRanges[i] = b.c > 0 ? Math.max(0, (b.h - b.l) / b.c) : 0;
+  }
+  const avgRange20 = (idx: number): number => {
+    const from = Math.max(0, idx - 19);
+    let sum = 0;
+    let cnt = 0;
+    for (let k = from; k <= idx; k++) {
+      sum += barRanges[k];
+      cnt++;
+    }
+    return cnt > 0 ? sum / cnt : 0;
+  };
+  let medianRange = 0;
+  if (targetBucket) {
+    const sampleRanges: number[] = [];
+    for (let i = startIdx; i < bars.length - horizon; i++) {
+      sampleRanges.push(avgRange20(i));
+    }
+    sampleRanges.sort((a, b) => a - b);
+    medianRange = sampleRanges.length ? sampleRanges[Math.floor(sampleRanges.length / 2)] : 0;
+  }
+
   let windows = 0;
   for (let i = startIdx; i < bars.length - horizon; i++) {
     const entry = bars[i].c;
@@ -278,6 +430,25 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
       }
     }
     binCounts[bin]++;
+
+    if (targetBucket) {
+      const r20 = avgRange20(i);
+      const prev12 = i >= 12 ? bars[i - 12].c : bars[0].c;
+      const ret12 = prev12 > 0 ? entry / prev12 - 1 : 0;
+      let bucket: BaseRateBucket;
+      if (medianRange > 0 && r20 > 1.35 * medianRange) bucket = "high_vol";
+      else if (ret12 >= 0.8 * sl) bucket = "trend_up";
+      else if (ret12 <= -0.8 * sl) bucket = "trend_down";
+      else bucket = "range";
+      if (bucket === targetBucket) {
+        condWindows++;
+        condLongCounts[lOutcome]++;
+        condShortCounts[sOutcome]++;
+        if (big) condBigCount++;
+        if (endPx > entry) condUpCount++;
+        condBinCounts[bin]++;
+      }
+    }
   }
   if (!windows) return null;
   const deltas: number[] = [];
@@ -288,15 +459,55 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
   deltas.sort((a, b) => a - b);
   const tfMs = deltas.length ? deltas[Math.floor(deltas.length / 2)] : 300_000;
   const lookbackHours = Math.round(((windows + horizon) * tfMs) / 3600_000 * 10) / 10;
-  const r3 = (x: number) => Math.round((x / windows) * 1000) / 1000;
-  return {
-    lookback_hours: lookbackHours,
-    windows,
+  const r3 = (x: number, denom = windows) => Math.round((x / denom) * 1000) / 1000;
+
+  const overall = {
     long_bracket: { target_first: r3(longCounts[0]), stop_first: r3(longCounts[1]), neither: r3(longCounts[2]) },
     short_bracket: { target_first: r3(shortCounts[0]), stop_first: r3(shortCounts[1]), neither: r3(shortCounts[2]) },
     direction_up: r3(upCount),
     big_move: r3(bigCount),
     return_distribution: Object.fromEntries(RETURN_BIN_IDS.map((id, idx) => [id, r3(binCounts[idx])])),
+  };
+
+  const minCond = opts?.minConditionedWindows ?? 12;
+  const shrinkK = opts?.shrinkK ?? 25;
+  const useCond = Boolean(targetBucket && condWindows >= minCond);
+  const condWeight = useCond ? condWindows / (condWindows + shrinkK) : 0;
+  const blend = (cVal: number, oVal: number) => Math.round((condWeight * cVal + (1 - condWeight) * oVal) * 1000) / 1000;
+
+  if (!useCond) {
+    return {
+      lookback_hours: lookbackHours,
+      windows,
+      ...overall,
+      conditioned_bucket: targetBucket,
+      conditioned_windows: condWindows,
+      conditioned_weight: 0,
+    };
+  }
+
+  return {
+    lookback_hours: lookbackHours,
+    windows,
+    long_bracket: {
+      target_first: blend(condLongCounts[0] / condWindows, longCounts[0] / windows),
+      stop_first: blend(condLongCounts[1] / condWindows, longCounts[1] / windows),
+      neither: blend(condLongCounts[2] / condWindows, longCounts[2] / windows),
+    },
+    short_bracket: {
+      target_first: blend(condShortCounts[0] / condWindows, shortCounts[0] / windows),
+      stop_first: blend(condShortCounts[1] / condWindows, shortCounts[1] / windows),
+      neither: blend(condShortCounts[2] / condWindows, shortCounts[2] / windows),
+    },
+    direction_up: blend(condUpCount / condWindows, upCount / windows),
+    big_move: blend(condBigCount / condWindows, bigCount / windows),
+    return_distribution: Object.fromEntries(
+      RETURN_BIN_IDS.map((id, idx) => [id, blend(condBinCounts[idx] / condWindows, binCounts[idx] / windows)])
+    ),
+    conditioned_bucket: targetBucket,
+    conditioned_windows: condWindows,
+    conditioned_weight: Math.round(condWeight * 1000) / 1000,
+    unconditioned: overall,
   };
 }
 
@@ -315,6 +526,12 @@ export interface CostModelOptions {
   fundingRateBpPer8h?: number;
   /** Trade side ("long" | "short") for signed funding attribution; omitted uses conservative abs rate. */
   side?: "long" | "short";
+  /** Probability [0..1] that a maker entry falls back to market/taker execution (defaults 0 when omitted). */
+  makerFallbackProb?: number;
+  /** Expected partial fill ratio [0..1] for limit orders (1 = full maker fill; <1 applies taker leg to remainder). */
+  partialFillRatio?: number;
+  /** Additional execution-cost uncertainty buffer in bp (defaults 0 when omitted). */
+  costUncertaintyBp?: number;
 }
 
 export interface CostBreakdown {
@@ -336,6 +553,9 @@ export interface CostBreakdown {
   time_slip_bp: number;
   time_spread_bp: number;
   funding_cost_bp: number;
+  maker_fallback_prob: number;
+  partial_fill_ratio: number;
+  cost_uncertainty_bp: number;
   horizon_min: number;
   cost_realism: boolean;
 }
@@ -369,21 +589,28 @@ export function computeCosts(s: Settings, opts: CostModelOptions = {}) {
         : Math.max(0, Number(s.spread_crossing_bp || 0))
       : 0;
 
-  // Entry leg
-  const entryFeeBp = entryMode === "maker" ? makerFeeBp : takerFeeBp;
-  const entrySlipBp = entryMode === "maker" ? 0 : slip ? Math.max(0, s.slippage_bp) : 0;
-  const entrySpreadBp = entryMode === "maker" ? 0 : halfSpreadBp;
+  // Entry leg — supports partial-fill & maker-to-market fallback blending when explicitly specified
+  const makerFallbackProb = Math.max(0, Math.min(1, Number(opts.makerFallbackProb ?? 0) || 0));
+  const partialFillRatio =
+    opts.partialFillRatio != null && Number.isFinite(opts.partialFillRatio)
+      ? Math.max(0, Math.min(1, opts.partialFillRatio))
+      : 1;
+  const costUncertaintyBp = Math.max(0, Number(opts.costUncertaintyBp ?? 0) || 0);
+  const takerShare = entryMode === "maker" ? Math.max(makerFallbackProb, 1 - partialFillRatio) : 1;
+  const makerShare = 1 - takerShare;
+
+  const entryFeeBp = makerShare * makerFeeBp + takerShare * takerFeeBp;
+  const entrySlipBp = takerShare * (slip ? Math.max(0, s.slippage_bp) : 0);
+  const entrySpreadBp = takerShare * halfSpreadBp;
   const entryCost = entryFeeBp + entrySlipBp + entrySpreadBp;
 
   // Target exit leg — TakeProfitMarket uses taker fee + slippage + half-spread!
   const targetIsMaker = targetExitMode === "limit_maker";
-  const targetFeeBp = targetIsMaker ? makerFeeBp : takerFeeBp;
-  const targetSlipBp = targetIsMaker
-    ? 0
-    : slip
-      ? Math.max(0, s.target_slip_bp != null ? s.target_slip_bp : s.slippage_bp)
-      : 0;
-  const targetSpreadBp = targetIsMaker ? 0 : halfSpreadBp;
+  const targetTakerShare = targetIsMaker ? makerFallbackProb : 1;
+  const targetMakerShare = 1 - targetTakerShare;
+  const targetFeeBp = targetMakerShare * makerFeeBp + targetTakerShare * takerFeeBp;
+  const targetSlipBp = targetTakerShare * (slip ? Math.max(0, s.target_slip_bp != null ? s.target_slip_bp : s.slippage_bp) : 0);
+  const targetSpreadBp = targetTakerShare * halfSpreadBp;
   const targetExit = targetFeeBp + targetSlipBp + targetSpreadBp;
 
   // Stop exit leg — StopMarket (always market semantics)
@@ -437,17 +664,21 @@ export function computeCosts(s: Settings, opts: CostModelOptions = {}) {
     time_slip_bp: r2(timeSlipBp),
     time_spread_bp: r2(timeSpreadBp),
     funding_cost_bp: r2(fundingCostBp),
+    maker_fallback_prob: r2(makerFallbackProb),
+    partial_fill_ratio: r2(partialFillRatio),
+    cost_uncertainty_bp: r2(costUncertaintyBp),
     horizon_min: r2(horizonMin),
     cost_realism: slip,
   };
 
   return {
     entry_bp: r2(entryCost),
-    target_bp: r2(entryCost + targetExit + fundingCostBp),
-    stop_bp: r2(entryCost + stopExit + fundingCostBp),
-    neither_bp: r2(entryCost + timeExit + fundingCostBp),
-    round_trip_bp: r2(entryCost + stopExit + fundingCostBp),
+    target_bp: r2(entryCost + targetExit + fundingCostBp + costUncertaintyBp),
+    stop_bp: r2(entryCost + stopExit + fundingCostBp + costUncertaintyBp),
+    neither_bp: r2(entryCost + timeExit + fundingCostBp + costUncertaintyBp),
+    round_trip_bp: r2(entryCost + stopExit + fundingCostBp + costUncertaintyBp),
     funding_bp: r2(fundingCostBp),
+    uncertainty_bp: r2(costUncertaintyBp),
     breakdown,
   };
 }
@@ -628,7 +859,17 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       )
     : null;
 
-  const base = baseRates(decBars, brk.horizon_bars, brk.sl_bp, brk.tp_bp);
+  const regimeDetail = detectMarketRegime(st, s, { spreadBp: (() => {
+    const b1 = st.bids[0]?.[0] || Number(st.ticker.bid1Price || 0);
+    const a1 = st.asks[0]?.[0] || Number(st.ticker.ask1Price || 0);
+    const ok = b1 > 0 && a1 > 0 && a1 >= b1;
+    const m = ok ? (b1 + a1) / 2 : price;
+    return ok && m > 0 ? Math.round(((a1 - b1) / m) * 10000 * 100) / 100 : null;
+  })() });
+  const regime = regimeDetail.regime;
+  const base = baseRates(decBars, brk.horizon_bars, brk.sl_bp, brk.tp_bp, {
+    regimeBucket: regimeToBaseRateBucket(regimeDetail),
+  });
   const flow5 = st.flowWindow(5);
   const flow15 = st.flowWindow(15);
   const flow60 = st.flowWindow(60);
@@ -677,14 +918,31 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
   const btc1h = btcBars5.length >= 13 ? btcBars5[btcBars5.length - 13].c : null;
   const btc4h = btcBars5.length >= 49 ? btcBars5[btcBars5.length - 49].c : null;
 
-  const regimeDetail = detectMarketRegime(st, s, { spreadBp });
-  const regime = regimeDetail.regime;
   const hourUtc = new Date().getUTCHours();
   const session = sessionOf(hourUtc);
   const events = detectEvents(st, brk, flow15, oiChg1hPct);
 
+  // Aggregate real large-trade prints from the last 15m (never fabricated)
+  const ltCutoffMs = Date.now() - 15 * 60_000;
+  let ltBuyUsd = 0;
+  let ltSellUsd = 0;
+  let ltCount = 0;
+  for (const lt of st.large_trades || []) {
+    if (lt[0] < ltCutoffMs) continue;
+    ltCount++;
+    if (lt[1] === "Buy") ltBuyUsd += Number(lt[4] || 0);
+    else ltSellUsd += Number(lt[4] || 0);
+  }
+  const liquidityDeterioration =
+    spreadBp != null && s.max_spread_bp > 0
+      ? Math.round((spreadBp / s.max_spread_bp) * 1000) / 1000
+      : null;
+
+  const isSpot = s.market_type === "spot";
   const state: Record<string, any> = {
-    instrument: `${st.symbol} USDT-margined perpetual swap`,
+    instrument: isSpot ? `${st.symbol} spot pair` : `${st.symbol} USDT-margined perpetual swap`,
+    market_type: isSpot ? "spot" : "futures",
+    candles_finalized: true,
     as_of_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     decision_timeframe: TF_LABEL[s.decision_tf] || s.decision_tf,
     last_price: price,
@@ -695,6 +953,13 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       last_15m: formatFlow(flow15),
       last_60m: formatFlow(flow60),
       stream_coverage_minutes: streamCoverageMin,
+      large_trade_activity_15m: {
+        available: (st.large_trades?.length ?? 0) > 0,
+        buy_usd: Math.round(ltBuyUsd),
+        sell_usd: Math.round(ltSellUsd),
+        net_usd: Math.round(ltBuyUsd - ltSellUsd),
+        count: ltCount,
+      },
     },
     order_book: {
       available: st.bids.length > 0 && st.asks.length > 0,
@@ -702,6 +967,7 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
       bid_depth_within_10bp_usd: Math.round(bid10),
       ask_depth_within_10bp_usd: Math.round(ask10),
       depth_10bp_usd: depth10Usd,
+      liquidity_deterioration_ratio: liquidityDeterioration,
       imbalance_top5:
         st.bids.length && st.asks.length
           ? Math.round(
@@ -749,12 +1015,16 @@ export function buildLiveState(st: SymbolState, store: MarketStore, s: Settings,
     },
     historical_base_rates: base
       ? {
-          what_this_is: `How often each outcome actually happened for this exact bracket and horizon over ${base.lookback_hours}h (${base.windows} windows).`,
+          what_this_is:
+            base.conditioned_weight && base.conditioned_bucket
+              ? `Regime-conditioned base rates (${base.conditioned_bucket}, ${base.conditioned_windows} matched windows, weight ${base.conditioned_weight}) shrunk toward overall ${base.lookback_hours}h baseline (${base.windows} windows).`
+              : `How often each outcome actually happened for this exact bracket and horizon over ${base.lookback_hours}h (${base.windows} windows).`,
           long_bracket: base.long_bracket,
           short_bracket: base.short_bracket,
           direction_up: base.direction_up,
           big_move: base.big_move,
           return_distribution: base.return_distribution,
+          ...(base.conditioned_bucket ? { conditioned_bucket: base.conditioned_bucket, conditioned_windows: base.conditioned_windows, conditioned_weight: base.conditioned_weight } : {}),
         }
       : null,
     trade_plan: {
@@ -857,4 +1127,60 @@ export function bracketEv(probs: Record<string, number>, slBp: number, tpBp: num
   const gross = pT * rr - pS * 1.0;
   const expectedCostBp = pT * costs.target_bp + pS * costs.stop_bp + pN * costs.neither_bp;
   return gross - expectedCostBp / safeSl;
+}
+
+export interface ReturnDistributionRisk {
+  expected_r: number;
+  cvar_tail_r: number;
+  adverse_tail_prob: number;
+  favorable_tail_prob: number;
+  skew_penalty_r: number;
+  implied_p_up: number;
+}
+
+export function evaluateReturnDistributionRisk(
+  probs: Record<string, number>,
+  slBp: number,
+  tpBp: number,
+  side: "long" | "short"
+): ReturnDistributionRisk {
+  const norm = normalizeProbs(probs, RETURN_BIN_IDS as readonly string[]);
+  const mids = binMidpointsR(slBp, tpBp);
+  const pVec = RETURN_BIN_IDS.map((id) => norm[id] ?? 0);
+  const signedMids = side === "long" ? mids : mids.slice().reverse().map((m) => -m);
+  const signedProbs = side === "long" ? pVec : pVec.slice().reverse();
+
+  const expectedR = pVec.reduce((acc, p, i) => acc + p * mids[i], 0);
+  const impliedPUp = (norm.small_up ?? 0) + (norm.big_up ?? 0) + (norm.huge_up ?? 0);
+
+  // Expected return across the worst 15% probability mass (CVaR in R)
+  const tailBudget = 0.15;
+  let remaining = tailBudget;
+  let tailSum = 0;
+  for (let i = 0; i < signedProbs.length && remaining > 0; i++) {
+    const take = Math.min(remaining, signedProbs[i]);
+    if (take > 0) {
+      tailSum += take * signedMids[i];
+      remaining -= take;
+    }
+  }
+  const cvarTailR = tailBudget > remaining ? tailSum / (tailBudget - remaining) : 0;
+
+  // Tail asymmetry: extreme adverse bin (>=1.5R against) vs extreme favorable bin
+  const adverseTailProb = signedProbs[0] ?? 0;
+  const favorableTailProb = signedProbs[signedProbs.length - 1] ?? 0;
+  let skewPenaltyR = 0;
+  if (adverseTailProb > 0.15 && adverseTailProb > 1.8 * Math.max(0.01, favorableTailProb)) {
+    skewPenaltyR = Math.min(0.15, Math.max(0, (adverseTailProb - 0.15) * 0.75));
+  }
+
+  const r4 = (x: number) => Math.round(x * 10000) / 10000;
+  return {
+    expected_r: r4(expectedR),
+    cvar_tail_r: r4(cvarTailR),
+    adverse_tail_prob: r4(adverseTailProb),
+    favorable_tail_prob: r4(favorableTailProb),
+    skew_penalty_r: r4(skewPenaltyR),
+    implied_p_up: r4(impliedPUp),
+  };
 }

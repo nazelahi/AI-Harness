@@ -126,7 +126,9 @@ export function activationAt(r: Reading, p: number): number {
   for (let i = 1; i < s.length; i++) {
     if (p <= s[i][0]) {
       const a = s[i - 1], b = s[i];
-      return a[1] + ((p - a[0]) / (b[0] - a[0])) * (b[1] - a[1]);
+      const span = b[0] - a[0];
+      if (!Number.isFinite(span) || span === 0) return b[1];
+      return a[1] + ((p - a[0]) / span) * (b[1] - a[1]);
     }
   }
   return r.activation;

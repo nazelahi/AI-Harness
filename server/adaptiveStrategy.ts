@@ -78,6 +78,7 @@ export const DEFAULT_STRATEGY_PROFILES: Array<{
         "trend_down/high_vol",
         "trend_up/*",
         "trend_down/*",
+        "breakout/*",
       ],
       avoid_regimes: ["chop_turbulent/*"],
       direction_source_pref: "model",
@@ -95,7 +96,7 @@ export const DEFAULT_STRATEGY_PROFILES: Array<{
     name: "Range Mean Reversion",
     lifecycle_state: "APPROVED",
     params: {
-      preferred_regimes: ["range/low_vol", "range/normal_vol", "range/*", "squeeze/low_vol"],
+      preferred_regimes: ["range/low_vol", "range/normal_vol", "range/*", "squeeze/low_vol", "reversal/*"],
       avoid_regimes: ["trend_up/high_vol", "trend_down/high_vol", "chop_turbulent/*"],
       direction_source_pref: "model",
       sl_sigma_mult: 0.9,
@@ -113,6 +114,7 @@ export const DEFAULT_STRATEGY_PROFILES: Array<{
     lifecycle_state: "APPROVED",
     params: {
       preferred_regimes: [
+        "breakout/*",
         "squeeze/*",
         "trend_up/high_vol",
         "trend_down/high_vol",
@@ -218,7 +220,10 @@ export class AdaptiveStrategyManager {
           lifecycle_state: seed.lifecycle_state,
           config_json: seed.params as unknown as Record<string, any>,
           symbols: [],
-          markets: ["binance-futures"],
+          markets:
+            seed.strategy_id === "order-flow-imbalance-v1" || seed.strategy_id === "defensive-carry-v1"
+              ? ["binance-futures"]
+              : ["binance-futures", "spot"],
           timeframes: ["5", "15", "60"],
           risk_profile: {
             sl_sigma_mult: seed.params.sl_sigma_mult,
@@ -238,6 +243,18 @@ export class AdaptiveStrategyManager {
           updated_at: now,
         };
         this.saveRecord(rec);
+      } else if (
+        seed.strategy_id !== "order-flow-imbalance-v1" &&
+        seed.strategy_id !== "defensive-carry-v1"
+      ) {
+        const cur = existing.get(seed.strategy_id)!;
+        if (
+          Array.isArray(cur.markets) &&
+          cur.markets.length === 1 &&
+          cur.markets[0] === "binance-futures"
+        ) {
+          this.saveRecord({ ...cur, markets: ["binance-futures", "spot"], updated_at: now });
+        }
       }
     }
     return this.readAllRaw();
@@ -545,13 +562,14 @@ export class AdaptiveStrategyManager {
         }
       }
 
-      const expR = countR > 0 ? Math.round((sumR / countR) * 1000) / 1000 : null;
+      const meanR = countR > 0 ? sumR / countR : null;
+      const expR = meanR != null ? Math.round(meanR * 1000) / 1000 : null;
       let sharpe: number | null = null;
-      if (rSeries.length >= 3 && expR != null) {
+      if (rSeries.length >= 3 && meanR != null) {
         const sd = Math.sqrt(
-          rSeries.reduce((a, b) => a + (b - expR) * (b - expR), 0) / (rSeries.length - 1)
+          rSeries.reduce((a, b) => a + (b - meanR) * (b - meanR), 0) / (rSeries.length - 1)
         );
-        sharpe = sd > 1e-6 ? Math.round(((expR / sd) * Math.sqrt(Math.min(252, rSeries.length))) * 100) / 100 : 0;
+        sharpe = sd > 1e-6 ? Math.round(((meanR / sd) * Math.sqrt(252)) * 100) / 100 : 0;
       }
 
       let peak = 0;

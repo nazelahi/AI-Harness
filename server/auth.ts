@@ -60,7 +60,14 @@ export function isLocalDirectRequest(req: {
   const ip = req.socket?.remoteAddress;
   if (!isLoopbackAddress(ip)) return false;
   const h = req.headers || {};
-  if (h["x-forwarded-for"] || h["x-forwarded-host"] || h["x-forwarded-proto"] || h["forwarded"]) {
+  if (
+    h["x-forwarded-for"] ||
+    h["x-forwarded-host"] ||
+    h["x-forwarded-proto"] ||
+    h["forwarded"] ||
+    h["x-real-ip"] ||
+    h["cf-connecting-ip"]
+  ) {
     return false;
   }
   const host = Array.isArray(h.host) ? h.host[0] : h.host;
@@ -583,6 +590,14 @@ export class AuthManager {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = await this.hashPasscodeAsync(parsed.clean, salt);
+    // Re-check after async hashing so concurrent claim requests cannot overwrite the first passcode.
+    if (this.authFileCorrupt) throw new Error("Authentication store is corrupt; refusing to claim");
+    if (this.envAccessToken) {
+      throw new Error("Operator passcode is already managed by CALIBRAIN_ACCESS_TOKEN");
+    }
+    if (this.claimedRecord) {
+      throw new Error("Operator access is already claimed; sign in with your passcode");
+    }
     const generation = (this.credentialGeneration || 0) + 1;
     this.credentialGeneration = generation;
     this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });

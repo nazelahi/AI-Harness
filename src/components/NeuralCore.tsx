@@ -6,7 +6,11 @@ import {
   buildExplanationView,
   deriveEdgeActive,
   formatStageShortLabel,
+  getStageEvent,
+  isPrimaryAiStage,
+  isSecondaryAiStage,
   mergeNeuralEvents,
+  stageMatches,
   stageStatusDisplay,
   statusTone,
   summarizeNeuralEvents,
@@ -231,20 +235,22 @@ function resolveStageStatus(
   providers: NeuralCoreProviderAvailability | null,
   askingThis: boolean
 ): NeuralCoreStatus {
-  const ev = summary?.stages[stage];
-  if (stage === "AI_GEMINI" || stage === "AI_PRIMARY") {
+  const ev = getStageEvent(summary, stage);
+  if (isPrimaryAiStage(stage)) {
     const p1 = providers?.primary;
     const active = p1 ? p1.active : providers?.gemini?.active;
     if (askingThis && active && ev?.status !== "completed" && ev?.status !== "failed") return "processing";
     if (ev) return ev.status;
     if (providers) {
-      const rh = p1?.runtimeHealth || providers.gemini.runtimeHealth || (providers.gemini.available ? "AVAILABLE" : providers.gemini.configured ? "CONFIGURED" : "NOT_CONFIGURED");
+      const rh = p1
+        ? p1.runtimeHealth
+        : providers.gemini.runtimeHealth || (providers.gemini.available ? "AVAILABLE" : providers.gemini.configured ? "CONFIGURED" : "NOT_CONFIGURED");
       if (isOfflineHealth(rh)) return "unavailable";
       return "waiting";
     }
     return "waiting";
   }
-  if (stage === "AI_APPLE" || stage === "AI_SECONDARY") {
+  if (isSecondaryAiStage(stage)) {
     if (ev) return ev.status;
     if (providers && (providers.operatingMode === "SINGLE_PROVIDER" || !providers.consensusEnabled)) {
       return "not_executed";
@@ -253,7 +259,9 @@ function resolveStageStatus(
     const active = sec ? sec.active : providers?.apple?.active;
     if (askingThis && active) return "processing";
     if (providers) {
-      const rh = sec?.runtimeHealth || providers.apple.runtimeHealth || (sec?.available || providers.apple.available ? "AVAILABLE" : (sec?.configured || providers.apple.configured) ? "CONFIGURED" : "NOT_CONFIGURED");
+      const rh = sec
+        ? sec.runtimeHealth
+        : providers.apple.runtimeHealth || (providers.apple.available ? "AVAILABLE" : providers.apple.configured ? "CONFIGURED" : "NOT_CONFIGURED");
       if (isOfflineHealth(rh)) return "unavailable";
       return "waiting";
     }
@@ -319,8 +327,10 @@ function NodeIcon({ stage, color, status }: { stage: NeuralCoreStage; color: str
           <path d="M -6 4.5 L 0 7.5 L 6 4.5" opacity="0.65" />
         </g>
       );
+    case "AI_PRIMARY":
     case "AI_GEMINI":
       return <path d="M 0 -6.5 C 1 -2, 2 -1, 6.5 0 C 2 1, 1 2, 0 6.5 C -1 2, -2 1, -6.5 0 C -2 -1, -1 -2, 0 -6.5 Z" {...props} />;
+    case "AI_SECONDARY":
     case "AI_APPLE":
       return (
         <g {...props}>
@@ -599,10 +609,10 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     (nodeStatuses.AI_GEMINI === "completed" || nodeStatuses.AI_APPLE === "completed");
 
   const inspectedStage = selectedStage;
-  const inspectedEvent: NeuralCoreEvent | null = inspectedStage ? activeSummary?.stages[inspectedStage] || null : null;
+  const inspectedEvent: NeuralCoreEvent | null = inspectedStage ? getStageEvent(activeSummary, inspectedStage) || null : null;
 
   const nodeSub = (stage: NeuralCoreStage): string => {
-    const ev = activeSummary?.stages[stage];
+    const ev = getStageEvent(activeSummary, stage);
     const st = nodeStatuses[stage];
     const liveElapsed = ev && st === "processing" ? fmtDurMs(Math.max(0, now - ev.timestamp)) : null;
     if (stage === "MARKET_DATA") {
@@ -615,19 +625,19 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       const reg = (ev?.metadata?.regime as string | undefined) || (mkt?.symbol === activeSym ? mkt?.state_preview?.meta?.regime : undefined);
       return reg ? String(reg).replace(/_/g, " ") : stageStatusDisplay(st);
     }
-    if (stage === "AI_GEMINI") {
+    if (isPrimaryAiStage(stage)) {
       const p1 = providers?.primary;
-      const rh = p1?.runtimeHealth || providers?.gemini?.runtimeHealth;
+      const rh = p1 ? p1.runtimeHealth : providers?.gemini?.runtimeHealth;
       if (st === "unavailable") return compactHealthLabel(rh);
       if (st === "processing") return (liveElapsed || "Running");
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
       if (rh === "AVAILABLE") return p1?.latencyMs != null ? `${Math.round(p1.latencyMs)}ms` : "Ready";
       return compactHealthLabel(rh);
     }
-    if (stage === "AI_APPLE") {
+    if (isSecondaryAiStage(stage)) {
       if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Unused";
       const sec = providers?.secondary;
-      const rh = sec?.runtimeHealth || providers?.apple?.runtimeHealth;
+      const rh = sec ? sec.runtimeHealth : providers?.apple?.runtimeHealth;
       if (st === "unavailable") return compactHealthLabel(rh);
       if (st === "processing") return (liveElapsed || "Running");
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
@@ -723,7 +733,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   let activeStageInfo: { stage: NeuralCoreStage; index: number; event: NeuralCoreEvent | null } | null = null;
   for (let i = 0; i < NODES.length; i++) {
     if (nodeStatuses[NODES[i].stage] === "processing") {
-      activeStageInfo = { stage: NODES[i].stage, index: i, event: activeSummary?.stages[NODES[i].stage] || null };
+      activeStageInfo = { stage: NODES[i].stage, index: i, event: getStageEvent(activeSummary, NODES[i].stage) || null };
       break;
     }
   }
@@ -732,7 +742,17 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const liveProgressPct = activeStageInfo
     ? Math.round(((activeStageInfo.index + 0.5) / NODES.length) * 100)
     : activeSummary
-      ? Math.round((Object.values(activeSummary.stages).filter((e) => e && e.status !== "processing" && e.status !== "waiting" && e.status !== "idle").length / NODES.length) * 100)
+      ? Math.min(
+          100,
+          Math.round(
+            (NODES.filter((n) => {
+              const e = getStageEvent(activeSummary, n.stage);
+              return e && e.status !== "processing" && e.status !== "waiting" && e.status !== "idle";
+            }).length /
+              NODES.length) *
+              100
+          )
+        )
       : 0;
 
   const visibleProviders = useMemo(() => {
@@ -778,15 +798,19 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     finalEv?.message ||
     "";
 
+  const fetchedExplainIdRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!expanded || activeTab !== "explain") return;
     if (explainDecisionId == null) {
+      fetchedExplainIdRef.current = null;
       setRawDecision(null);
       setRawDecisionErr(null);
       setRawDecisionLoading(false);
       return;
     }
-    if (rawDecision && Number(rawDecision.id) === explainDecisionId) return;
+    if (fetchedExplainIdRef.current === explainDecisionId) return;
+    fetchedExplainIdRef.current = explainDecisionId;
     let cancelled = false;
     setRawDecisionLoading(true);
     setRawDecisionErr(null);
@@ -804,7 +828,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     return () => {
       cancelled = true;
     };
-  }, [expanded, activeTab, explainDecisionId, rawDecision]);
+  }, [expanded, activeTab, explainDecisionId]);
 
   async function loadHistoryPage(cursor?: { beforeTs: number; beforeSeq: number } | null) {
     if (!activeSym) return;
@@ -857,7 +881,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   const filteredHistoryEvents = useMemo(() => {
     const q = eventQuery.trim().toLowerCase();
     return historySourceEvents.filter((ev) => {
-      if (stageFilter && ev.stage !== stageFilter) return false;
+      if (stageFilter && !stageMatches(ev.stage, stageFilter)) return false;
       if (statusFilter && ev.status !== statusFilter) return false;
       if (q) {
         const hay = (ev.message + " " + ev.stage + " " + ev.status + " " + ev.symbol + " " + (ev.provider || "") + " " + ev.decisionId).toLowerCase();
@@ -914,7 +938,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     const p95Latency = sortedLat.length ? sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))] : null;
     const stageStats = NODES.map((n) => {
       const samples = events
-        .filter((e) => e.stage === n.stage && e.durationMs != null && Number.isFinite(e.durationMs) && (e.durationMs as number) >= 0)
+        .filter((e) => stageMatches(e.stage, n.stage) && e.durationMs != null && Number.isFinite(e.durationMs) && (e.durationMs as number) >= 0)
         .map((e) => e.durationMs as number);
       const avg = samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : null;
       const max = samples.length ? Math.max(...samples) : null;
@@ -1648,7 +1672,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                   <div className="nc-trace-grid">
                     {NODES.map((n, idx) => {
                       const st = nodeStatuses[n.stage];
-                      const ev = activeSummary?.stages[n.stage] || null;
+                      const ev = getStageEvent(activeSummary, n.stage) || null;
                       const tone = statusTone(st);
                       const liveElapsed = ev && st === "processing" ? Math.max(0, now - ev.timestamp) : null;
                       const dur = ev?.durationMs != null ? ev.durationMs : liveElapsed;
@@ -1857,6 +1881,68 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           </button>
                         </div>
                       </div>
+
+                      {(explanation.signalId ||
+                        explanation.probabilityUp != null ||
+                        explanation.supportingFeatures.length > 0 ||
+                        explanation.opposingFeatures.length > 0 ||
+                        explanation.invalidationConditions.length > 0 ||
+                        explanation.rejectionReasons.length > 0) && (
+                        <div className="nc-exp-card nc-exp-notes">
+                          <h4>Signal Contract</h4>
+                          <dl className="nc-exp-dl mono">
+                            {explanation.signalId && (
+                              <div>
+                                <dt>Signal ID</dt>
+                                <dd>{explanation.signalId}</dd>
+                              </div>
+                            )}
+                            {explanation.signalLifecycle && (
+                              <div>
+                                <dt>Lifecycle</dt>
+                                <dd>{explanation.signalLifecycle}</dd>
+                              </div>
+                            )}
+                            {(explanation.probabilityUp != null ||
+                              explanation.probabilityDown != null ||
+                              explanation.probabilityNeutral != null) && (
+                              <div>
+                                <dt>P(UP / DN / NEUT)</dt>
+                                <dd>
+                                  {explanation.probabilityUp != null ? (explanation.probabilityUp * 100).toFixed(1) + "%" : "—"} /{" "}
+                                  {explanation.probabilityDown != null ? (explanation.probabilityDown * 100).toFixed(1) + "%" : "—"} /{" "}
+                                  {explanation.probabilityNeutral != null ? (explanation.probabilityNeutral * 100).toFixed(1) + "%" : "—"}
+                                </dd>
+                              </div>
+                            )}
+                            {explanation.uncertainty != null && (
+                              <div>
+                                <dt>Uncertainty</dt>
+                                <dd>{(explanation.uncertainty * 100).toFixed(1)}%</dd>
+                              </div>
+                            )}
+                          </dl>
+                          {(explanation.supportingFeatures.length > 0 ||
+                            explanation.opposingFeatures.length > 0 ||
+                            explanation.invalidationConditions.length > 0 ||
+                            explanation.rejectionReasons.length > 0) && (
+                            <div className="nc-note-list mono">
+                              {explanation.supportingFeatures.map((m, i) => (
+                                <span key={"sf" + i} className="nc-note nc-txt-teal">+ {m}</span>
+                              ))}
+                              {explanation.opposingFeatures.map((m, i) => (
+                                <span key={"of" + i} className="nc-note nc-txt-warn">- {m}</span>
+                              ))}
+                              {explanation.invalidationConditions.map((m, i) => (
+                                <span key={"ic" + i} className="nc-note muted">inv: {m}</span>
+                              ))}
+                              {explanation.rejectionReasons.map((m, i) => (
+                                <span key={"rr" + i} className="nc-note dn">rej: {m}</span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       <div className="nc-explain-grid">
                         <div className="nc-exp-card">
@@ -2155,11 +2241,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     {(() => {
                       const activeMaxDur = Math.max(
                         1,
-                        ...NODES.map((n) => activeSummary?.stages[n.stage]?.durationMs ?? 0)
+                        ...NODES.map((n) => getStageEvent(activeSummary, n.stage)?.durationMs ?? 0)
                       );
                       const statByStage = new Map(telemetry.stageStats.map((s) => [s.stage, s]));
                       return NODES.map((n) => {
-                        const ev = activeSummary?.stages[n.stage];
+                        const ev = getStageEvent(activeSummary, n.stage);
                         const dur = ev?.durationMs ?? null;
                         const stat = statByStage.get(n.stage);
                         const pct = dur != null ? Math.min(100, Math.max(4, (dur / activeMaxDur) * 100)) : 0;

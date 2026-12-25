@@ -148,10 +148,24 @@ export function attributeFundingFeesToTrades(
     });
     if (matching.length === 0) continue;
 
-    const totalNotional = matching.reduce((acc, t) => acc + Math.max(0, Number(t.notional) || 0), 0);
-    for (const t of matching) {
-      const weight =
-        totalNotional > 0 ? Math.max(0, Number(t.notional) || 0) / totalNotional : 1 / matching.length;
+    const notionalAtFunding = (t: TradeAccountingLike): number => {
+      const base = Math.max(0, Number(t.notional) || 0);
+      const refPx = Number(t.entry_price || 0);
+      if (refPx <= 0 || !Array.isArray(t.partial_closes) || t.partial_closes.length === 0) {
+        return base;
+      }
+      const laterClosedQty = t.partial_closes.reduce(
+        (acc, p) => (Number(p?.ts) > timeSec ? acc + Math.max(0, Number(p?.qty) || 0) : acc),
+        0
+      );
+      return base + laterClosedQty * refPx;
+    };
+
+    const weights = matching.map((t) => notionalAtFunding(t));
+    const totalNotional = weights.reduce((acc, w) => acc + w, 0);
+    for (let i = 0; i < matching.length; i++) {
+      const t = matching[i];
+      const weight = totalNotional > 0 ? weights[i] / totalNotional : 1 / matching.length;
       const prev = result.get(t.id) ?? 0;
       result.set(t.id, prev + amount * weight);
     }
@@ -425,6 +439,7 @@ export function computeAccountingLedger(
   let exFunding = 0;
   let manualNet = 0;
   let ledgerCount = 0;
+  let tradingLedgerCount = 0;
 
   for (const row of incomeLedger || []) {
     const timeSec = Number(row.time) > 1e12 ? Number(row.time) / 1000 : Number(row.time);
@@ -433,9 +448,16 @@ export function computeAccountingLedger(
     ledgerCount++;
     const type = normalizeIncomeType(row.income_type);
     const val = Number(row.income) || 0;
-    if (type === "REALIZED_PNL") exGross += val;
-    else if (type === "COMMISSION") exComm += Math.abs(val);
-    else if (type === "FUNDING_FEE") exFunding += val;
+    if (type === "REALIZED_PNL") {
+      exGross += val;
+      tradingLedgerCount++;
+    } else if (type === "COMMISSION") {
+      exComm += Math.abs(val);
+      tradingLedgerCount++;
+    } else if (type === "FUNDING_FEE") {
+      exFunding += val;
+      tradingLedgerCount++;
+    }
     if (row.manual && (type === "REALIZED_PNL" || type === "COMMISSION" || type === "FUNDING_FEE")) {
       manualNet += val;
     }
@@ -443,8 +465,8 @@ export function computeAccountingLedger(
 
   const exNet = exGross - exComm + exFunding;
   const accountedOpenDelta = openPartials - openComm + openFunding;
-  const accountedExNet = ledgerCount > 0 ? exNet : botNet + accountedOpenDelta + manualNet;
-  const reconciliationGap = ledgerCount > 0 ? exNet - (botNet + accountedOpenDelta + manualNet) : 0;
+  const accountedExNet = tradingLedgerCount > 0 ? exNet : botNet + accountedOpenDelta + manualNet;
+  const reconciliationGap = tradingLedgerCount > 0 ? exNet - (botNet + accountedOpenDelta + manualNet) : 0;
 
   const bySymbol = [...symMap.values()].sort(
     (a, b) => Math.abs(b.net_pnl_usdt) - Math.abs(a.net_pnl_usdt)

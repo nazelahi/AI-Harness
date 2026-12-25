@@ -255,6 +255,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 onKeyDown={(e) => {
                   if (e.key === "Backspace" && activePin.length === 0 && isClaim && claimStep === "confirm") {
                     e.preventDefault();
+                    clearClaimTimer();
                     setClaimStep("enter");
                     setPin((p) => p.slice(0, -1));
                   } else if (e.key === "Escape") {

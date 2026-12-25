@@ -495,9 +495,11 @@ export function ConfigModal({
             <RotateCcw size={13} /> Reset
           </button>
           <button className="btn ghost" type="button" onClick={() => setState({ modal: null })}>Close</button>
-          {venueBlockedByOpen && (
+          {(venueBlockedByOpen || venueBlockedByEmergency) && (
             <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--warn)" }}>
-              Close {openTrades} open trade{openTrades > 1 ? "s" : ""} before switching venue
+              {venueBlockedByOpen
+                ? `Close ${openTrades} open trade${openTrades > 1 ? "s" : ""} before switching venue`
+                : `Resolve ${unresolvedEmergencies} pending emergency failure${unresolvedEmergencies > 1 ? "s" : ""} before switching venue`}
             </span>
           )}
         </div>

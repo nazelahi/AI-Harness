@@ -249,7 +249,7 @@ export function computeCorrelationMatrix(
       ri && ri.length >= 5
         ? ri
         : fallbackBars && fallbackBars.length >= 6
-          ? fallbackBars.slice(1).map((b, idx) => (fallbackBars[idx].c > 0 ? Math.log(b.c / fallbackBars[idx].c) : 0))
+          ? fallbackBars.slice(1).map((b, idx) => (fallbackBars[idx].c > 0 && b.c > 0 ? Math.log(b.c / fallbackBars[idx].c) : 0))
           : [];
 
     const barStd = stdDev(retsForVol);
@@ -338,25 +338,30 @@ export function evaluatePortfolioRisk(
     }
   }
 
-  // Merge any live exchange positions missing from local activeMap
+  // Merge any live exchange positions missing from local activeMap (or larger than locally tracked size)
   for (const p of livePositions || []) {
     if (!p || !(p.size > 0)) continue;
     const k = `${p.symbol.toUpperCase()}:${p.side}`;
-    if (!activeMap.has(k)) {
-      const px = Number(p.mark_price || p.entry_price || 0);
-      const notional = Math.max(0, p.size * px);
-      const slPx = Number(p.stop_loss || 0);
-      const minFrac = Math.max(10, s.min_sl_bp || 40) / 10000;
-      const riskFrac =
-        slPx > 0 && px > 0
-          ? Math.max(minFrac, Math.min(0.5, Math.abs(px - slPx) / px))
-          : Math.max(10, s.max_sl_bp || s.min_sl_bp || 100) / 10000;
+    const px = Number(p.mark_price || p.entry_price || 0);
+    const liveNotional = Math.max(0, p.size * px);
+    const slPx = Number(p.stop_loss || 0);
+    const minFrac = Math.max(10, s.min_sl_bp || 40) / 10000;
+    const riskFrac =
+      slPx > 0 && px > 0
+        ? Math.max(minFrac, Math.min(0.5, Math.abs(px - slPx) / px))
+        : Math.max(10, s.max_sl_bp || s.min_sl_bp || 100) / 10000;
+    const existing = activeMap.get(k);
+    if (!existing) {
       activeMap.set(k, {
         symbol: p.symbol.toUpperCase(),
         side: p.side,
-        notional,
-        risk_usd: notional * riskFrac,
+        notional: liveNotional,
+        risk_usd: liveNotional * riskFrac,
       });
+    } else if (liveNotional > existing.notional * 1.02) {
+      const excessNotional = liveNotional - existing.notional;
+      existing.notional = liveNotional;
+      existing.risk_usd += excessNotional * riskFrac;
     }
   }
 

@@ -222,6 +222,9 @@ function normalizeMarketName(market: string): string {
   if (m === "binance" || m === "binance-testnet" || m === "binance-futures" || m === "perp" || m === "perpetual") {
     return "futures";
   }
+  if (m === "binance-spot" || m === "spot") {
+    return "spot";
+  }
   return m;
 }
 
@@ -265,8 +268,11 @@ export function classifyStrategyRegime(
         reason: `mapped from ${clean}`,
       };
     }
-    if (clean.includes("squeeze")) {
-      return { canonical: "BREAKOUT", raw: clean, reason: `mapped from compression regime ${clean}` };
+    if (clean.includes("squeeze") || clean.includes("breakout")) {
+      return { canonical: "BREAKOUT", raw: clean, reason: `mapped from breakout/compression regime ${clean}` };
+    }
+    if (clean.includes("reversal")) {
+      return { canonical: "REVERSAL", raw: clean, reason: `mapped from reversal regime ${clean}` };
     }
     if (clean.includes("chop_turbulent") || clean.includes("extreme_vol") || clean.includes("high_vol")) {
       return { canonical: "HIGH_VOLATILITY", raw: clean, reason: `mapped from elevated volatility regime ${clean}` };
@@ -294,6 +300,12 @@ export function classifyStrategyRegime(
   const er = Number(regime.efficiency_ratio ?? 0);
   const comp = Number(regime.compression_ratio ?? 1);
 
+  if (trendState === "breakout") {
+    return { canonical: "BREAKOUT", raw: regime.regime, reason: `breakout expansion (${regime.regime})` };
+  }
+  if (trendState === "reversal") {
+    return { canonical: "REVERSAL", raw: regime.regime, reason: `exhaustion reversal (${regime.regime})` };
+  }
   if (trendState === "squeeze" && comp < 0.78) {
     return { canonical: "BREAKOUT", raw: regime.regime, reason: `compression squeeze (${comp.toFixed(2)}x)` };
   }
@@ -448,11 +460,15 @@ function checkDataFreshness(
   const reasons: string[] = [];
   const fresh = marketState?.derivatives?.freshness;
   if (!fresh) return { ok: true, reasons };
-  if (typeof fresh.ticker_age_s === "number" && fresh.ticker_age_s > maxDataAgeS) {
-    reasons.push(`stale ticker data (${fresh.ticker_age_s}s > ${maxDataAgeS}s)`);
+  if (typeof fresh.ticker_age_s === "number") {
+    if (!Number.isFinite(fresh.ticker_age_s) || fresh.ticker_age_s > maxDataAgeS) {
+      reasons.push(`stale ticker data (${fresh.ticker_age_s}s > ${maxDataAgeS}s)`);
+    }
   }
-  if (typeof fresh.book_age_s === "number" && fresh.book_age_s > maxDataAgeS) {
-    reasons.push(`stale order-book data (${fresh.book_age_s}s > ${maxDataAgeS}s)`);
+  if (typeof fresh.book_age_s === "number") {
+    if (!Number.isFinite(fresh.book_age_s) || fresh.book_age_s > maxDataAgeS) {
+      reasons.push(`stale order-book data (${fresh.book_age_s}s > ${maxDataAgeS}s)`);
+    }
   }
   return { ok: reasons.length === 0, reasons };
 }

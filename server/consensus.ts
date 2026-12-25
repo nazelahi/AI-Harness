@@ -86,6 +86,7 @@ export interface ProviderOutcomeObservation {
   responded: boolean;
   ts?: number; // unix ms or sec; sorted chronologically when present
   marketRegime?: string | null;
+  horizonMin?: number | null;
 }
 
 export interface ProviderRegimeReliability {
@@ -107,6 +108,10 @@ export interface ProviderReliabilityStats {
   brierScore: number | null;
   logLoss: number | null;
   calibrationError: number | null;
+  precision?: number | null;
+  recall?: number | null;
+  falsePositiveRate?: number | null;
+  falseNegativeRate?: number | null;
   longSampleSize: number;
   shortSampleSize: number;
   longWinRate: number | null;
@@ -115,6 +120,7 @@ export interface ProviderReliabilityStats {
   calibrated: boolean;
   calibrationVersion: string;
   regimeStats: Record<string, ProviderRegimeReliability>;
+  horizonStats?: Record<string, ProviderRegimeReliability>;
   weight: number;
 }
 
@@ -127,6 +133,9 @@ export interface ConsensusPolicy {
   slBp: number;
   tpBp: number;
   costs: ReturnType<typeof computeCosts>;
+  /** Directional cost models (fixes asymmetric unsigned funding penalty in consensus). */
+  costsLong?: ReturnType<typeof computeCosts>;
+  costsShort?: ReturnType<typeof computeCosts>;
   // Phase 2 strict validation & mode controls (optional for backwards compatibility)
   operatingMode?: ConsensusOperatingMode;
   expectedSnapshotId?: string;
@@ -143,12 +152,14 @@ export interface ConsensusPolicy {
   requireProviderMetadata?: boolean;
   /** Phase 3.1: Explicitly approved provider IDs (used in ADAPTIVE_PROVIDER mode). */
   approvedProviders?: readonly string[];
-  /** Phase 3.1: Minimum healthy providers required (default 2 in DUAL_PROVIDER_REQUIRED, user-configured 1..2 in ADAPTIVE_PROVIDER). */
+  /** Phase 3.1: Minimum healthy providers required (default 2 in DUAL_PROVIDER_REQUIRED, user-configured 1..approved pool size in ADAPTIVE_PROVIDER). */
   minProviders?: number;
   /** Phase 3.1: Explicit operator confirmation required before weakening live trading to single-provider authorization. */
   allowSingleProviderLive?: boolean;
   /** Phase 2.1: Required provider identities for genuine dual consensus (defaults to ["gemini", "apple"]). */
   requiredProviders?: readonly string[];
+  /** Full adaptive selection audit log entries captured before inference (standby, exclusions, promotions). */
+  preSelectionLog?: ProviderSelectionRecord[];
 }
 
 export interface ProviderSelectionRecord {
@@ -157,6 +168,160 @@ export interface ProviderSelectionRecord {
   role: "primary" | "secondary" | "fallback";
   selected: boolean;
   reason: string;
+}
+
+export interface AdaptiveCandidateInput {
+  providerId: string;
+  modelId?: string | null;
+  configured: boolean;
+  healthState: string;
+  latencyMs?: number | null;
+  calibrated?: boolean;
+  sampleSize?: number;
+  unavailableReason?: string | null;
+}
+
+export interface AdaptiveSelectionResult {
+  selected: string[];
+  standby: string[];
+  excluded: string[];
+  roles: Record<string, "primary" | "secondary" | "fallback">;
+  selectionLog: ProviderSelectionRecord[];
+}
+
+function adaptiveHealthTier(state: string): number {
+  switch (String(state || "").toUpperCase()) {
+    case "AVAILABLE":
+      return 3;
+    case "CONFIGURED":
+    case "DEGRADED":
+    case "NOT_VERIFIED":
+    case "INITIALIZING":
+      return 2;
+    case "TIMEOUT":
+    case "UNAVAILABLE":
+    case "ERROR":
+      return 1;
+    case "PERMISSION_DENIED":
+    case "NOT_CONFIGURED":
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Deterministically select and rank adaptive providers strictly inside the approved allowlist.
+ * Ranks by: health tier > calibration > preferred primary/secondary > latency > stable id order.
+ */
+export function selectAdaptiveProviderCandidates(params: {
+  approvedProviders: readonly string[];
+  preferredPrimary?: string | null;
+  preferredSecondary?: string | null;
+  candidates: readonly AdaptiveCandidateInput[];
+  targetCount?: number;
+}): AdaptiveSelectionResult {
+  const approvedSet = new Set(params.approvedProviders.map((p) => p.trim().toLowerCase()).filter(Boolean));
+  const prefPrimary = params.preferredPrimary ? params.preferredPrimary.trim().toLowerCase() : null;
+  const prefSecondary = params.preferredSecondary ? params.preferredSecondary.trim().toLowerCase() : null;
+  const targetCount = Math.max(1, Math.min(4, Math.trunc(params.targetCount ?? 2)));
+
+  const seen = new Set<string>();
+  const eligible: Array<AdaptiveCandidateInput & { id: string; tier: number; calRank: number; prefRank: number; latRank: number }> = [];
+  const excluded: string[] = [];
+  const selectionLog: ProviderSelectionRecord[] = [];
+
+  for (const c of params.candidates) {
+    const id = String(c.providerId || "").trim().toLowerCase();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (!approvedSet.has(id)) {
+      excluded.push(id);
+      selectionLog.push({
+        provider: id,
+        model: c.modelId ?? null,
+        role: "fallback",
+        selected: false,
+        reason: "excluded: not in approved_providers allowlist",
+      });
+      continue;
+    }
+    const normHealth = String(c.healthState || "").toUpperCase();
+    if (!c.configured) {
+      excluded.push(id);
+      selectionLog.push({
+        provider: id,
+        model: c.modelId ?? null,
+        role: id === prefPrimary ? "primary" : id === prefSecondary ? "secondary" : "fallback",
+        selected: false,
+        reason: c.unavailableReason || "excluded: provider not configured",
+      });
+      continue;
+    }
+    if (normHealth === "PERMISSION_DENIED") {
+      excluded.push(id);
+      selectionLog.push({
+        provider: id,
+        model: c.modelId ?? null,
+        role: id === prefPrimary ? "primary" : id === prefSecondary ? "secondary" : "fallback",
+        selected: false,
+        reason: c.unavailableReason || "excluded: PERMISSION_DENIED",
+      });
+      continue;
+    }
+    const tier = adaptiveHealthTier(normHealth);
+    const calRank = c.calibrated ? 1 : 0;
+    const prefRank = id === prefPrimary ? 2 : id === prefSecondary ? 1 : 0;
+    const latRank = c.latencyMs != null && Number.isFinite(c.latencyMs) && c.latencyMs >= 0 ? c.latencyMs : Number.POSITIVE_INFINITY;
+    eligible.push({ ...c, id, tier, calRank, prefRank, latRank });
+  }
+
+  eligible.sort((a, b) => {
+    if (b.tier !== a.tier) return b.tier - a.tier;
+    if (b.calRank !== a.calRank) return b.calRank - a.calRank;
+    if (b.prefRank !== a.prefRank) return b.prefRank - a.prefRank;
+    if (a.latRank !== b.latRank) return a.latRank - b.latRank;
+    return a.id.localeCompare(b.id);
+  });
+
+  const selected: string[] = [];
+  const standby: string[] = [];
+  const roles: Record<string, "primary" | "secondary" | "fallback"> = {};
+
+  for (let i = 0; i < eligible.length; i += 1) {
+    const e = eligible[i];
+    const role: "primary" | "secondary" | "fallback" =
+      i === 0 ? "primary" : i === 1 ? "secondary" : "fallback";
+    roles[e.id] = role;
+    const detail = [
+      `health=${e.healthState || "UNKNOWN"}`,
+      e.calibrated ? `cal=yes(n=${e.sampleSize ?? 0})` : "cal=no",
+      e.latencyMs != null && Number.isFinite(e.latencyMs) ? `lat=${Math.round(e.latencyMs)}ms` : null,
+      e.id === prefPrimary ? "preferred=primary" : e.id === prefSecondary ? "preferred=secondary" : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    if (i < targetCount) {
+      selected.push(e.id);
+      selectionLog.push({
+        provider: e.id,
+        model: e.modelId ?? null,
+        role,
+        selected: true,
+        reason: `adaptive selected (${role}; ${detail})`,
+      });
+    } else {
+      standby.push(e.id);
+      selectionLog.push({
+        provider: e.id,
+        model: e.modelId ?? null,
+        role: "fallback",
+        selected: false,
+        reason: `adaptive standby (${detail})`,
+      });
+    }
+  }
+
+  return { selected, standby, excluded, roles, selectionLog };
 }
 
 export interface ConsensusProviderSummary {
@@ -219,6 +384,7 @@ export interface ConsensusResult {
   maxEvDisagreementR: number;
   providerIdentityValid: boolean;
   providerIdentityErrors: string[];
+  providerIndependence?: { independent: boolean; sharedModels: string[]; warning: string | null };
   calibrationRequiredForLive: boolean;
   coherenceComparison: Record<string, number | null>;
   blendedParsed: Record<string, ParsedAnswer> | null;
@@ -373,6 +539,34 @@ export function computeProviderReliability(
       }
     }
 
+    // Out-of-sample per-horizon reliability breakdown (never mixes different prediction horizons)
+    const horizonGroups = new Map<string, ProviderOutcomeObservation[]>();
+    for (const r of respondedRows) {
+      if (r.horizonMin == null || !Number.isFinite(r.horizonMin)) continue;
+      const hKey = `${Math.round(r.horizonMin)}m`;
+      const arr = horizonGroups.get(hKey) || [];
+      arr.push(r);
+      horizonGroups.set(hKey, arr);
+    }
+    const horizonStats: Record<string, ProviderRegimeReliability> = {};
+    for (const [hk, hRows] of horizonGroups.entries()) {
+      if (hRows.length < regimeMin) {
+        horizonStats[hk] = { sampleSize: hRows.length, brierScore: null, logLoss: null, directionAccuracy: null };
+      } else {
+        const hp = hRows.map((x) => Math.max(0, Math.min(1, x.predictedPUp)));
+        const ha = hRows.map((x) => x.actualUp);
+        const hBrier = hp.reduce((acc, p, i) => acc + Math.pow(p - ha[i], 2), 0) / hRows.length;
+        const hNonTie = hRows.filter((x) => Math.abs(x.predictedPUp - 0.5) >= 1e-6);
+        const hDir = hNonTie.filter((x) => (x.predictedPUp > 0.5 ? 1 : 0) === x.actualUp).length;
+        horizonStats[hk] = {
+          sampleSize: hRows.length,
+          brierScore: r4(hBrier),
+          logLoss: computeLogLoss(hp, ha),
+          directionAccuracy: hNonTie.length ? r4(hDir / hNonTie.length) : null,
+        };
+      }
+    }
+
     if (sampleSize < minSampleSize) {
       out[calKey] = {
         provider: calKey,
@@ -386,6 +580,10 @@ export function computeProviderReliability(
         brierScore: null,
         logLoss: null,
         calibrationError: null,
+        precision: null,
+        recall: null,
+        falsePositiveRate: null,
+        falseNegativeRate: null,
         longSampleSize: respondedRows.filter((r) => r.predictedSide === "long" && r.sideWon != null).length,
         shortSampleSize: respondedRows.filter((r) => r.predictedSide === "short" && r.sideWon != null).length,
         longWinRate: null,
@@ -394,6 +592,7 @@ export function computeProviderReliability(
         calibrated: false,
         calibrationVersion: "uncalibrated",
         regimeStats,
+        horizonStats,
         weight: 1.0,
       };
       continue;
@@ -403,7 +602,17 @@ export function computeProviderReliability(
     const actuals = respondedRows.map((r) => r.actualUp);
     const brier = preds.reduce((acc, p, i) => acc + Math.pow(p - actuals[i], 2), 0) / sampleSize;
     const logLoss = computeLogLoss(preds, actuals);
-    const dirHits = respondedRows.filter((r) => (r.predictedPUp >= 0.5 ? 1 : 0) === r.actualUp).length;
+    // Symmetric tie handling: exact 0.5 predictions are neither forced UP nor DOWN
+    const nonTieRows = respondedRows.filter((r) => Math.abs(r.predictedPUp - 0.5) >= 1e-6);
+    const dirHits = nonTieRows.filter((r) => (r.predictedPUp > 0.5 ? 1 : 0) === r.actualUp).length;
+    let tp = 0, fp = 0, fn = 0, tn = 0;
+    for (const r of nonTieRows) {
+      const predUp = r.predictedPUp > 0.5;
+      if (predUp && r.actualUp === 1) tp++;
+      else if (predUp && r.actualUp === 0) fp++;
+      else if (!predUp && r.actualUp === 1) fn++;
+      else tn++;
+    }
     const longRows = respondedRows.filter((r) => r.predictedSide === "long" && r.sideWon != null);
     const shortRows = respondedRows.filter((r) => r.predictedSide === "short" && r.sideWon != null);
 
@@ -418,10 +627,14 @@ export function computeProviderReliability(
       sampleSize,
       totalAttempts,
       coverage,
-      directionAccuracy: r4(dirHits / sampleSize),
+      directionAccuracy: nonTieRows.length ? r4(dirHits / nonTieRows.length) : null,
       brierScore: r4(brier),
       logLoss,
       calibrationError: computeEce(preds, actuals),
+      precision: tp + fp > 0 ? r4(tp / (tp + fp)) : null,
+      recall: tp + fn > 0 ? r4(tp / (tp + fn)) : null,
+      falsePositiveRate: fp + tn > 0 ? r4(fp / (fp + tn)) : null,
+      falseNegativeRate: fn + tp > 0 ? r4(fn / (fn + tp)) : null,
       longSampleSize: longRows.length,
       shortSampleSize: shortRows.length,
       longWinRate: longRows.length ? r4(longRows.reduce((a, r) => a + (r.sideWon || 0), 0) / longRows.length) : null,
@@ -430,6 +643,7 @@ export function computeProviderReliability(
       calibrated: true,
       calibrationVersion: modelId ? `emp-brier-v1-${modelId}-n${sampleSize}` : `emp-brier-v1-n${sampleSize}`,
       regimeStats,
+      horizonStats,
       weight,
     };
   }
@@ -571,6 +785,7 @@ export function evaluateConsensus(
   const approvedSet = policy.approvedProviders
     ? new Set(policy.approvedProviders.map((p) => p.trim().toLowerCase()).filter(Boolean))
     : null;
+  const maxAdaptivePool = Math.max(2, Math.min(4, approvedSet?.size || requiredProviders.length || 2));
   const minProviders =
     canonicalMode === "SINGLE_PROVIDER"
       ? 1
@@ -579,7 +794,7 @@ export function evaluateConsensus(
         : Math.max(
             1,
             Math.min(
-              2,
+              maxAdaptivePool,
               policy.minProviders ?? (policy.fallbackPolicy === "require_dual_consensus" ? 2 : 1)
             )
           );
@@ -627,7 +842,7 @@ export function evaluateConsensus(
   );
   const providerIdentityValid = providerIdentityErrors.length === 0;
 
-  const selectionLog: ProviderSelectionRecord[] = [];
+  const selectionLog: ProviderSelectionRecord[] = policy.preSelectionLog ? [...policy.preSelectionLog] : [];
   const evaluated: ValidatedProviderForecast[] = rawForecasts.map((rf, idx) => {
     const normProv = typeof rf.provider === "string" ? rf.provider.trim().toLowerCase() : "";
     const rel = normProv ? lookupProviderReliability(reliability, normProv, rf.model) : undefined;
@@ -742,8 +957,10 @@ export function evaluateConsensus(
 
     const lb = rf.parsed.long_bracket?.probs;
     const sb = rf.parsed.short_bracket?.probs;
-    const evLongRaw = lb ? bracketEv(lb, policy.slBp, policy.tpBp, policy.costs) : null;
-    const evShortRaw = sb ? bracketEv(sb, policy.slBp, policy.tpBp, policy.costs) : null;
+    const costsLong = policy.costsLong ?? policy.costs;
+    const costsShort = policy.costsShort ?? policy.costs;
+    const evLongRaw = lb ? bracketEv(lb, policy.slBp, policy.tpBp, costsLong) : null;
+    const evShortRaw = sb ? bracketEv(sb, policy.slBp, policy.tpBp, costsShort) : null;
     const evLong = evLongRaw != null && Number.isFinite(evLongRaw) ? evLongRaw : null;
     const evShort = evShortRaw != null && Number.isFinite(evShortRaw) ? evShortRaw : null;
     if (evLong == null) rejectionReasons.push("missing long expected value");
@@ -1000,7 +1217,7 @@ export function evaluateConsensus(
       reasons.push(`DUAL_PROVIDER_REQUIRED fail-closed: only 1 valid provider (${only.provider}); ${fallbackReason}`);
     } else {
       // ADAPTIVE_PROVIDER / legacy SINGLE_PROVIDER_FALLBACK
-      fallbackReason = `secondary unavailable (${unavailableOrFailed.map((x) => `${x.provider}=${x.status}`).join(", ") || "not configured"})`;
+      fallbackReason = `other approved providers unavailable (${unavailableOrFailed.map((x) => `${x.provider}=${x.status}`).join(", ") || "none configured"})`;
       reasons.push(`adaptive single-provider selection (${only.provider}); ${fallbackReason}`);
       if (usable.length < minProviders) {
         status = "INSUFFICIENT_DATA";
@@ -1138,11 +1355,13 @@ export function evaluateConsensus(
     : r4(Math.max(evDisagreementLongR, evDisagreementShortR));
 
   const blendedParsed = blendParsedForecasts(usable, weightsUsed);
+  const costsLong = policy.costsLong ?? policy.costs;
+  const costsShort = policy.costsShort ?? policy.costs;
   const blendEvL = blendedParsed.long_bracket?.probs
-    ? bracketEv(blendedParsed.long_bracket.probs, policy.slBp, policy.tpBp, policy.costs)
+    ? bracketEv(blendedParsed.long_bracket.probs, policy.slBp, policy.tpBp, costsLong)
     : null;
   const blendEvS = blendedParsed.short_bracket?.probs
-    ? bracketEv(blendedParsed.short_bracket.probs, policy.slBp, policy.tpBp, policy.costs)
+    ? bracketEv(blendedParsed.short_bracket.probs, policy.slBp, policy.tpBp, costsShort)
     : null;
   const consensusDirection: "long" | "short" | "flat" =
     blendEvL != null && blendEvS != null
@@ -1195,7 +1414,7 @@ export function evaluateConsensus(
   } else if (hasMixedFlat) {
     if (status !== "PROVIDER_FAILURE") status = "PARTIAL_AGREEMENT";
     authorized = false;
-    allowPaperOnly = true;
+    if (status !== "PROVIDER_FAILURE") allowPaperOnly = true;
     if (integrityImpact !== "invalid") integrityImpact = "restricted";
     reasons.push(`partial direction agreement (${usable.map((u) => `${u.provider}=${u.direction}`).join(", ")})`);
   }
@@ -1203,14 +1422,14 @@ export function evaluateConsensus(
   if (probabilityDisagreement == null) {
     if (status === "AGREEMENT") status = "INSUFFICIENT_DATA";
     authorized = false;
-    allowPaperOnly = true;
-    if (integrityImpact !== "invalid") integrityImpact = "restricted";
+    if (status !== "PROVIDER_FAILURE" && !allFlat) allowPaperOnly = true;
+    if (integrityImpact !== "invalid" && !allFlat) integrityImpact = "restricted";
     reasons.push("missing probability values required to compute probability disagreement");
   } else if (probabilityDisagreement > policy.maxProbDisagreement) {
     if (status === "AGREEMENT") status = "PARTIAL_AGREEMENT";
     authorized = false;
-    allowPaperOnly = true;
-    if (integrityImpact !== "invalid") integrityImpact = "restricted";
+    if (status !== "PROVIDER_FAILURE" && !allFlat) allowPaperOnly = true;
+    if (integrityImpact !== "invalid" && !allFlat) integrityImpact = "restricted";
     reasons.push(`probability disagreement ${probabilityDisagreement.toFixed(4)} > max ${policy.maxProbDisagreement}`);
   }
 
@@ -1218,14 +1437,14 @@ export function evaluateConsensus(
   if (missingEv || evDisagreementR == null) {
     if (status === "AGREEMENT") status = "INSUFFICIENT_DATA";
     authorized = false;
-    allowPaperOnly = true;
-    if (integrityImpact !== "invalid") integrityImpact = "restricted";
+    if (status !== "PROVIDER_FAILURE" && !allFlat) allowPaperOnly = true;
+    if (integrityImpact !== "invalid" && !allFlat) integrityImpact = "restricted";
     reasons.push("missing expected value(s) required to compute EV disagreement (never treated as zero)");
   } else if (evDisagreementR > policy.maxEvDisagreementR) {
     if (status === "AGREEMENT") status = "PARTIAL_AGREEMENT";
     authorized = false;
-    allowPaperOnly = true;
-    if (integrityImpact !== "invalid") integrityImpact = "restricted";
+    if (status !== "PROVIDER_FAILURE" && !allFlat) allowPaperOnly = true;
+    if (integrityImpact !== "invalid" && !allFlat) integrityImpact = "restricted";
     const sideDetail = `L=${evDisagreementLongR!.toFixed(4)}R, S=${evDisagreementShortR!.toFixed(4)}R`;
     reasons.push(`EV disagreement ${evDisagreementR.toFixed(4)}R (${sideDetail}) > max ${policy.maxEvDisagreementR}R`);
   }
@@ -1240,8 +1459,8 @@ export function evaluateConsensus(
       .map((u) => (u.model ? `${u.provider}/${u.model}` : u.provider));
     if (policy.isLiveVenue && calibrationRequiredForLive) {
       authorized = false;
-      allowPaperOnly = true;
-      if (integrityImpact !== "invalid") integrityImpact = "restricted";
+      if (status !== "PROVIDER_FAILURE" && !allFlat) allowPaperOnly = true;
+      if (integrityImpact !== "invalid" && !allFlat) integrityImpact = "restricted";
       reasons.push(
         `live entry blocked: insufficient calibration for ${uncalList.join(", ")} (min ${policy.minSampleForWeighting} samples required)`
       );
@@ -1284,6 +1503,30 @@ export function evaluateConsensus(
       ? r4(Math.max(blendedPUp, 1 - blendedPUp))
       : null;
 
+  // Check provider model independence (warn when two providers report the exact same underlying model)
+  const modelCounts = new Map<string, string[]>();
+  for (const u of usable) {
+    const m = typeof u.model === "string" ? u.model.trim().toLowerCase() : "";
+    if (!m || m === "unknown" || m === "override") continue;
+    const list = modelCounts.get(m) || [];
+    list.push(u.provider);
+    modelCounts.set(m, list);
+  }
+  const sharedModels = Array.from(modelCounts.entries())
+    .filter(([, provs]) => provs.length >= 2)
+    .map(([m, provs]) => `${m} (${provs.join(", ")})`);
+  const providerIndependence = {
+    independent: sharedModels.length === 0,
+    sharedModels,
+    warning:
+      sharedModels.length > 0
+        ? `shared underlying model across providers reduces independence: ${sharedModels.join("; ")}`
+        : null,
+  };
+  if (providerIndependence.warning) {
+    reasons.push(providerIndependence.warning);
+  }
+
   return {
     mode: completenessOk ? "dual_consensus" : "no_valid_forecast",
     operatingMode,
@@ -1324,6 +1567,7 @@ export function evaluateConsensus(
     maxEvDisagreementR: policy.maxEvDisagreementR,
     providerIdentityValid,
     providerIdentityErrors,
+    providerIndependence,
     calibrationRequiredForLive,
     coherenceComparison,
     blendedParsed: completenessOk ? blendedParsed : null,

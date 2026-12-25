@@ -27,6 +27,7 @@ import {
   resolveStrategyConfigVersion,
 } from "../server/strategySelector.ts";
 import type { RegimeDetectionResult } from "../server/regime.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-sri-"));
@@ -591,31 +592,32 @@ test("Engine.executeSignal: fails closed on missing/rejected/EXPERIMENTAL strate
       },
     } as any;
 
-    const mkLiveDec = (id: number, decisionJson: Record<string, any>) => ({
-      id,
-      run_id: 1,
-      ts: Date.now() / 1000,
-      symbol: "BTCUSDT",
-      decision_tf: "5",
-      model_provider: "gemini",
-      action: "long" as const,
-      price: 50000,
-      sl_bp: 50,
-      tp_bp: 100,
-      horizon_min: 15,
-      latency_ms: 40,
-      error_kind: null,
-      error_msg: null,
-      issues_json: [],
-      parsed_json: null,
-      decision_json: { ev_long_r: 0.25, ...decisionJson },
-      state_json: null,
-      label_json: null,
-      attempts: 1,
-      probe: null,
-      probe_of: null,
-      qset_version: "perp-v2",
-    });
+    const mkLiveDec = (id: number, decisionJson: Record<string, any>) =>
+      withApprovedTestSignalContract(eng, {
+        id,
+        run_id: 1,
+        ts: Date.now() / 1000,
+        symbol: "BTCUSDT",
+        decision_tf: "5",
+        model_provider: "gemini",
+        action: "long" as const,
+        price: 50000,
+        sl_bp: 50,
+        tp_bp: 100,
+        horizon_min: 15,
+        latency_ms: 40,
+        error_kind: null,
+        error_msg: null,
+        issues_json: [],
+        parsed_json: null,
+        decision_json: { ev_long_r: 0.25, ...decisionJson },
+        state_json: null,
+        label_json: null,
+        attempts: 1,
+        probe: null,
+        probe_of: null,
+        qset_version: "perp-v2",
+      });
 
     // 1. NO_ELIGIBLE_STRATEGY rejected
     await (eng as any).executeSignal(mkLiveDec(1, { strategy_id: null, strategy_selection_status: "NO_ELIGIBLE_STRATEGY" }));
@@ -897,41 +899,42 @@ test("Phase 1.1 Execution version safety: rejects version/config drift, deleted,
       cancelAll: async () => ({ cancelledSymbols: [] }),
     } as any;
 
-    const mkDec = (id: number, action: "long" | "short", decisionJson: Record<string, any>) => ({
-      id,
-      run_id: 1,
-      ts: Date.now() / 1000,
-      symbol: "BTCUSDT",
-      decision_tf: "5",
-      model_provider: "gemini",
-      action,
-      price: 50000,
-      sl_bp: 50,
-      tp_bp: 100,
-      horizon_min: 15,
-      latency_ms: 40,
-      error_kind: null,
-      error_msg: null,
-      issues_json: [],
-      parsed_json: null,
-      decision_json: {
-        ev_long_r: action === "long" ? 0.25 : -0.1,
-        ev_short_r: action === "short" ? 0.25 : -0.1,
-        strategy_id: "trend-momentum-v1",
-        strategy_version: "1.0.0",
-        strategy_config_version: "1.0.0",
-        strategy_directional_preference: action === "long" ? "LONG" : "SHORT",
-        strategy_selection_status: "SELECTED",
-        strategy_selection_ts: Date.now(),
-        ...decisionJson,
-      },
-      state_json: null,
-      label_json: null,
-      attempts: 1,
-      probe: null,
-      probe_of: null,
-      qset_version: "perp-v2",
-    });
+    const mkDec = (id: number, action: "long" | "short", decisionJson: Record<string, any>) =>
+      withApprovedTestSignalContract(eng, {
+        id,
+        run_id: 1,
+        ts: Date.now() / 1000,
+        symbol: "BTCUSDT",
+        decision_tf: "5",
+        model_provider: "gemini",
+        action,
+        price: 50000,
+        sl_bp: 50,
+        tp_bp: 100,
+        horizon_min: 15,
+        latency_ms: 40,
+        error_kind: null,
+        error_msg: null,
+        issues_json: [],
+        parsed_json: null,
+        decision_json: {
+          ev_long_r: action === "long" ? 0.25 : -0.1,
+          ev_short_r: action === "short" ? 0.25 : -0.1,
+          strategy_id: "trend-momentum-v1",
+          strategy_version: "1.0.0",
+          strategy_config_version: "1.0.0",
+          strategy_directional_preference: action === "long" ? "LONG" : "SHORT",
+          strategy_selection_status: "SELECTED",
+          strategy_selection_ts: Date.now(),
+          ...decisionJson,
+        },
+        state_json: null,
+        label_json: null,
+        attempts: 1,
+        probe: null,
+        probe_of: null,
+        qset_version: "perp-v2",
+      });
 
     // 1. Direction mismatch at execution (LONG strategy + short action) -> blocked
     await (eng as any).executeSignal(mkDec(10, "short", { strategy_directional_preference: "LONG" }));

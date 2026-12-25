@@ -19,8 +19,8 @@ export function Tip() {
         el.appendChild(document.createTextNode(line));
       }
       const w = el.offsetWidth, h = el.offsetHeight;
-      el.style.left = Math.min(e.clientX + 14, innerWidth - w - 6) + "px";
-      el.style.top = Math.min(e.clientY + 14, innerHeight - h - 30) + "px";
+      el.style.left = Math.max(0, Math.min(e.clientX + 14, innerWidth - w - 6)) + "px";
+      el.style.top = Math.max(0, Math.min(e.clientY + 14, innerHeight - h - 30)) + "px";
     };
     document.addEventListener("mousemove", move);
     return () => document.removeEventListener("mousemove", move);

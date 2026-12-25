@@ -296,17 +296,19 @@ function TfModal({ tf }: { tf: string }) {
     <Dialog className="keys">
       <div className="ph"><PhIcon code="TF" />Switch trading timeframe</div>
       <div style={{ margin: "8px 10px" }}>
-        <div className="tfgrid">
-          <Row k="" a={"Now: " + cur.label.toLowerCase()} b={"New: " + nxt.label.toLowerCase()} />
-          <Row k="Model asked" a={`every ${cur.label} close`} b={`every ${nxt.label} close`} />
-          <Row k="Max hold / time-stop" a={hrs(cur.horizon_minutes)} b={hrs(nxt.horizon_minutes)} />
-          <Row
-            k="Stop sized from"
-            a={st.bracket_mode === "atr" ? `${cur.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${cur.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
-            b={st.bracket_mode === "atr" ? `${nxt.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${nxt.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
-          />
-          <Row k="Model requests / hour" a={`~${cur.required_rph}`} b={`~${nxt.required_rph}`} />
-          <Row k="Input tokens / hour" a={tok(cur.required_rph)} b={tok(nxt.required_rph)} />
+        <div className="table-scroll">
+          <div className="tfgrid">
+            <Row k="" a={"Now: " + cur.label.toLowerCase()} b={"New: " + nxt.label.toLowerCase()} />
+            <Row k="Model asked" a={`every ${cur.label} close`} b={`every ${nxt.label} close`} />
+            <Row k="Max hold / time-stop" a={hrs(cur.horizon_minutes)} b={hrs(nxt.horizon_minutes)} />
+            <Row
+              k="Stop sized from"
+              a={st.bracket_mode === "atr" ? `${cur.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${cur.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
+              b={st.bracket_mode === "atr" ? `${nxt.atr_tf}m ATR × ${st.sl_atr} (≥ ${st.min_sl_bp}bp)` : `${nxt.label} vol × ${st.sl_sigma ?? 1}σ (≥ ${st.min_sl_bp_vol ?? st.min_sl_bp}bp)`}
+            />
+            <Row k="Model requests / hour" a={`~${cur.required_rph}`} b={`~${nxt.required_rph}`} />
+            <Row k="Input tokens / hour" a={tok(cur.required_rph)} b={tok(nxt.required_rph)} />
+          </div>
         </div>
         <p className="muted" style={{ margin: "8px 0 0" }}>Takes effect at the next {nxt.label} bar close. Open positions keep their original time-stop. Every decision is stamped with its timeframe, so EVAL can compare them separately. Saved to settings.</p>
         {over && <div className="warnbox"><b className="amb">Budget.</b> {nxt.label} needs ~{nxt.required_rph} requests/hour but the cap is {budget}. With the current cap, about {Math.round(100 * (1 - budget / nxt.required_rph))}% of bars would be skipped.</div>}
@@ -323,19 +325,25 @@ function TfModal({ tf }: { tf: string }) {
 }
 
 type Msg = { ok: boolean; text: string } | null;
+let restartWaitTimer: ReturnType<typeof setTimeout> | null = null;
 /** If the engine actually restarted externally, wait for /api/overview before reloading. */
 function waitForRestart(onFail: (m: string) => void) {
+  if (restartWaitTimer) {
+    clearTimeout(restartWaitTimer);
+    restartWaitTimer = null;
+  }
   const t0 = Date.now();
   const wait = async () => {
+    restartWaitTimer = null;
     try {
       await api("/api/overview");
       location.reload();
     } catch {
-      if (Date.now() - t0 < 90_000) setTimeout(wait, 1500);
+      if (Date.now() - t0 < 90_000) restartWaitTimer = setTimeout(wait, 1500);
       else onFail("service did not come back within 90 s");
     }
   };
-  setTimeout(wait, 4000);
+  restartWaitTimer = setTimeout(wait, 4000);
 }
 
 async function refreshAllViews() {

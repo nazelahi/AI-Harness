@@ -63,7 +63,8 @@ export function questionIdsFromIssues(issues: string[], required: string[] = [])
     if (missingMatch) id = missingMatch[1].trim();
     else if (s.includes(":")) id = s.split(":")[0].trim();
     if (!id) continue;
-    if (required.length === 0 || required.includes(id)) ids.add(id);
+    const baseId = id.includes(".") ? id.split(".")[0].trim() : id;
+    if (required.length === 0 || required.includes(baseId)) ids.add(baseId);
   }
   return [...ids];
 }
@@ -179,6 +180,18 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
       if (typeof blk.di_plus_minus_di === "number") blk.di_plus_minus_di = neg(blk.di_plus_minus_di);
       if (typeof blk.chg_5_bars_pct === "number") blk.chg_5_bars_pct = neg(blk.chg_5_bars_pct);
       if (typeof blk.chg_20_bars_pct === "number") blk.chg_20_bars_pct = neg(blk.chg_20_bars_pct);
+      if (typeof blk.roc_10_pct === "number") blk.roc_10_pct = neg(blk.roc_10_pct);
+      if (typeof blk.macd_pct === "number") blk.macd_pct = neg(blk.macd_pct);
+      if (typeof blk.macd_signal_pct === "number") blk.macd_signal_pct = neg(blk.macd_signal_pct);
+      if (typeof blk.macd_hist_pct === "number") blk.macd_hist_pct = neg(blk.macd_hist_pct);
+      if (typeof blk.macd_hist === "number") blk.macd_hist = neg(blk.macd_hist);
+      if (blk.structure === "hh_hl") blk.structure = "lh_ll";
+      else if (blk.structure === "lh_ll") blk.structure = "hh_hl";
+      if (blk.dist_to_swing_high_pct !== undefined || blk.dist_to_swing_low_pct !== undefined) {
+        const sh = blk.dist_to_swing_high_pct;
+        blk.dist_to_swing_high_pct = blk.dist_to_swing_low_pct;
+        blk.dist_to_swing_low_pct = sh;
+      }
     }
   }
   if (clone.order_flow) {
@@ -187,10 +200,13 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
       if (typeof fw.imbalance === "number") fw.imbalance = neg(fw.imbalance);
       if (typeof fw.cvd_usd === "number") fw.cvd_usd = neg(fw.cvd_usd);
       if (typeof fw.net_taker_flow_usd === "number") fw.net_taker_flow_usd = neg(fw.net_taker_flow_usd);
+      if (typeof fw.net_usd === "number") fw.net_usd = neg(fw.net_usd);
       if (typeof fw.taker_buy_share === "number") fw.taker_buy_share = Math.round((1 - fw.taker_buy_share) * 10000) / 10000;
-      const buy = fw.buy_usd;
-      fw.buy_usd = fw.sell_usd;
-      fw.sell_usd = buy;
+      if (fw.buy_usd !== undefined || fw.sell_usd !== undefined) {
+        const buy = fw.buy_usd;
+        fw.buy_usd = fw.sell_usd;
+        fw.sell_usd = buy;
+      }
     }
   }
   if (clone.order_book && typeof clone.order_book === "object") {
@@ -244,6 +260,16 @@ export function mirrorState(state: Record<string, any>): Record<string, any> {
       clone.market_regime.trend_state = "trend_down";
     } else if (clone.market_regime.trend_state === "trend_down") {
       clone.market_regime.trend_state = "trend_up";
+    }
+    if (typeof clone.market_regime.trend_score === "number") {
+      clone.market_regime.trend_score = neg(clone.market_regime.trend_score);
+    }
+    if (typeof clone.market_regime.summary === "string") {
+      if (/trend up/i.test(clone.market_regime.summary)) {
+        clone.market_regime.summary = clone.market_regime.summary.replace(/trend up/gi, "trend down");
+      } else if (/trend down/i.test(clone.market_regime.summary)) {
+        clone.market_regime.summary = clone.market_regime.summary.replace(/trend down/gi, "trend up");
+      }
     }
   }
   if (clone.historical_base_rates) {

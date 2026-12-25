@@ -46,22 +46,55 @@ import {
   readConsensusDb,
   readNeuralCoreHydrationDb,
   readNeuralCoreMaxSeqDb,
+  readProviderHealthHistoryDb,
+  readProviderHealthLatestDb,
+  readSignalByIdDb,
+  readSignalOutcomesDb,
+  readSignalsDb,
   recordConsensusDb,
   recordExecutionAuditDb,
   recordNeuralCoreEventDb,
+  recordProviderHealthDb,
   recordRiskIncidentDb,
+  recordSignalDb,
+  recordSignalOutcomeDb,
+  updateSignalLifecycleDb,
   type ConsensusRecordDbRow,
+  type ProviderHealthHistoryRow,
   type RiskIncidentRow,
 } from "./db.ts";
+import {
+  computeMulticlassCalibration,
+  computePredictiveEntropy,
+  computeProviderConfigHash,
+  deriveThreeClassProbabilities,
+  evaluateMarketDataIntegrity,
+  evaluateSignalQualityGates,
+  evaluateSignalQualityMonitoring,
+  evaluateThreeClassForecastOutcome,
+  extractFeatureEvidence,
+  shouldInvalidateSignal,
+  validateSignalContract,
+  verifyExecutionAuthorization,
+  type CalibrationComponentMetadata,
+  type MarketDataIntegrityReport,
+  type MulticlassCalibrationSample,
+  type SignalAuthorizationStatus,
+  type SignalContract,
+  type SignalDecisionAction,
+  type SignalLifecycleState,
+} from "./signalContract.ts";
 import {
   computeProviderReliability,
   evaluateConsensus,
   runIndependentConsensusForecast,
+  selectAdaptiveProviderCandidates,
   type ConsensusOperatingMode,
   type ConsensusResult,
   type ProviderForecastInput,
   type ProviderOutcomeObservation,
   type ProviderReliabilityStats,
+  type ProviderSelectionRecord,
   type SingleProviderFallbackPolicy,
 } from "./consensus.ts";
 import {
@@ -106,6 +139,7 @@ import {
   buildLiveState,
   buildQuestions,
   computeCosts,
+  evaluateReturnDistributionRisk,
   normalizeProbs,
   returnBinEdgesPct,
   sessionOf,
@@ -267,6 +301,7 @@ export interface TradeRecord {
   decision_tf?: string | null;
   model_provider?: string | null;
   qset_version?: string | null;
+  signal_id?: string | null;
 }
 
 export interface MakerBboValidation {
@@ -669,6 +704,12 @@ export class Engine {
   private kairosActive = 0;
   private kairosWaiters: Array<() => void> = [];
   private consensusInFlight = new Map<string, Promise<ProviderForecastInput[]>>();
+  private liveMarketSnapshots = new Map<
+    string,
+    { snapshotId: string; capturedAtMs: number; latestClosedBarTsMs: number; decisionTf: string }
+  >();
+  private executingSignalIds = new Set<string>();
+  private activeExecutionDecisions = new Map<number, DecisionRecord>();
   lastConsensusBySymbol = new Map<string, ConsensusRecordDbRow>();
   providerRegistry!: ProviderRegistry;
   providerHealth: Record<
@@ -772,6 +813,7 @@ export class Engine {
       { healthTtlMs: Math.max(5_000, (settings.health_ttl_s || 300) * 1000) },
       () => this.kairos
     );
+    this.hydrateProviderHealthFromDb();
     this.syncProviderHealthFromRegistry();
     this.budget = new RateBudget(settings.kairos_max_requests_per_hour);
     this.newsBudget = new RateBudget(settings.kairos_news_max_per_hour);
@@ -829,6 +871,12 @@ export class Engine {
 
     this.feed.onBarClose.push((sym, tf, bar) => {
       if (tf === this.s.decision_tf) {
+        const barTs = Number(bar?.t || Date.now());
+        this.recordMarketSnapshot(sym, `snap-${this.run.id}-${sym}-${barTs}`, {
+          capturedAtMs: Date.now(),
+          latestClosedBarTsMs: barTs,
+          decisionTf: tf,
+        });
         this.updatePreview(sym);
         if (this.hasReadyAiProvider() && this.budget.canTake()) {
           this.decide(sym, false, { manual: false, barTimeMs: bar?.t }).catch(() => {});
@@ -1266,6 +1314,69 @@ export class Engine {
     }
   }
 
+  private hydrateProviderHealthFromDb(): void {
+    if (!this.providerRegistry) return;
+    try {
+      const rows = readProviderHealthLatestDb();
+      if (!rows.length) return;
+      this.providerRegistry.hydrateAllHealth(
+        rows.map((r) => ({
+          providerId: r.provider_id as ProviderHealthRecord["providerId"],
+          modelId: r.model_id ?? undefined,
+          state: r.state as ProviderHealthRecord["state"],
+          connectivityOk: r.connectivity_ok,
+          modelAvailable: r.model_available,
+          lastCheckedAt: r.last_checked_at,
+          lastSuccessfulInferenceAt: r.last_successful_inference_at,
+          lastFailureAt: r.last_failure_at,
+          verifiedAt: r.verified_at,
+          expiresAt: r.expires_at,
+          latencyMs: r.latency_ms,
+          lastError: r.last_error,
+          failureReason: r.failure_reason,
+          consecutiveFailures: r.consecutive_failures,
+          totalRequests: r.total_requests,
+          totalSuccesses: r.total_successes,
+          totalFailures: r.total_failures,
+        }))
+      );
+    } catch {
+      // non-fatal if DB unavailable
+    }
+  }
+
+  private persistProviderHealth(
+    rec: ProviderHealthRecord,
+    source: "connectivity_check" | "test_inference" | "consensus_inference" | "config_reset"
+  ): void {
+    try {
+      recordProviderHealthDb({
+        provider_id: rec.providerId,
+        model_id: rec.modelId,
+        source,
+        state: rec.state,
+        available: rec.available,
+        verified: rec.verified,
+        connectivity_ok: rec.connectivityOk,
+        model_available: rec.modelAvailable,
+        last_checked_at: rec.lastCheckedAt,
+        last_successful_inference_at: rec.lastSuccessfulInferenceAt,
+        last_failure_at: rec.lastFailureAt,
+        verified_at: rec.verifiedAt,
+        expires_at: rec.expiresAt,
+        latency_ms: rec.latencyMs,
+        last_error: rec.lastError ? redactSecrets(rec.lastError) : null,
+        failure_reason: rec.failureReason ? redactSecrets(rec.failureReason) : null,
+        consecutive_failures: rec.consecutiveFailures,
+        total_requests: rec.totalRequests,
+        total_successes: rec.totalSuccesses,
+        total_failures: rec.totalFailures,
+      });
+    } catch {
+      // non-fatal if DB unavailable
+    }
+  }
+
   private syncProviderHealthFromRegistry(): void {
     if (!this.providerRegistry) return;
     const all = this.providerRegistry.getAllHealth();
@@ -1307,6 +1418,39 @@ export class Engine {
       ? this.s.approved_providers
       : requiredProviders;
 
+    const allIds: AIProviderId[] = ["gemini", "openai_compatible", "apple_bridge", "apple"];
+    const adaptiveSecondaryId: AIProviderId = (() => {
+      if (operatingMode !== "ADAPTIVE_PROVIDER" || !consensusEnabled) return secId;
+      const cal = this.getProviderReliabilityStats();
+      const nonPrimaryApproved = approvedProviders.filter((id) => id !== primaryId);
+      if (nonPrimaryApproved.length === 0) return secId;
+      const sel = selectAdaptiveProviderCandidates({
+        approvedProviders: nonPrimaryApproved,
+        preferredSecondary: secId,
+        targetCount: 1,
+        candidates: allIds.map((id) => {
+          const ad = this.providerRegistry?.getAdapter(id);
+          const cfg = ad?.getConfigurationStatus();
+          const h = allHealth[id];
+          const modelId = ad?.getIdentity().modelId || this.s.getModelId(id) || null;
+          const calKey = `${id}::${String(modelId || "").trim().toLowerCase()}`;
+          const rel = cal[calKey] ?? cal[id];
+          return {
+            providerId: id,
+            modelId,
+            configured: Boolean(cfg?.configured),
+            healthState: h?.state || (cfg?.configured ? "CONFIGURED" : "NOT_CONFIGURED"),
+            latencyMs: h?.latencyMs ?? null,
+            calibrated: Boolean(rel && rel.calibrated && rel.status === "sufficient"),
+            sampleSize: rel?.sampleSize ?? 0,
+            unavailableReason: h?.failureReason || cfg?.reason || null,
+          };
+        }),
+      });
+      return (sel.selected[0] as AIProviderId | undefined) || secId;
+    })();
+    const effectiveSecId: AIProviderId = operatingMode === "ADAPTIVE_PROVIDER" ? adaptiveSecondaryId : secId;
+
     const toDynamicInfo = (id: AIProviderId): NeuralCoreDynamicProviderInfo => {
       const adapter = this.providerRegistry?.getAdapter(id);
       const identity = adapter?.getIdentity();
@@ -1315,7 +1459,7 @@ export class Engine {
       const participation: NeuralCoreDynamicProviderInfo["consensusParticipation"] =
         id === primaryId
           ? "primary"
-          : consensusEnabled && id === secId
+          : consensusEnabled && id === effectiveSecId
             ? "secondary"
             : operatingMode === "ADAPTIVE_PROVIDER" && approvedProviders.includes(id)
               ? "approved"
@@ -1334,7 +1478,7 @@ export class Engine {
         active:
           id === primaryId
             ? Boolean(cfg?.configured)
-            : consensusEnabled && (id === secId || (operatingMode === "ADAPTIVE_PROVIDER" && approvedProviders.includes(id))) && Boolean(cfg?.configured),
+            : consensusEnabled && (id === effectiveSecId || (operatingMode === "ADAPTIVE_PROVIDER" && approvedProviders.includes(id))) && Boolean(cfg?.configured),
         consensusParticipation: participation,
         operatingMode,
         lastSuccessfulInferenceAt: h?.lastSuccessfulInferenceAt ?? null,
@@ -1345,13 +1489,19 @@ export class Engine {
     };
 
     const primaryInfo = toDynamicInfo(primaryId);
-    const secondaryInfo = consensusEnabled ? toDynamicInfo(secId) : null;
-    const allProviders = (["gemini", "openai_compatible", "apple_bridge", "apple"] as AIProviderId[])
+    const secondaryInfo = consensusEnabled ? toDynamicInfo(effectiveSecId) : null;
+    const allProviders = allIds
       .map(toDynamicInfo)
       .filter((p) => {
         if (operatingMode === "SINGLE_PROVIDER") return p.providerId === primaryId;
         // When Ollama / OpenAI-compatible or Apple Bridge is active, don't clutter active pipeline unless Apple is selected or configured
-        return p.providerId === primaryId || (consensusEnabled && p.providerId === secId) || p.configured || p.providerId === "gemini";
+        return (
+          p.providerId === primaryId ||
+          (consensusEnabled && p.providerId === effectiveSecId) ||
+          (operatingMode === "ADAPTIVE_PROVIDER" && approvedProviders.includes(p.providerId as AIProviderId)) ||
+          p.configured ||
+          p.providerId === "gemini"
+        );
       });
 
     const gemInfo = toDynamicInfo("gemini");
@@ -1361,11 +1511,11 @@ export class Engine {
       operatingMode === "DUAL_PROVIDER_REQUIRED"
         ? `DUAL_PROVIDER_REQUIRED (${pairLabel} must independently verify and agree on identical snapshot).`
         : operatingMode === "ADAPTIVE_PROVIDER"
-          ? `ADAPTIVE_PROVIDER (approved: ${approvedProviders.join(", ")}, min ${this.s.min_providers}; single-provider never labeled consensus).`
+          ? `ADAPTIVE_PROVIDER (approved: ${approvedProviders.join(", ")}, min ${this.s.min_providers}; health/calibration-ranked with standby fallback; single-provider never labeled consensus).`
           : `SINGLE_PROVIDER (${primaryInfo.providerName} only; no consensus fabricated).`;
 
     const secStatus = this.s.secondaryProviderStatus();
-    const secHealth = allHealth[secStatus.provider];
+    const secHealth = allHealth[effectiveSecId];
     return {
       gemini: {
         configured: gemInfo.configured,
@@ -1393,16 +1543,16 @@ export class Engine {
       },
       primary: primaryInfo,
       secondary: {
-        provider: secStatus.provider,
+        provider: effectiveSecId as SecondaryProviderKind,
         mode: secStatus.mode,
-        configured: secStatus.configured,
+        configured: effectiveSecId === secId ? secStatus.configured : Boolean(secondaryInfo?.configured),
         available: Boolean(secHealth?.available),
-        active: consensusEnabled && Boolean(secStatus.configured),
+        active: consensusEnabled && Boolean(effectiveSecId === secId ? secStatus.configured : secondaryInfo?.configured),
         label: secondaryInfo?.providerName || secStatus.label,
-        model: secStatus.model,
-        reason: secHealth?.failureReason || secStatus.reason,
+        model: effectiveSecId === secId ? secStatus.model : secondaryInfo?.modelId ?? null,
+        reason: secHealth?.failureReason || (effectiveSecId === secId ? secStatus.reason : secondaryInfo?.reason ?? null),
         configurationStatus: secondaryInfo?.configurationStatus || secStatus.state,
-        runtimeHealth: secHealth?.state || secStatus.state,
+        runtimeHealth: secHealth?.state || (effectiveSecId === secId ? secStatus.state : secondaryInfo?.runtimeHealth ?? "NOT_CONFIGURED"),
         latencyMs: secHealth?.latencyMs ?? null,
         lastSuccessfulInferenceAt: secHealth?.lastSuccessfulInferenceAt ?? null,
         lastError: secHealth?.lastError ? redactSecrets(secHealth.lastError) : null,
@@ -1422,6 +1572,27 @@ export class Engine {
   }
 
   private updateProviderHealth(result: ProviderForecastInput): void {
+    const adapter = this.providerRegistry?.getAdapter(result.provider);
+    if (adapter) {
+      const outcomeStatus: "ok" | "error" | "timeout" | "unavailable" | "invalid" =
+        result.status === "ok"
+          ? "ok"
+          : result.status === "unavailable"
+            ? "unavailable"
+            : result.status === "timeout"
+              ? "timeout"
+              : result.status === "invalid"
+                ? "invalid"
+                : "error";
+      const rec = adapter.recordOutcome({
+        status: outcomeStatus,
+        latencyMs: result.latencyMs,
+        error: result.error ? redactSecrets(result.error) : null,
+      });
+      this.syncProviderHealthFromRegistry();
+      this.persistProviderHealth(rec, "consensus_inference");
+      return;
+    }
     const cur =
       this.providerHealth[result.provider] ||
       (this.providerHealth[result.provider] = {
@@ -1478,11 +1649,15 @@ export class Engine {
             : 0
           : lbl.direction_up === 1 || lbl.direction_up === 0
             ? lbl.direction_up
-            : lbl.long_bracket === "target_first"
-              ? 1
-              : lbl.long_bracket === "stop_first"
-                ? 0
-                : null;
+            : typeof lbl.direction === "boolean"
+              ? lbl.direction
+                ? 1
+                : 0
+              : lbl.long_bracket === "target_first"
+                ? 1
+                : lbl.long_bracket === "stop_first"
+                  ? 0
+                  : null;
       if (actualUpRaw == null) continue;
       const dj = d.decision_json || {};
       const regime = dj.strategy_regime || dj.regime || null;
@@ -1520,6 +1695,7 @@ export class Engine {
             responded,
             ts: d.ts,
             marketRegime: regime,
+            horizonMin: d.horizon_min ?? null,
           });
         }
       } else if (d.model_provider && typeof dj.p_up_raw === "number" && Number.isFinite(dj.p_up_raw)) {
@@ -1538,6 +1714,7 @@ export class Engine {
           responded: true,
           ts: d.ts,
           marketRegime: regime,
+          horizonMin: d.horizon_min ?? null,
         });
       }
     }
@@ -1618,6 +1795,247 @@ export class Engine {
     };
   }
 
+  getProviderHealthHistory(opts?: { providerId?: string | null; limit?: number }): ProviderHealthHistoryRow[] {
+    return readProviderHealthHistoryDb(opts);
+  }
+
+  // ---- Phase 4 Signal Contract, Calibration, Attribution & Quality Monitoring APIs ----
+
+  getSignals(opts?: { symbol?: string; lifecycleState?: string; strategyId?: string; limit?: number }) {
+    return readSignalsDb(opts);
+  }
+
+  getSignalById(signalId: string) {
+    const row = readSignalByIdDb(signalId);
+    if (!row) return null;
+    const outcomes = readSignalOutcomesDb({ signalId, limit: 10 });
+    return { ...row, outcomes };
+  }
+
+  getSignalRejectionsReport(limit = 100) {
+    const rows = readSignalsDb({ limit: Math.max(1, Math.min(500, limit * 2)) });
+    const rejected = rows.filter(
+      (r) =>
+        r.lifecycle_state === "REJECTED" ||
+        r.lifecycle_state === "INVALIDATED" ||
+        r.lifecycle_state === "EXPIRED" ||
+        r.authorization_status === "REJECTED"
+    );
+    const counts = new Map<string, number>();
+    for (const r of rejected) {
+      const reasons: string[] = Array.isArray(r.payload?.rejectionReasons) ? r.payload.rejectionReasons : [];
+      for (const msg of reasons) {
+        const key = String(msg).slice(0, 140);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    return {
+      total: rejected.length,
+      topReasons: Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20)
+        .map(([reason, count]) => ({ reason, count })),
+      rejections: rejected.slice(0, Math.max(1, Math.min(500, limit))),
+    };
+  }
+
+  getSignalAttributionReport(limit = 100) {
+    const outcomes = readSignalOutcomesDb({ limit });
+    const byStrategy = new Map<string, { trades: number; netPnl: number; wins: number; correctForecasts: number; forecastChecked: number }>();
+    for (const o of outcomes) {
+      const key = o.strategy_id || "unassigned";
+      const cur = byStrategy.get(key) ?? { trades: 0, netPnl: 0, wins: 0, correctForecasts: 0, forecastChecked: 0 };
+      cur.trades++;
+      cur.netPnl += Number(o.realized_net_pnl_usdt ?? 0);
+      if (o.trade_profitable) cur.wins++;
+      if (o.forecast_correct != null) {
+        cur.forecastChecked++;
+        if (o.forecast_correct) cur.correctForecasts++;
+      }
+      byStrategy.set(key, cur);
+    }
+    return {
+      totalOutcomes: outcomes.length,
+      outcomes,
+      byStrategy: Array.from(byStrategy.entries()).map(([strategyId, v]) => ({
+        strategyId,
+        trades: v.trades,
+        netPnlUsdt: roundTo(v.netPnl, 4),
+        winRate: v.trades > 0 ? roundTo(v.wins / v.trades, 4) : null,
+        forecastAccuracy: v.forecastChecked > 0 ? roundTo(v.correctForecasts / v.forecastChecked, 4) : null,
+      })),
+    };
+  }
+
+  getSignalCalibrationReport() {
+    const samples: MulticlassCalibrationSample[] = [];
+    const byHorizon = new Map<string, MulticlassCalibrationSample[]>();
+    const byRegime = new Map<string, MulticlassCalibrationSample[]>();
+    const byStrategy = new Map<string, MulticlassCalibrationSample[]>();
+    const byModel = new Map<string, MulticlassCalibrationSample[]>();
+
+    for (const d of this.decisions) {
+      if (!d.label_json || !d.decision_json) continue;
+      const lbl = d.label_json;
+      const dj = d.decision_json;
+      const sig = dj.signal_contract as SignalContract | undefined;
+      let actualClass: "UP" | "DOWN" | "NEUTRAL" | null = null;
+      const neutralRetBandPct = Math.max(0.05, ((d.sl_bp || 20) / 100) * 0.25);
+      if (
+        typeof lbl.return_pct === "number" &&
+        Math.abs(lbl.return_pct) <= neutralRetBandPct &&
+        lbl.long_bracket === "neither" &&
+        lbl.short_bracket === "neither"
+      ) {
+        actualClass = "NEUTRAL";
+      } else if (lbl.direction_up === 1 || lbl.direction_up === true || lbl.direction === true) {
+        actualClass = "UP";
+      } else if (lbl.direction_up === 0 || lbl.direction_up === false || lbl.direction === false) {
+        actualClass = "DOWN";
+      } else if (lbl.long_bracket === "target_first") {
+        actualClass = "UP";
+      } else if (lbl.long_bracket === "stop_first") {
+        actualClass = "DOWN";
+      }
+      if (!actualClass) continue;
+      const pUp = sig?.probabilityUp ?? (typeof dj.p_up === "number" ? dj.p_up : null);
+      if (pUp == null || !Number.isFinite(pUp)) continue;
+      const pDown = sig?.probabilityDown ?? Math.max(0, 1 - pUp);
+      const pNeutral = sig?.probabilityNeutral ?? 0;
+      const horizonMin = sig?.forecastHorizon ?? d.horizon_min ?? 0;
+      const marketRegime = String(sig?.marketRegime ?? dj.regime ?? "UNKNOWN");
+      const strategyId = String(sig?.strategyId ?? dj.strategy_id ?? "unassigned");
+      const endTs = (lbl.resolved_ts ?? d.ts + horizonMin * 60) * 1000;
+      const sample: MulticlassCalibrationSample = {
+        ts: d.ts * 1000,
+        endTs,
+        probabilityUp: pUp,
+        probabilityDown: pDown,
+        probabilityNeutral: pNeutral,
+        actualClass,
+        provider: String(d.model_meta_json?.actual_provider || d.model_provider || "unknown"),
+        model: String(d.model_meta_json?.actual_model || "unknown"),
+        strategyId,
+        marketRegime,
+        horizonMin,
+      };
+      samples.push(sample);
+      const hKey = `${horizonMin}m`;
+      byHorizon.set(hKey, [...(byHorizon.get(hKey) ?? []), sample]);
+      byRegime.set(marketRegime, [...(byRegime.get(marketRegime) ?? []), sample]);
+      byStrategy.set(strategyId, [...(byStrategy.get(strategyId) ?? []), sample]);
+      const mKey = `${sample.provider || "unknown"}::${sample.model || "unknown"}`;
+      byModel.set(mKey, [...(byModel.get(mKey) ?? []), sample]);
+    }
+
+    const minN = Math.max(5, this.s.consensus_min_calibration_samples || 20);
+    const cutoffTs = Date.now();
+    const overall = computeMulticlassCalibration(samples, { minSampleSize: minN, cutoffTs });
+    const mapToReport = (m: Map<string, MulticlassCalibrationSample[]>) =>
+      Object.fromEntries(
+        Array.from(m.entries()).map(([k, rows]) => [k, computeMulticlassCalibration(rows, { minSampleSize: Math.min(10, minN), cutoffTs })])
+      );
+
+    return {
+      progress: {
+        collectedSamples: overall.sampleSize,
+        requiredSamples: minN,
+        ready: overall.status === "SUFFICIENT",
+        status: overall.status,
+      },
+      overall,
+      byHorizon: mapToReport(byHorizon),
+      byRegime: mapToReport(byRegime),
+      byStrategy: mapToReport(byStrategy),
+      byModel: mapToReport(byModel),
+      byProvider: this.getProviderReliabilityStats(cutoffTs),
+    };
+  }
+
+  getSignalPerformanceReport() {
+    const outcomes = readSignalOutcomesDb({ limit: 500 });
+    const summarize = (rows: typeof outcomes) => {
+      const rs = rows.map((r) => r.realized_r).filter((v): v is number => v != null && Number.isFinite(v));
+      const wins = rs.filter((r) => r > 0);
+      const losses = rs.filter((r) => r < 0);
+      const sumW = wins.reduce((a, b) => a + b, 0);
+      const sumL = Math.abs(losses.reduce((a, b) => a + b, 0));
+      const mean = rs.length ? rs.reduce((a, b) => a + b, 0) / rs.length : null;
+      const variance = rs.length > 1 && mean != null ? rs.reduce((a, r) => a + (r - mean) ** 2, 0) / (rs.length - 1) : 0;
+      const std = Math.sqrt(variance);
+      const downVar = rs.length ? rs.reduce((a, r) => a + Math.min(0, r) ** 2, 0) / rs.length : 0;
+      const downStd = Math.sqrt(downVar);
+      let eq = 0, peak = 0, maxDd = 0;
+      for (const r of rs) {
+        eq += r;
+        if (eq > peak) peak = eq;
+        maxDd = Math.max(maxDd, peak - eq);
+      }
+      const totalFees = rows.reduce((a, r) => a + Number(r.fees_usdt ?? 0), 0);
+      const totalFunding = rows.reduce((a, r) => a + Number(r.funding_usdt ?? 0), 0);
+      const totalNetPnl = rows.reduce((a, r) => a + Number(r.realized_net_pnl_usdt ?? 0), 0);
+      const fcChecked = rows.filter((r) => r.forecast_correct != null);
+      return {
+        trades: rows.length,
+        status: rs.length >= 20 ? "SUFFICIENT" : "INSUFFICIENT_EVIDENCE",
+        netExpectancyR: mean != null ? roundTo(mean, 4) : null,
+        profitFactor: sumL > 0 ? roundTo(sumW / sumL, 4) : null,
+        winRate: rs.length ? roundTo(wins.length / rs.length, 4) : null,
+        avgWinR: wins.length ? roundTo(sumW / wins.length, 4) : null,
+        avgLossR: losses.length ? roundTo(-sumL / losses.length, 4) : null,
+        maxDrawdownR: rs.length ? roundTo(maxDd, 4) : null,
+        sharpeApprox: mean != null && std > 0 ? roundTo((mean / std) * Math.sqrt(252), 4) : null,
+        sortinoApprox: mean != null && downStd > 0 ? roundTo((mean / downStd) * Math.sqrt(252), 4) : null,
+        forecastAccuracy: fcChecked.length
+          ? roundTo(fcChecked.filter((r) => r.forecast_correct).length / fcChecked.length, 4)
+          : null,
+        netPnlUsdt: roundTo(totalNetPnl, 4),
+        feesUsdt: roundTo(totalFees, 4),
+        fundingUsdt: roundTo(totalFunding, 4),
+      };
+    };
+
+    const byHorizon: Record<string, ReturnType<typeof summarize>> = {};
+    for (const o of outcomes) {
+      const hk = o.horizon_min != null ? `${o.horizon_min}m` : "unknown";
+      byHorizon[hk] = summarize(outcomes.filter((x) => (x.horizon_min != null ? `${x.horizon_min}m` : "unknown") === hk));
+    }
+
+    return {
+      portfolio: summarize(outcomes),
+      long: summarize(outcomes.filter((r) => r.side === "long")),
+      short: summarize(outcomes.filter((r) => r.side === "short")),
+      byHorizon,
+    };
+  }
+
+  getSignalQualityReport() {
+    const rows = readSignalsDb({ limit: 200 });
+    const cal = this.getSignalCalibrationReport();
+    const outcomes = readSignalOutcomesDb({ limit: 100 });
+    const slips = outcomes.map((o) => o.slippage_bp).filter((v): v is number => v != null && Number.isFinite(v));
+    const avgSlippageBp = slips.length ? slips.reduce((a, b) => a + b, 0) / slips.length : null;
+    return evaluateSignalQualityMonitoring({
+      signals: rows.map((r) => ({
+        direction: r.direction as SignalDecisionAction,
+        proposedSide: (r.proposed_side === "long" || r.proposed_side === "short" ? r.proposed_side : "flat") as "long" | "short" | "flat",
+        lifecycleState: r.lifecycle_state as SignalLifecycleState,
+        rejectionReasons: Array.isArray(r.payload?.rejectionReasons) ? r.payload.rejectionReasons : [],
+        forecastValidationStatus: r.validation_status as any,
+      })),
+      brierScore: cal.overall.brierScore,
+      ece: cal.overall.ece,
+      avgSlippageBp,
+    });
+  }
+
+  getStrategiesPerformanceReport() {
+    return {
+      snapshots: this.getStrategyPerformanceSnapshots(),
+      attribution: this.getSignalAttributionReport(200).byStrategy,
+    };
+  }
+
   getProvidersHealthSnapshot() {
     this.syncProviderHealthFromRegistry();
     return {
@@ -1628,6 +2046,7 @@ export class Engine {
       healthTtlS: this.s.health_ttl_s,
       capabilities: this.getProviderCapabilities(),
       health: this.providerRegistry.getAllHealth(),
+      history: readProviderHealthHistoryDb({ limit: 50 }),
     };
   }
 
@@ -1636,6 +2055,7 @@ export class Engine {
     if (!clean) throw new Error(`Unknown provider: ${providerId}`);
     const adapter = this.providerRegistry.getAdapter(clean)!;
     const health = await adapter.healthCheck({ refresh: true, timeoutMs: 8_000 });
+    this.persistProviderHealth(health, "connectivity_check");
     this.syncProviderHealthFromRegistry();
     this.emit("settings", {});
     return {
@@ -1654,6 +2074,7 @@ export class Engine {
     const res = await adapter.testInference({
       timeoutMs: Math.max(5_000, Math.round((this.s.consensus_timeout_s || 20) * 1000)),
     });
+    this.persistProviderHealth(res.health, "test_inference");
     this.syncProviderHealthFromRegistry();
     this.emit("event", this.recordEvent(
       res.ok ? "info" : "warn",
@@ -1692,11 +2113,163 @@ export class Engine {
     };
   }
 
+  getCurrentProviderConfigHash(): string {
+    const prim = this.s.primary_provider || normalizeProviderId(this.s.model_provider) || "gemini";
+    const sec = this.s.resolveSecondaryProvider();
+    const primModel = this.dualProviderOverrides?.[prim]?.model || this.s.getModelId(prim);
+    const secModel = this.dualProviderOverrides?.[sec]?.model || this.s.getModelId(sec);
+    return computeProviderConfigHash({
+      consensusMode: this.s.consensus_mode,
+      primaryProvider: prim,
+      primaryModel: primModel,
+      secondaryProvider: sec,
+      secondaryModel: secModel,
+      approvedProviders: this.s.approved_providers,
+      minProviders: this.s.min_providers,
+      requireCalibrationForLive: this.s.consensus_require_calibration_for_live,
+    });
+  }
+
+  recordMarketSnapshot(
+    symbol: string,
+    snapshotId: string,
+    opts?: { capturedAtMs?: number; latestClosedBarTsMs?: number; decisionTf?: string; skipRevalidation?: boolean }
+  ): void {
+    const tf = opts?.decisionTf || this.s.decision_tf;
+    const st = this.store.state[symbol];
+    const bars = st?.closedBars(tf) || [];
+    const barTs = opts?.latestClosedBarTsMs ?? (bars.length ? Number(bars[bars.length - 1].t || 0) : 0);
+    this.liveMarketSnapshots.set(symbol, {
+      snapshotId,
+      capturedAtMs: opts?.capturedAtMs ?? Date.now(),
+      latestClosedBarTsMs: barTs,
+      decisionTf: tf,
+    });
+    if (!opts?.skipRevalidation) {
+      this.revalidateActiveSignals(`market snapshot updated (${snapshotId})`, symbol);
+    }
+  }
+
+  getCurrentMarketSnapshotMeta(symbol: string): {
+    snapshotId: string | null;
+    capturedAtMs: number | null;
+    latestClosedBarTsMs: number;
+  } {
+    const tracked = this.liveMarketSnapshots.get(symbol);
+    const st = this.store.state[symbol];
+    const tf = tracked?.decisionTf || this.s.decision_tf;
+    const bars = st?.closedBars(tf) || [];
+    const latestClosedBarTsMs = bars.length ? Number(bars[bars.length - 1].t || 0) : 0;
+    if (tracked) {
+      if (tracked.latestClosedBarTsMs > 0 && latestClosedBarTsMs > tracked.latestClosedBarTsMs) {
+        return {
+          snapshotId: `snap-${this.run.id}-${symbol}-${latestClosedBarTsMs}`,
+          capturedAtMs: tracked.capturedAtMs,
+          latestClosedBarTsMs,
+        };
+      }
+      return {
+        snapshotId: tracked.snapshotId,
+        capturedAtMs: tracked.capturedAtMs,
+        latestClosedBarTsMs,
+      };
+    }
+    return {
+      snapshotId: null,
+      capturedAtMs: null,
+      latestClosedBarTsMs,
+    };
+  }
+
+  revalidateActiveSignals(
+    reasonContext = "context_change",
+    onlySymbol?: string
+  ): { invalidatedIds: string[]; expiredIds: string[] } {
+    const invalidatedIds: string[] = [];
+    const expiredIds: string[] = [];
+    try {
+      const activeRows = readSignalsDb({
+        ...(onlySymbol ? { symbol: onlySymbol } : {}),
+        lifecycleState: "APPROVED",
+        limit: 100,
+      });
+      const nowMs = Date.now();
+      const curCfgHash = this.getCurrentProviderConfigHash();
+      const maxSnapshotAgeMs = Math.max(1000, (this.s.signal_max_age_s || 60) * 1000);
+      for (const row of activeRows) {
+        const sc = row.payload as Partial<SignalContract> | undefined;
+        if (!sc || !sc.signalId) continue;
+        const liveStrat = sc.strategyId ? this.adaptiveStrategy.registry.get(sc.strategyId) : null;
+        const curStratId = liveStrat ? liveStrat.strategy_id : (sc.strategyId ?? null);
+        const curStratVer = liveStrat ? liveStrat.version : (sc.strategyVersion ?? null);
+        const snapMeta = this.getCurrentMarketSnapshotMeta(row.symbol);
+        const snapOriginMs =
+          sc.snapshotTimestamp != null && Number.isFinite(sc.snapshotTimestamp)
+            ? sc.snapshotTimestamp
+            : (sc.forecastTimestamp ?? row.forecast_ts);
+        const snapshotAgeMs = snapOriginMs > 0 ? Math.max(0, nowMs - snapOriginMs) : null;
+        const inv = shouldInvalidateSignal({
+          signal: {
+            snapshotId: sc.snapshotId || row.snapshot_id,
+            expiresAt: sc.expiresAt ?? row.expires_at ?? 0,
+            strategyId: sc.strategyId ?? row.strategy_id ?? null,
+            strategyVersion: sc.strategyVersion ?? row.strategy_version ?? null,
+            marketRegime: sc.marketRegime ?? row.market_regime ?? "UNKNOWN",
+            proposedSide: (sc.proposedSide ?? row.proposed_side ?? "flat") as "long" | "short" | "flat",
+            expectedValue: sc.expectedValue ?? row.expected_value ?? null,
+            riskMetadata: sc.riskMetadata ?? {
+              slBp: 40, tpBp: 80, rewardRiskRatio: 2, requiredEdgeR: 0,
+              rawEvLongR: null, rawEvShortR: null, adjEvLongR: null, adjEvShortR: null,
+              costEntryBp: null, costTargetBp: null, costStopBp: null, costTimeBp: null,
+              fundingCostBp: null, spreadBp: null, depth10Usd: null, tailSkewPenaltyR: null,
+              riskScale: null, costUncertaintyBp: null,
+            },
+            providerConfigHash: sc.providerConfigHash ?? null,
+            lifecycleState: row.lifecycle_state as SignalLifecycleState,
+          },
+          currentSnapshotId: snapMeta.snapshotId ?? undefined,
+          snapshotAgeMs,
+          maxSnapshotAgeMs,
+          currentStrategyId: curStratId,
+          currentStrategyVersion: curStratVer,
+          currentProviderConfigHash: curCfgHash,
+          riskConditionChanged: Boolean(this.haltedReason || this.reconciliationPending),
+          nowMs,
+        });
+        if (inv.invalid) {
+          const target = inv.targetState ?? "INVALIDATED";
+          const allReasons = [`${reasonContext}: ${inv.reasons[0] || "invalidated"}`, ...inv.reasons];
+          updateSignalLifecycleDb(row.signal_id, target, allReasons[0], {
+            authorizationStatus: "REJECTED",
+            reasons: inv.reasons,
+          });
+          const matchDec = this.decisions.find((d) => d.decision_json?.signal_id === row.signal_id);
+          if (matchDec?.decision_json) {
+            matchDec.decision_json.signal_lifecycle = target;
+            if (matchDec.decision_json.signal_contract) {
+              matchDec.decision_json.signal_contract.lifecycleState = target;
+              matchDec.decision_json.signal_contract.authorizationStatus = "REJECTED";
+              matchDec.decision_json.signal_contract.rejectionReasons = Array.from(
+                new Set([...(matchDec.decision_json.signal_contract.rejectionReasons || []), ...inv.reasons])
+              );
+            }
+          }
+          if (target === "EXPIRED") expiredIds.push(row.signal_id);
+          else invalidatedIds.push(row.signal_id);
+        }
+      }
+    } catch {
+      // non-fatal background signal revalidation
+    }
+    return { invalidatedIds, expiredIds };
+  }
+
   invalidateConsensusCaches(reason: string): void {
     this.lastConsensusBySymbol.clear();
     this.consensusInFlight.clear();
     this.validationEpoch += 1;
     this.validationCache.clear();
+    this.revalidateActiveSignals(reason);
     this.emit("event", this.recordEvent("warn", "providers", `Invalidated cached consensus/forecasts: ${reason}`));
   }
 
@@ -1818,12 +2391,20 @@ export class Engine {
     }
 
     const nextMinProviders = (() => {
-      if (updates.min_providers === undefined) return this.s.min_providers;
+      if (updates.min_providers === undefined) {
+        return nextModeCanonical === "ADAPTIVE_PROVIDER"
+          ? Math.max(1, Math.min(nextApproved.length || 1, this.s.min_providers))
+          : this.s.min_providers;
+      }
       const n = Number(updates.min_providers);
       if (!Number.isFinite(n)) {
-        throw new Error("min_providers must be a finite number (1 or 2)");
+        throw new Error("min_providers must be a finite number (1..4)");
       }
-      return Math.max(1, Math.min(2, Math.trunc(n)));
+      const clamped = Math.max(1, Math.min(4, Math.trunc(n)));
+      if (nextModeCanonical === "ADAPTIVE_PROVIDER" && clamped > nextApproved.length) {
+        throw new Error(`min_providers (${clamped}) cannot exceed approved_providers (${nextApproved.length})`);
+      }
+      return clamped;
     })();
 
     const envUpdates: Record<string, string> = {
@@ -1881,6 +2462,7 @@ export class Engine {
       () => this.kairos
     );
     this.kairos = new ModelClient(this.s);
+    this.hydrateProviderHealthFromDb();
     this.syncProviderHealthFromRegistry();
 
     const changedProviderOrModel =
@@ -2382,9 +2964,11 @@ export class Engine {
     return `${symbol.toUpperCase()}:${side || "*"}`;
   }
 
-  private isClosingSide(symbol: string, side: "long" | "short"): boolean {
+  private isClosingSide(symbol: string, side?: "long" | "short" | null): boolean {
     const u = symbol.toUpperCase();
-    return this.closingSymbols.has(`${u}:*`) || this.closingSymbols.has(`${u}:${side}`) || this.closingSymbols.has(u);
+    if (this.closingSymbols.has(`${u}:*`) || this.closingSymbols.has(u)) return true;
+    if (side) return this.closingSymbols.has(`${u}:${side}`);
+    return this.closingSymbols.has(`${u}:long`) || this.closingSymbols.has(`${u}:short`);
   }
 
   private matchesTradePosition(
@@ -2517,6 +3101,79 @@ export class Engine {
       t.close_reason = "stop";
     } else {
       t.close_reason = reasonFallback;
+    }
+    // Phase 4 / 4.1: Link realized CLOSED trade outcome back to originating SignalContract cleanly,
+    // separating 3-class forecast correctness from net realized trade profitability.
+    try {
+      const originDec = t.decision_id != null ? this.decisions.find((d) => d.id === t.decision_id) : undefined;
+      const signalId = String(originDec?.decision_json?.signal_id || originDec?.decision_json?.signal_contract?.signalId || "");
+      if (signalId && t.status === "closed" && t.exit_price != null && Number.isFinite(t.exit_price)) {
+        const sc = originDec?.decision_json?.signal_contract as SignalContract | undefined;
+        const dbSig = sc ? null : readSignalByIdDb(signalId);
+        const entryPx = Number(t.entry_price || t.decision_price || 0);
+        const exitPx = Number(t.exit_price);
+        const threeEval = evaluateThreeClassForecastOutcome({
+          entryPrice: entryPx,
+          exitPrice: exitPx,
+          slBp: sc?.riskMetadata?.slBp ?? originDec?.sl_bp ?? 40,
+          probabilityUp: sc?.probabilityUp ?? dbSig?.probability_up ?? originDec?.decision_json?.p_up ?? null,
+          probabilityDown: sc?.probabilityDown ?? dbSig?.probability_down ?? null,
+          probabilityNeutral: sc?.probabilityNeutral ?? dbSig?.probability_neutral ?? null,
+          proposedSide: sc?.proposedSide ?? (dbSig?.proposed_side as "long" | "short" | "flat" | undefined) ?? t.side,
+          horizonLabelReturnPct:
+            typeof originDec?.label_json?.return_pct === "number" ? originDec.label_json.return_pct : null,
+          horizonLabelDirectionUp:
+            originDec?.label_json?.direction_up ?? originDec?.label_json?.direction ?? null,
+        });
+        const priceMovedUp = entryPx > 0 ? exitPx > entryPx : null;
+        const dirCorrect =
+          threeEval.directionalCorrect ??
+          (priceMovedUp == null ? null : t.side === "long" ? priceMovedUp : !priceMovedUp);
+        const forecastCorrect = threeEval.forecastCorrect ?? dirCorrect;
+        const netPnl =
+          t.pnl_usdt != null
+            ? roundTo(Number(t.pnl_usdt) - Number(t.fees || 0) + Number(t.funding_usdt || 0), 4)
+            : null;
+        const tradeProfitable = netPnl != null ? netPnl > 0 : null;
+        const slipBp =
+          t.decision_price > 0 && entryPx > 0
+            ? roundTo(((t.side === "long" ? entryPx - t.decision_price : t.decision_price - entryPx) / t.decision_price) * 10000, 2)
+            : null;
+        recordSignalOutcomeDb({
+          signal_id: signalId,
+          trade_id: t.id,
+          symbol: t.symbol,
+          strategy_id: originDec?.decision_json?.strategy_id ?? dbSig?.strategy_id ?? null,
+          strategy_version: originDec?.decision_json?.strategy_version ?? dbSig?.strategy_version ?? null,
+          side: t.side,
+          horizon_min: t.horizon_min ?? originDec?.horizon_min ?? null,
+          entry_price: entryPx || null,
+          exit_price: exitPx,
+          fees_usdt: t.fees != null ? roundTo(Number(t.fees), 4) : null,
+          slippage_bp: slipBp,
+          funding_usdt: t.funding_usdt != null ? roundTo(Number(t.funding_usdt), 4) : null,
+          realized_net_pnl_usdt: netPnl,
+          realized_r: t.r_multiple ?? null,
+          outcome_label: t.close_reason || (tradeProfitable ? "win" : "loss"),
+          forecast_correct: forecastCorrect,
+          trade_profitable: tradeProfitable,
+          eval_ts: Math.round((t.closed_ts || nowSec) * 1000),
+          payload: {
+            reconciled: t.reconciled,
+            decision_id: t.decision_id,
+            close_reason: t.close_reason,
+            predicted_class: threeEval.predictedClass,
+            actual_class: threeEval.actualClass,
+            directional_correct: dirCorrect,
+            brier_error: threeEval.brierError,
+            log_loss: threeEval.logLoss,
+            realized_return_pct: threeEval.realizedReturnPct,
+          },
+        });
+        updateSignalLifecycleDb(signalId, "EXECUTED");
+      }
+    } catch {
+      // non-fatal outcome attribution
     }
     this.refreshStrategyEvaluations(true);
   }
@@ -2685,6 +3342,8 @@ export class Engine {
                     t.close_error = "No closed PnL row found for recovered opening trade; accounting incomplete";
                     t.pnl_usdt = null;
                     t.realized_pnl = null;
+                    t.gross_pnl_usdt = null;
+                    t.net_pnl_usdt = null;
                     t.reconciled = false;
                     t.order_state = ord.status.toLowerCase() as any;
                     this.riskState.accounting_state = "INCOMPLETE";
@@ -2779,6 +3438,8 @@ export class Engine {
           t.close_error = "No closed PnL row found for vanished position; accounting incomplete";
           t.pnl_usdt = null;
           t.realized_pnl = null;
+          t.gross_pnl_usdt = null;
+          t.net_pnl_usdt = null;
           t.reconciled = false;
           this.riskState.accounting_state = "INCOMPLETE";
           this.riskState.accounting_error = `No closed PnL row for ${t.symbol} (${t.side})`;
@@ -3265,10 +3926,16 @@ export class Engine {
               if (t.symbol !== row.symbol) return false;
               if (t.status !== "closed" && t.status !== "open") return false;
               if (row.trade_id) {
+                const tid = String(row.trade_id);
                 if (
-                  String(t.order_id || "") === String(row.trade_id) ||
-                  String(t.client_order_id || "") === String(row.trade_id) ||
-                  (Array.isArray(t.exit_order_ids) && t.exit_order_ids.includes(String(row.trade_id)))
+                  String(t.order_id || "") === tid ||
+                  String(t.client_order_id || "") === tid ||
+                  String(t.sl_order_id || "") === tid ||
+                  String(t.sl_spawned_order_id || "") === tid ||
+                  String(t.tp_order_id || "") === tid ||
+                  String(t.tp_spawned_order_id || "") === tid ||
+                  (Array.isArray(t.exit_order_ids) && t.exit_order_ids.includes(tid)) ||
+                  (Array.isArray(t.partial_closes) && t.partial_closes.some((p) => String(p?.order_id || "") === tid))
                 ) {
                   matchedById = true;
                   return true;
@@ -3669,12 +4336,12 @@ export class Engine {
     const spec = (await import("./config.ts")).VENUES[venue];
     const client = this.makePrivateClient(key, secret, spec);
     const wallet = await client.getWalletBalance();
-    this.s.binance_keys[venue] = [key, secret];
     // Names come from config.ts, which is also what Settings reads on restart.
     const names = binanceKeyEnvNames(venue);
     const kEnv = names.key;
     const sEnv = names.secret;
     saveEnv({ [kEnv]: key, [sEnv]: secret });
+    this.s.binance_keys[venue] = [key, secret];
     const active = venue === this.s.venue;
     if (active) {
       this.privateClient = client;
@@ -3847,6 +4514,7 @@ export class Engine {
         );
       }
     }
+    const pending: Array<{ k: string; val: any }> = [];
     for (const [k, raw] of Object.entries(updates)) {
       if (!(k in stratKeys) || readOnlyKeys.has(k)) continue;
       const cur = (this.s as any)[k];
@@ -3878,12 +4546,15 @@ export class Engine {
         }
       }
       if (JSON.stringify(val) !== JSON.stringify(cur)) {
-        (this.s as any)[k] = val;
-        changed[k] = val;
-        const envKey = STRATEGY_ENV_MAP[k];
-        if (envKey) {
-          envOut[envKey] = typeof val === "boolean" ? (val ? "1" : "0") : Array.isArray(val) ? val.join(",") : String(val);
-        }
+        pending.push({ k, val });
+      }
+    }
+    for (const { k, val } of pending) {
+      (this.s as any)[k] = val;
+      changed[k] = val;
+      const envKey = STRATEGY_ENV_MAP[k];
+      if (envKey) {
+        envOut[envKey] = typeof val === "boolean" ? (val ? "1" : "0") : Array.isArray(val) ? val.join(",") : String(val);
       }
     }
     if ("consensus_mode" in changed && normalizeOperatingMode(this.s.consensus_mode) !== "SINGLE_PROVIDER") {
@@ -3985,12 +4656,12 @@ export class Engine {
     const neuralDecisionId = `ncd-${this.run.id}-${symbol}-${options.barTimeMs ?? Date.now()}`;
     const ncStartTs = Date.now();
     const requestedProvider = this.s.model_provider;
+    const effectivePrimaryProvider =
+      this.s.consensus_mode !== "CONSENSUS_DISABLED"
+        ? this.s.primary_provider || normalizeProviderId(requestedProvider) || "gemini"
+        : requestedProvider;
     const providerStage: NeuralCoreStage =
-      requestedProvider === "apple" || requestedProvider === "apple_bridge"
-        ? "AI_APPLE"
-        : requestedProvider === "openai_compatible"
-          ? "AI_SECONDARY"
-          : "AI_GEMINI";
+      effectivePrimaryProvider === "gemini" ? "AI_GEMINI" : "AI_PRIMARY";
 
     this.inflight.add(symbol);
     this.emit("settings", {});
@@ -4047,7 +4718,16 @@ export class Engine {
     let providerStageCompleted = false;
     try {
       const questions = buildQuestions(meta.sl_bp, meta.tp_bp, meta.horizon_min);
-      const snapshotId = `snap-${this.run.id}-${symbol}-${options.barTimeMs ?? Date.now()}`;
+      const snapBuiltAtMs = Date.now();
+      const decClosed = st.closedBars(this.s.decision_tf);
+      const latestClosedBarTsMs = decClosed.length ? Number(decClosed[decClosed.length - 1].t || 0) : 0;
+      const snapshotId = `snap-${this.run.id}-${symbol}-${options.barTimeMs ?? snapBuiltAtMs}`;
+      this.liveMarketSnapshots.set(symbol, {
+        snapshotId,
+        capturedAtMs: snapBuiltAtMs,
+        latestClosedBarTsMs,
+        decisionTf: this.s.decision_tf,
+      });
       const consensusMode: ConsensusOperatingMode = this.s.consensus_mode;
       const executionMode: "live" | "testnet" | "paper" =
         this.s.venue === "binance-testnet" ? "testnet" : "live";
@@ -4177,12 +4857,62 @@ export class Engine {
         const secondaryProv: SecondaryProviderKind = secStatus.provider;
         const canonicalMode = normalizeOperatingMode(consensusMode);
         const approvedProviders = (this.s.approved_providers?.length ? this.s.approved_providers : [primaryProv, secondaryProv]).map((p) => p.toLowerCase());
-        const requiredPair: AIProviderId[] =
-          canonicalMode === "SINGLE_PROVIDER"
-            ? [primaryProv]
-            : canonicalMode === "ADAPTIVE_PROVIDER"
-              ? Array.from(new Set([primaryProv, secondaryProv])).filter((p) => approvedProviders.includes(p))
-              : [primaryProv, secondaryProv];
+        const selectionReliability = this.getProviderReliabilityStats(Date.now());
+        const allCandidateIds: AIProviderId[] = ["gemini", "openai_compatible", "apple_bridge", "apple"];
+        const effectiveMinProviders =
+          consensusMode === "SINGLE_PROVIDER_FALLBACK" || canonicalMode === "SINGLE_PROVIDER"
+            ? 1
+            : this.s.min_providers;
+        const adaptiveTargetCount = Math.max(2, Math.min(approvedProviders.length || 2, effectiveMinProviders));
+        let preSelectionLog: ProviderSelectionRecord[] = [];
+        let adaptiveStandby: AIProviderId[] = [];
+        let adaptiveRoles: Record<string, "primary" | "secondary" | "fallback"> = {};
+        let requiredPair: AIProviderId[];
+        if (canonicalMode === "SINGLE_PROVIDER") {
+          requiredPair = [primaryProv];
+        } else if (canonicalMode === "ADAPTIVE_PROVIDER") {
+          const allHealthMap = this.providerRegistry?.getAllHealth() ?? ({} as Record<AIProviderId, ProviderHealthRecord>);
+          const sel = selectAdaptiveProviderCandidates({
+            approvedProviders,
+            preferredPrimary: primaryProv,
+            preferredSecondary: secondaryProv,
+            targetCount: adaptiveTargetCount,
+            candidates: allCandidateIds.map((id) => {
+              const ov = this.dualProviderOverrides?.[id];
+              const ad = this.providerRegistry?.getAdapter(id);
+              const cfg = ad?.getConfigurationStatus();
+              const h = allHealthMap[id];
+              const modelId = ov?.model || ad?.getIdentity().modelId || this.s.getModelId(id) || null;
+              const calKey = `${id}::${String(modelId || "").trim().toLowerCase()}`;
+              const rel = selectionReliability[calKey] ?? selectionReliability[id];
+              const configured = ov ? Boolean(ov.available) : Boolean(cfg?.configured);
+              const healthState = ov
+                ? ov.available
+                  ? "AVAILABLE"
+                  : "UNAVAILABLE"
+                : h?.state || (cfg?.configured ? "CONFIGURED" : "NOT_CONFIGURED");
+              return {
+                providerId: id,
+                modelId,
+                configured,
+                healthState,
+                latencyMs: h?.latencyMs ?? null,
+                calibrated: Boolean(rel && rel.calibrated && rel.status === "sufficient"),
+                sampleSize: rel?.sampleSize ?? 0,
+                unavailableReason: ov?.unavailableReason || h?.failureReason || cfg?.reason || null,
+              };
+            }),
+          });
+          requiredPair = sel.selected as AIProviderId[];
+          adaptiveStandby = sel.standby as AIProviderId[];
+          adaptiveRoles = sel.roles;
+          preSelectionLog = sel.selectionLog;
+          if (requiredPair.length === 0) {
+            requiredPair = Array.from(new Set([primaryProv, secondaryProv])).filter((p) => approvedProviders.includes(p));
+          }
+        } else {
+          requiredPair = [primaryProv, secondaryProv];
+        }
         const providerDisplayLabel = (prov: string): string => {
           const ad = this.providerRegistry?.getAdapter(prov);
           if (ad) {
@@ -4339,100 +5069,154 @@ export class Engine {
           };
         };
 
-        const rawProviderResults = await runIndependentConsensusForecast(
+        const consensusCallbacks = {
+          snapshotId,
+          symbol,
+          timeframe: this.s.decision_tf,
+          horizonMin: meta.horizon_min,
+          marketRegime: expectedRegime,
+          onProviderStart: (prov: string, model: string | undefined, fcId: string) => {
+            const role: "primary" | "secondary" | "fallback" =
+              canonicalMode === "ADAPTIVE_PROVIDER" && adaptiveRoles[prov]
+                ? adaptiveRoles[prov]
+                : prov === primaryProv
+                  ? "primary"
+                  : "secondary";
+            const isPrimaryRole = role === "primary" || prov === primaryProv;
+            const stage: NeuralCoreStage = isPrimaryRole
+              ? prov === "gemini"
+                ? "AI_GEMINI"
+                : "AI_PRIMARY"
+              : prov === "apple" || prov === "apple_bridge"
+                ? "AI_APPLE"
+                : "AI_SECONDARY";
+            this.emitNeural({
+              decisionId: neuralDecisionId,
+              timestamp: Date.now(),
+              symbol,
+              stage,
+              eventType: "started",
+              status: "processing",
+              durationMs: null,
+              provider: prov,
+              direction: null,
+              confidence: null,
+              expectedValue: null,
+              integrityState: null,
+              message: `${providerDisplayLabel(prov)} independent forecast started${role === "fallback" ? " (adaptive fallback)" : ""}`,
+              metadata: {
+                forecast_id: fcId,
+                snapshot_id: snapshotId,
+                model: model ?? null,
+                provider_name: providerDisplayLabel(prov),
+                role,
+              },
+            });
+          },
+          onProviderFinish: (pf: ProviderForecastInput) => {
+            this.updateProviderHealth(pf);
+            const role: "primary" | "secondary" | "fallback" =
+              canonicalMode === "ADAPTIVE_PROVIDER" && adaptiveRoles[pf.provider]
+                ? adaptiveRoles[pf.provider]
+                : pf.provider === primaryProv
+                  ? "primary"
+                  : "secondary";
+            const isPrimaryRole = role === "primary" || pf.provider === primaryProv;
+            const stage: NeuralCoreStage = isPrimaryRole
+              ? pf.provider === "gemini"
+                ? "AI_GEMINI"
+                : "AI_PRIMARY"
+              : pf.provider === "apple" || pf.provider === "apple_bridge"
+                ? "AI_APPLE"
+                : "AI_SECONDARY";
+            if (pf.status === "ok" && (isPrimaryRole || stage === providerStage)) {
+              providerStageCompleted = true;
+            }
+            const label = providerDisplayLabel(pf.provider);
+            const pDir =
+              pf.status === "ok" && pf.parsed?.direction?.p != null
+                ? Math.abs(pf.parsed.direction.p - 0.5) < 1e-6
+                  ? "FLAT"
+                  : pf.parsed.direction.p > 0.5
+                    ? "LONG"
+                    : "SHORT"
+                : null;
+            const pConf =
+              pf.status === "ok" && pf.parsed?.direction?.p != null
+                ? Math.max(pf.parsed.direction.p, 1 - pf.parsed.direction.p)
+                : null;
+            this.emitNeural({
+              decisionId: neuralDecisionId,
+              timestamp: Date.now(),
+              symbol,
+              stage,
+              eventType: pf.status === "ok" ? "completed" : pf.status === "unavailable" ? "skipped" : "failed",
+              status: pf.status === "ok" ? "completed" : pf.status === "unavailable" ? "unavailable" : "failed",
+              durationMs: pf.latencyMs,
+              provider: pf.provider,
+              direction: pDir,
+              confidence: pConf,
+              expectedValue: null,
+              integrityState: null,
+              message:
+                pf.status === "ok"
+                  ? `${label} returned ${pDir || "NEUTRAL"} in ${pf.latencyMs} ms`
+                  : `${label} ${pf.status}: ${redactSecrets(pf.error || "unavailable")}`,
+              metadata: {
+                forecast_id: pf.forecastId ?? null,
+                snapshot_id: pf.snapshotId ?? snapshotId,
+                model: pf.model ?? null,
+                provider_name: label,
+                role,
+                status: pf.status,
+                aborted: Boolean(pf.aborted),
+              },
+            });
+          },
+        };
+
+        let rawProviderResults = await runIndependentConsensusForecast(
           consensusSnapshot,
           requiredPair.map(buildProviderSpec),
           timeoutMs,
           {
-            snapshotId,
-            symbol,
-            timeframe: this.s.decision_tf,
-            horizonMin: meta.horizon_min,
-            marketRegime: expectedRegime,
+            ...consensusCallbacks,
             dedupeKey: `${snapshotId}:${this.s.decision_tf}`,
             dedupeMap: this.consensusInFlight,
-            onProviderStart: (prov, model, fcId) => {
-              const stage: NeuralCoreStage =
-                prov === "apple" || prov === "apple_bridge"
-                  ? "AI_APPLE"
-                  : prov === "openai_compatible"
-                    ? "AI_SECONDARY"
-                    : "AI_GEMINI";
-              this.emitNeural({
-                decisionId: neuralDecisionId,
-                timestamp: Date.now(),
-                symbol,
-                stage,
-                eventType: "started",
-                status: "processing",
-                durationMs: null,
-                provider: prov,
-                direction: null,
-                confidence: null,
-                expectedValue: null,
-                integrityState: null,
-                message: `${providerDisplayLabel(prov)} independent forecast started`,
-                metadata: {
-                  forecast_id: fcId,
-                  snapshot_id: snapshotId,
-                  model: model ?? null,
-                  provider_name: providerDisplayLabel(prov),
-                  role: prov === primaryProv ? "primary" : "secondary",
-                },
-              });
-            },
-            onProviderFinish: (pf) => {
-              this.updateProviderHealth(pf);
-              const stage: NeuralCoreStage =
-                pf.provider === "apple" || pf.provider === "apple_bridge"
-                  ? "AI_APPLE"
-                  : pf.provider === "openai_compatible"
-                    ? "AI_SECONDARY"
-                    : "AI_GEMINI";
-              if (pf.status === "ok" && stage === providerStage) {
-                providerStageCompleted = true;
-              }
-              const label = providerDisplayLabel(pf.provider);
-              const pDir =
-                pf.status === "ok" && pf.parsed?.direction?.p != null
-                  ? pf.parsed.direction.p >= 0.5
-                    ? "LONG"
-                    : "SHORT"
-                  : null;
-              const pConf =
-                pf.status === "ok" && pf.parsed?.direction?.p != null
-                  ? Math.max(pf.parsed.direction.p, 1 - pf.parsed.direction.p)
-                  : null;
-              this.emitNeural({
-                decisionId: neuralDecisionId,
-                timestamp: Date.now(),
-                symbol,
-                stage,
-                eventType: pf.status === "ok" ? "completed" : pf.status === "unavailable" ? "skipped" : "failed",
-                status: pf.status === "ok" ? "completed" : pf.status === "unavailable" ? "unavailable" : "failed",
-                durationMs: pf.latencyMs,
-                provider: pf.provider,
-                direction: pDir,
-                confidence: pConf,
-                expectedValue: null,
-                integrityState: null,
-                message:
-                  pf.status === "ok"
-                    ? `${label} returned ${pDir || "NEUTRAL"} in ${pf.latencyMs} ms`
-                    : `${label} ${pf.status}: ${redactSecrets(pf.error || "unavailable")}`,
-                metadata: {
-                  forecast_id: pf.forecastId ?? null,
-                  snapshot_id: pf.snapshotId ?? snapshotId,
-                  model: pf.model ?? null,
-                  provider_name: label,
-                  role: pf.provider === primaryProv ? "primary" : "secondary",
-                  status: pf.status,
-                  aborted: Boolean(pf.aborted),
-                },
-              });
-            },
           }
         );
+
+        // Adaptive runtime fallback: if initial batch falls short of target usable count, promote healthy approved standby provider(s) on the exact same frozen snapshot
+        if (canonicalMode === "ADAPTIVE_PROVIDER" && adaptiveStandby.length > 0) {
+          let usableSoFar = rawProviderResults.filter((r) => r.status === "ok" && Boolean(r.parsed)).length;
+          let standbyIdx = 0;
+          while (usableSoFar < adaptiveTargetCount && standbyIdx < adaptiveStandby.length) {
+            const needed = adaptiveTargetCount - usableSoFar;
+            const promote = adaptiveStandby.slice(standbyIdx, standbyIdx + needed);
+            standbyIdx += promote.length;
+            for (const pId of promote) {
+              adaptiveRoles[pId] = "fallback";
+              const existingIdx = preSelectionLog.findIndex((x) => x.provider === pId);
+              const rec: ProviderSelectionRecord = {
+                provider: pId,
+                model: this.dualProviderOverrides?.[pId]?.model || this.s.getModelId(pId) || null,
+                role: "fallback",
+                selected: true,
+                reason: `adaptive fallback promoted (${usableSoFar}/${adaptiveTargetCount} usable after prior batch)`,
+              };
+              if (existingIdx >= 0) preSelectionLog[existingIdx] = rec;
+              else preSelectionLog.push(rec);
+            }
+            const fallbackResults = await runIndependentConsensusForecast(
+              consensusSnapshot,
+              promote.map(buildProviderSpec),
+              timeoutMs,
+              consensusCallbacks
+            );
+            rawProviderResults = [...rawProviderResults, ...fallbackResults];
+            usableSoFar = rawProviderResults.filter((r) => r.status === "ok" && Boolean(r.parsed)).length;
+          }
+        }
 
         // Unwrap optional __meta envelope from provider responses cleanly without mutating parsed answer keys
         const normalizedInputs: ProviderForecastInput[] = rawProviderResults.map((pf) => {
@@ -4468,15 +5252,15 @@ export class Engine {
           requireCalibrationForLive: this.s.consensus_require_calibration_for_live,
           requireProviderMetadata: true,
           approvedProviders: this.s.approved_providers,
-          minProviders:
-            consensusMode === "SINGLE_PROVIDER_FALLBACK" || normalizeOperatingMode(consensusMode) === "SINGLE_PROVIDER"
-              ? 1
-              : this.s.min_providers,
+          minProviders: effectiveMinProviders,
           allowSingleProviderLive: this.s.consensus_live_single_confirmed,
           requiredProviders: requiredPair,
+          preSelectionLog,
           slBp: meta.sl_bp,
           tpBp: meta.tp_bp,
           costs: meta.costs,
+          costsLong: meta.costs_long,
+          costsShort: meta.costs_short,
           expectedSnapshotId: snapshotId,
           expectedSymbol: symbol,
           expectedTimeframe: this.s.decision_tf,
@@ -4544,7 +5328,7 @@ export class Engine {
           message:
             !consensusResult.consensusPerformed && canonicalMode === "SINGLE_PROVIDER"
               ? `Single-provider forecast (${consensusResult.direction}) · ${consensusResult.usableProviders.join("+") || this.s.primary_provider}`
-              : `${consensusResult.status} (${consensusResult.direction}) · ${consensusResult.usableProviders.length}/${requiredPair.length} providers · ${consensusResult.reasons[0] || ""}`.slice(0, 260),
+              : `${consensusResult.status} (${consensusResult.direction}) · ${consensusResult.usableProviders.length}/${rawProviderResults.length || requiredPair.length} providers · ${consensusResult.reasons[0] || ""}`.slice(0, 260),
           metadata: {
             consensus_id: consensusId,
             snapshot_id: snapshotId,
@@ -4690,11 +5474,13 @@ export class Engine {
 
         actualProvider = sysRes.actualProvider || requestedProvider;
         const actualStage: NeuralCoreStage =
-          actualProvider === "apple" || actualProvider === "apple_bridge"
-            ? "AI_APPLE"
-            : actualProvider === "openai_compatible"
-              ? "AI_SECONDARY"
-              : "AI_GEMINI";
+          sysRes.fallbackOccurred && actualProvider !== requestedProvider
+            ? actualProvider === "apple" || actualProvider === "apple_bridge"
+              ? "AI_APPLE"
+              : "AI_SECONDARY"
+            : actualProvider === "gemini"
+              ? "AI_GEMINI"
+              : "AI_PRIMARY";
         const aiDirRaw: "LONG" | "SHORT" = origParsed.direction.p >= 0.5 ? "LONG" : "SHORT";
         const aiConfRaw = origParsed.direction.p >= 0.5 ? origParsed.direction.p : 1 - origParsed.direction.p;
 
@@ -4784,9 +5570,13 @@ export class Engine {
             mirParsedForProbe = mParsed;
             usedParsed = symmetrizeParsed(origParsed, mParsed);
             symmetrized = true;
-            const origUp = (origParsed.direction?.p ?? 0.5) >= 0.5;
-            const mirDown = 1 - mParsed.direction.p >= 0.5;
-            mirrorAgree = origUp === mirDown;
+            const oP = origParsed.direction?.p ?? 0.5;
+            const mP = mParsed.direction.p;
+            const origTie = Math.abs(oP - 0.5) < 1e-6;
+            const mirTie = Math.abs(mP - 0.5) < 1e-6;
+            if (origTie && mirTie) mirrorAgree = true;
+            else if (origTie || mirTie) mirrorAgree = false;
+            else mirrorAgree = (oP > 0.5) === (1 - mP > 0.5);
           } else if (mIssues.length) {
             issues.push(...mIssues.map((m) => `mirror:${m}`));
           }
@@ -4935,15 +5725,36 @@ export class Engine {
       const pBig = pBigRaw != null && pBigBase != null ? wBig * pBigRaw + (1 - wBig) * pBigBase : pBigRaw;
 
       let expMoveInD: number | null = null;
+      let distRiskLong: ReturnType<typeof evaluateReturnDistributionRisk> | null = null;
+      let distRiskShort: ReturnType<typeof evaluateReturnDistributionRisk> | null = null;
       if (usedParsed.return_distribution?.probs) {
-        const mids = binMidpointsR(meta.sl_bp, meta.tp_bp);
-        expMoveInD = RETURN_BIN_IDS.reduce((acc, id, idx) => acc + (usedParsed.return_distribution!.probs![id] ?? 0) * mids[idx], 0);
+        distRiskLong = evaluateReturnDistributionRisk(usedParsed.return_distribution.probs, meta.sl_bp, meta.tp_bp, "long");
+        distRiskShort = evaluateReturnDistributionRisk(usedParsed.return_distribution.probs, meta.sl_bp, meta.tp_bp, "short");
+        expMoveInD = distRiskLong.expected_r;
       }
+      const evLongAdj = evLong != null ? evLong - (distRiskLong?.skew_penalty_r ?? 0) : null;
+      const evShortAdj = evShort != null ? evShort - (distRiskShort?.skew_penalty_r ?? 0) : null;
 
       // Phase 2 STEP 9: Risk & Integrity Authorization -> Position Direction Selection
-      const modelPreferred: "long" | "short" = (evLong ?? -99) >= (evShort ?? -99) ? "long" : "short";
-      const netBestRaw = modelPreferred === "long" ? evLong : evShort;
-      const chosenCosts = modelPreferred === "long" ? costsLong : costsShort;
+      // Use tail-skew-adjusted EV consistently and NEVER break exact ties toward LONG.
+      const effEvLong = evLongAdj ?? evLong;
+      const effEvShort = evShortAdj ?? evShort;
+      const evTie =
+        effEvLong == null || effEvShort == null || Math.abs(effEvLong - effEvShort) < 1e-6;
+      const modelPreferred: "long" | "short" | "flat" = evTie
+        ? "flat"
+        : effEvLong! > effEvShort!
+          ? "long"
+          : "short";
+      const netBestRaw =
+        modelPreferred === "long"
+          ? effEvLong
+          : modelPreferred === "short"
+            ? effEvShort
+            : effEvLong != null && effEvShort != null
+              ? Math.max(effEvLong, effEvShort)
+              : null;
+      const chosenCosts = modelPreferred === "short" ? costsShort : costsLong;
       this.emitNeural({
         decisionId: neuralDecisionId,
         timestamp: Date.now(),
@@ -4953,36 +5764,41 @@ export class Engine {
         status: "completed",
         durationMs: null,
         provider: null,
-        direction: modelPreferred === "long" ? "LONG" : "SHORT",
+        direction: modelPreferred === "long" ? "LONG" : modelPreferred === "short" ? "SHORT" : "FLAT",
         confidence: null,
         expectedValue: netBestRaw != null ? roundTo(netBestRaw, 3) : null,
         integrityState: integrity.state,
-        message: `Quant EV: L ${evLong != null ? evLong.toFixed(2) : "—"}R / S ${evShort != null ? evShort.toFixed(2) : "—"}R · costs ${chosenCosts.target_bp ?? "—"}/${chosenCosts.stop_bp ?? "—"} bp`,
+        message: `Quant EV: L ${effEvLong != null ? effEvLong.toFixed(2) : "—"}R / S ${effEvShort != null ? effEvShort.toFixed(2) : "—"}R · costs ${chosenCosts.target_bp ?? "—"}/${chosenCosts.stop_bp ?? "—"} bp`,
         metadata: {
           ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
           ev_short_r: evShort != null ? roundTo(evShort, 3) : null,
+          ev_long_adj_r: evLongAdj != null ? roundTo(evLongAdj, 3) : null,
+          ev_short_adj_r: evShortAdj != null ? roundTo(evShortAdj, 3) : null,
           ev_long_raw_r: evLongRaw != null ? roundTo(evLongRaw, 3) : null,
           ev_short_raw_r: evShortRaw != null ? roundTo(evShortRaw, 3) : null,
           target_bp: chosenCosts.target_bp ?? null,
           stop_bp: chosenCosts.stop_bp ?? null,
           time_bp: chosenCosts.time_bp ?? null,
+          funding_bp: chosenCosts.funding_bp ?? null,
           spread_bp: state.order_book?.spread_bp ?? null,
         },
       });
       const flowPreferred: "long" | "short" | null = meta.flow_score > 0.02 ? "long" : meta.flow_score < -0.02 ? "short" : null;
-      let candidateSide: "long" | "short" = modelPreferred;
+      let candidateSide: "long" | "short" = modelPreferred === "short" ? "short" : "long";
       const reasons: string[] = [];
 
       if (this.s.direction_source === "flow") {
         if (!flowPreferred) reasons.push("neutral order flow");
         else candidateSide = flowPreferred;
       } else if (this.s.direction_source === "agree") {
-        if (!flowPreferred || flowPreferred !== modelPreferred) {
+        if (!flowPreferred || modelPreferred === "flat" || flowPreferred !== modelPreferred) {
           reasons.push(`model (${modelPreferred}) & flow (${flowPreferred || "neutral"}) disagree`);
         }
+      } else if (modelPreferred === "flat") {
+        reasons.push("neutral expected value tie (no directional edge)");
       }
 
-      const bestEv = candidateSide === "long" ? evLong : evShort;
+      const bestEv = modelPreferred === "flat" ? netBestRaw : (candidateSide === "long" ? effEvLong : effEvShort);
       let action: "long" | "short" | "flat" = "flat";
       let strictAction: "long" | "short" | "flat" = "flat";
       let exploration = false;
@@ -5225,11 +6041,35 @@ export class Engine {
       if (candidateSide === "short" && !this.s.allow_short) {
         safetyReasons.push("shorts disabled");
       }
+      if (candidateSide === "short" && this.s.market_type === "spot") {
+        safetyReasons.push("spot market does not allow short entries");
+      }
 
-      const requiredEdgeR =
+      const regimeHurdle = this.getRegimeEdgeAdjustment(meta.regime);
+      const setupCal = this.getSetupQualityCalibration();
+      const setupBucket = setupQ < 2 ? "low" : setupQ < 3 ? "mid" : "high";
+      const setupBucketStats = setupCal.buckets[setupBucket];
+      const setupPenaltyR =
+        setupCal.n >= 25 && setupBucketStats.n >= 10 && setupBucketStats.mean_r != null && setupBucketStats.mean_r < -0.1
+          ? 0.05
+          : 0;
+      const baseRequiredEdgeR =
         integrity.state === "CAUTION"
           ? Math.max(this.s.min_edge_r, this.s.min_edge_r * integrity.evMarginMultiplier)
           : this.s.min_edge_r;
+      const requiredEdgeR = Math.max(baseRequiredEdgeR, regimeHurdle.effective_min_edge_r) + setupPenaltyR;
+
+      const chosenDistRisk = candidateSide === "long" ? distRiskLong : distRiskShort;
+      const bestEvAdj = candidateSide === "long" ? evLongAdj : evShortAdj;
+      if (chosenDistRisk && chosenDistRisk.skew_penalty_r > 0) {
+        issues.push(`tail_skew:${candidateSide}:-${chosenDistRisk.skew_penalty_r.toFixed(2)}R`);
+      }
+      if (regimeHurdle.hurdle_bump_r > 0) {
+        issues.push(`regime_hurdle:${regimeHurdle.regime}:+${regimeHurdle.hurdle_bump_r.toFixed(2)}R`);
+      }
+      if (setupPenaltyR > 0) {
+        issues.push(`setup_cal:${setupBucket}:+${setupPenaltyR.toFixed(2)}R`);
+      }
 
       if (this.s.trade_trigger === "events" && (!meta.events?.length || meta.events[0] === "none")) {
         alphaReasons.push("no market event");
@@ -5240,8 +6080,13 @@ export class Engine {
       if (this.s.require_big_move && pBig != null && pBigBase != null && pBig < pBigBase) {
         alphaReasons.push(`P(big move) ${(pBig * 100).toFixed(0)}% < base ${(pBigBase * 100).toFixed(0)}%`);
       }
-      if (bestEv == null || bestEv < requiredEdgeR) {
-        alphaReasons.push(`EV ${bestEv?.toFixed(2) ?? "—"}R < min ${requiredEdgeR.toFixed(2)}R`);
+      const evForGate = bestEvAdj ?? bestEv;
+      if (evForGate == null || evForGate < requiredEdgeR) {
+        const adjNote =
+          chosenDistRisk && chosenDistRisk.skew_penalty_r > 0 && bestEv != null
+            ? ` (raw ${bestEv.toFixed(2)}R, tail -${chosenDistRisk.skew_penalty_r.toFixed(2)}R)`
+            : "";
+        alphaReasons.push(`EV ${evForGate?.toFixed(2) ?? "—"}R${adjNote} < min ${requiredEdgeR.toFixed(2)}R`);
       }
       if (setupQ < this.s.min_setup_quality) {
         alphaReasons.push(`setup ${setupQ.toFixed(2)} < ${this.s.min_setup_quality}`);
@@ -5255,7 +6100,7 @@ export class Engine {
 
       reasons.push(...safetyReasons, ...alphaReasons);
 
-      // Phase 2 STEP 10: Position / Action Authorization
+      // Phase 2 STEP 10: Preliminary Strategy/Alpha Authorization (subject to hard Phase 4 quality gates below)
       if (reasons.length === 0 && integrity.allowLiveNormal) {
         strictAction = candidateSide;
         action = candidateSide;
@@ -5267,8 +6112,8 @@ export class Engine {
           isLiveVenue: this.s.venue === "binance",
           integrityState: integrity.state,
           bestEv,
-          evLong,
-          evShort,
+          evLong: effEvLong,
+          evShort: effEvShort,
           minLeanR: this.s.explore_min_lean_r,
           safetyReasons,
           alphaReasonsCount: alphaReasons.length,
@@ -5285,10 +6130,306 @@ export class Engine {
         }
       }
 
+      // Phase 4.1: Structured Market-Data Integrity, Honest Calibration Semantics & Authoritative Quality Gates
+      const nowMs = Date.now();
+      const marketTypeNorm: "futures" | "spot" = this.s.market_type === "spot" ? "spot" : "futures";
+      const decTfLabel = TF_LABEL[this.s.decision_tf] || this.s.decision_tf;
+      const decBars = st.bars[this.s.decision_tf] || [];
+      let barsMonotonic = true;
+      for (let bi = 1; bi < decBars.length; bi++) {
+        if (Number(decBars[bi]?.t ?? 0) <= Number(decBars[bi - 1]?.t ?? 0)) {
+          barsMonotonic = false;
+          break;
+        }
+      }
+      const unfinalizedCount = decBars.filter((b) => b.closed === false).length;
+      const decTfBlock = state.trend_by_timeframe?.[decTfLabel];
+      const indicatorsValid = Boolean(
+        decTfBlock &&
+        Number.isFinite(decTfBlock.atr14_pct) &&
+        Number.isFinite(decTfBlock.rsi14) &&
+        meta.sigma_bp != null &&
+        Number.isFinite(meta.sigma_bp) &&
+        meta.sigma_bp > 0
+      );
+      const equityForDepth = this.accountState?.wallet?.equity || 1000;
+      const slFracForDepth = Math.max(0.0005, meta.sl_bp / 10000);
+      const estNotionalForDepth = Math.min(
+        this.s.max_notional_usdt,
+        ((equityForDepth * this.s.risk_per_trade_pct) / 100) / slFracForDepth
+      );
+      const minRequiredDepthUsd = this.s.min_depth_mult > 0 ? estNotionalForDepth * this.s.min_depth_mult : 0;
+      const orderBookRequired = Boolean(
+        (this.s.entry_mode === "maker" && !this.s.maker_allow_market_fallback) ||
+        this.s.venue === "binance" ||
+        (this.s as any).require_order_book ||
+        activeStrategyId === "order-flow-imbalance-v1"
+      );
+      const maxTickerAgeGateS = Math.min(45, Math.max(15, this.s.signal_max_age_s || 45));
+      const maxBookAgeGateS =
+        this.s.entry_mode === "maker"
+          ? Math.max(1, this.s.maker_max_book_age_s || 15)
+          : Math.max(45, this.s.signal_max_age_s || 60);
+
+      const mdReport: MarketDataIntegrityReport = evaluateMarketDataIntegrity({
+        price: meta.price,
+        tickerAgeS: meta.freshness?.ticker_age_s ?? null,
+        maxTickerAgeS: maxTickerAgeGateS,
+        candlesFinalized: unfinalizedCount === 0,
+        decisionBarsCount: decBars.length,
+        minDecisionBars: 20,
+        candlesMonotonic: barsMonotonic,
+        candleGapsCount: Number(st.missing_candle_gaps?.[this.s.decision_tf] ?? 0),
+        requiredTimeframesPresent: Boolean(decTfBlock),
+        indicatorsValid,
+        orderBookRequired,
+        bookAvailable: Boolean(state.order_book?.available),
+        bookAgeS: meta.freshness?.book_age_s ?? null,
+        maxBookAgeS: maxBookAgeGateS,
+        spreadBp: state.order_book?.spread_bp ?? null,
+        maxSpreadBp: this.s.max_spread_bp,
+        depth10Usd: meta.depth10_usd ?? null,
+        minRequiredDepthUsd,
+        marketType: marketTypeNorm,
+        derivativesAvailable: Boolean(state.derivatives && state.derivatives.funding_rate_bp != null),
+        derivativesFresh: meta.freshness?.derivs_fresh,
+      });
+      if (mdReport.components.priceTicker?.status === "STALE_DATA") {
+        const ageTxt = meta.freshness?.ticker_age_s != null ? `${meta.freshness.ticker_age_s}s old` : "stale";
+        this.recordDiagnostic("market_data", "warn", `Blocked ${symbol} entry: stale market ticker (${ageTxt})`, symbol);
+      }
+
+      // Honest component-level calibration flags (never use default 0.5 weight as calibrated evidence)
+      const bracketCalReport = this.calibrator.report?.bracket;
+      const directionCalReport = this.calibrator.report?.direction;
+      const retDistCalReport = this.calibrator.report?.return_distribution;
+      const directionCalibrated = consensusResult
+        ? consensusResult.calibrated
+        : Boolean(directionCalReport?.fitted === true);
+      const bracketCalibrated = consensusResult
+        ? consensusResult.calibrated
+        : Boolean(bracketCalReport?.fitted === true);
+      const returnDistributionCalibrated = Boolean(retDistCalReport?.fitted === true);
+
+      const threeClass = deriveThreeClassProbabilities({
+        pUp,
+        longBracket: lbCal,
+        shortBracket: sbCal,
+        returnDistribution: usedParsed.return_distribution?.probs,
+        directionCalibrated,
+        bracketCalibrated,
+        returnDistributionCalibrated,
+      });
+      const providerCalibrated = consensusResult
+        ? consensusResult.calibrated
+        : Boolean(directionCalibrated && bracketCalibrated);
+      const signalCalibrated = Boolean(providerCalibrated && threeClass.probabilitiesCalibrated);
+      const rawReturnDistUsed = threeClass.probabilitySource === "return_distribution" && !returnDistributionCalibrated;
+      const calibrationSource = signalCalibrated
+        ? consensusResult
+          ? "provider_consensus+empirical"
+          : "empirical_calibrator"
+        : rawReturnDistUsed && providerCalibrated
+          ? "uncalibrated_return_distribution"
+          : "uncalibrated";
+      const rawConfidenceVal = roundTo(
+        Math.max(threeClass.probabilityUp, threeClass.probabilityDown, threeClass.probabilityNeutral),
+        4
+      );
+      const calibrationMetadata: CalibrationComponentMetadata = {
+        directionCalibrated,
+        bracketCalibrated,
+        returnDistributionCalibrated,
+        multiclassCalibrated: signalCalibrated,
+        providerCalibrated,
+        rawReturnDistributionUsed: rawReturnDistUsed,
+        probabilitiesCalibrated: threeClass.probabilitiesCalibrated,
+        calibrationSource,
+        rawConfidence: rawConfidenceVal,
+      };
+      const calibratedConfidenceVal = signalCalibrated
+        ? consensusResult?.confidence != null
+          ? roundTo(Math.min(consensusResult.confidence, rawConfidenceVal), 4)
+          : rawConfidenceVal
+        : null;
+
+      const entropy = computePredictiveEntropy(
+        threeClass.probabilityUp,
+        threeClass.probabilityDown,
+        threeClass.probabilityNeutral
+      );
+      const proposedSideForContract: "long" | "short" | "flat" =
+        action !== "flat" ? action : modelPreferred;
+      const featEv = extractFeatureEvidence(state, proposedSideForContract, decTfLabel);
+      const rewardRiskRatio = meta.sl_bp > 0 ? meta.tp_bp / meta.sl_bp : 0;
+      const isPaperOnlySig = Boolean(exploration && explorationModeClass === "paper_experimental");
+      const calibrationRequired = Boolean(
+        this.s.venue === "binance" &&
+        (consensusResult ? consensusResult.calibrationRequiredForLive : this.s.consensus_require_calibration_for_live)
+      );
+
+      const gateEval = evaluateSignalQualityGates({
+        dataIntegrityOk: mdReport.dataIntegrityOk,
+        snapshotFresh: mdReport.snapshotFresh,
+        tickerAgeS: meta.freshness?.ticker_age_s ?? null,
+        maxDataAgeS: maxTickerAgeGateS,
+        liquidityOk: mdReport.liquidityOk,
+        spreadBp: state.order_book?.spread_bp ?? null,
+        maxSpreadBp: this.s.max_spread_bp,
+        depth10Usd: meta.depth10_usd ?? null,
+        forecastValid: forecastValidation.ok,
+        integrityState: integrity.state,
+        calibrated: signalCalibrated,
+        calibrationRequired,
+        consensusOk: !consensusResult || consensusResult.authorized,
+        consensusStatus: consensusResult?.status ?? null,
+        strategyEligible: !stratSelection || (stratSelection.selectionStatus === "SELECTED" && Boolean(activeStrategyDirCompatible)),
+        strategyReason: activeStrategyDirReason,
+        netEvR: evForGate,
+        requiredEdgeR,
+        rewardRiskRatio,
+        regimeCompatible: !stratSelection || stratSelection.selectionStatus === "SELECTED",
+        marketRegime: String(meta.regime || "UNKNOWN"),
+        executionFeasible: !(candidateSide === "short" && (!this.s.allow_short || marketTypeNorm === "spot")),
+        executionReason:
+          candidateSide === "short" && marketTypeNorm === "spot"
+            ? "spot market does not allow short entries"
+            : candidateSide === "short" && !this.s.allow_short
+              ? "shorts disabled"
+              : null,
+        isPaperExploration: isPaperOnlySig,
+        marketDataReport: mdReport,
+      });
+
+      // MANDATORY AUTHORIZATION ENFORCEMENT:
+      // Any failed hard quality gate forces FLAT / REJECTED; high confidence or exploration never overrides it.
+      if (!gateEval.allHardPassed) {
+        action = "flat";
+        strictAction = "flat";
+        exploration = false;
+        explorationModeClass = "none";
+        for (const gr of gateEval.failedHardReasons) {
+          if (!reasons.includes(gr)) reasons.push(gr);
+        }
+      }
+
+      const signalId = `sig-${this.run.id}-${symbol}-${this.nextId.dec}-${nowMs}`;
+      const finalIsPaperOnly = Boolean(action !== "flat" && exploration && explorationModeClass === "paper_experimental");
+      const rawVenueAuth: SignalAuthorizationStatus | null = finalIsPaperOnly
+        ? "AUTHORIZED_PAPER"
+        : this.s.venue === "binance-testnet"
+          ? "AUTHORIZED_TESTNET"
+          : this.s.venue === "binance"
+            ? "AUTHORIZED_LIVE"
+            : null;
+      if (action !== "flat" && !rawVenueAuth) {
+        action = "flat";
+        strictAction = "flat";
+        exploration = false;
+        explorationModeClass = "none";
+        const venueErr = `unknown or unconfigured venue (${String(this.s.venue || "missing")})`;
+        if (!reasons.includes(venueErr)) reasons.push(venueErr);
+      }
+      const finalProposedSide: "long" | "short" | "flat" = action !== "flat" ? action : "flat";
+      const sigAction: SignalDecisionAction =
+        action === "long" ? "BUY" : action === "short" ? "SELL" : "FLAT";
+      const sigAuthStatus: SignalAuthorizationStatus =
+        action === "flat" || !rawVenueAuth ? "REJECTED" : rawVenueAuth;
+      const sigLifecycle: SignalLifecycleState =
+        action === "flat" ? "REJECTED" : "APPROVED";
+      const providerIdentities = consensusResult
+        ? consensusResult.usableProviders
+        : [sysRes.actualProvider || this.s.model_provider];
+      const modelIdentities = consensusResult
+        ? consensusResult.providersEvaluated
+            .filter((p) => p.usable)
+            .map((p) => String(p.model || p.provider))
+        : [String(sysRes.actualModel || this.kairos.model)];
+      const combinedRejectionReasons =
+        action === "flat"
+          ? Array.from(new Set([...gateEval.failedHardReasons, ...safetyReasons, ...alphaReasons, ...reasons.filter((r) => !r.startsWith("EV +"))]))
+          : [];
+      const signalContract: SignalContract = {
+        signalId,
+        decisionId: this.nextId.dec,
+        symbol,
+        marketType: marketTypeNorm,
+        direction: sigAction,
+        proposedSide: finalProposedSide,
+        forecastTimestamp: nowMs,
+        snapshotId,
+        snapshotTimestamp: snapBuiltAtMs,
+        expiresAt: nowMs + Math.max(60, this.s.signal_max_age_s || 120) * 1000,
+        strategyId: activeStrategyId,
+        strategyVersion: activeStrategyVersion,
+        providerIdentities,
+        modelIdentities,
+        forecastHorizon: meta.horizon_min,
+        targetReturnDef: `SL ${meta.sl_bp}bp / TP ${meta.tp_bp}bp bracket within ${meta.horizon_min}m`,
+        marketRegime: String(meta.regime || "UNKNOWN"),
+        probabilityUp: threeClass.probabilityUp,
+        probabilityDown: threeClass.probabilityDown,
+        probabilityNeutral: threeClass.probabilityNeutral,
+        expectedReturn: expMoveInD != null ? roundTo(expMoveInD, 4) : null,
+        expectedValue: evForGate != null ? roundTo(evForGate, 4) : bestEv != null ? roundTo(bestEv, 4) : null,
+        uncertainty: consensusResult?.disagreementScore != null
+          ? roundTo(Math.max(entropy, consensusResult.disagreementScore), 4)
+          : entropy,
+        confidence: calibratedConfidenceVal,
+        volatilityEstimate: meta.sigma_bp ?? null,
+        invalidationConditions: featEv.invalidationConditions,
+        supportingFeatures: featEv.supportingFeatures,
+        opposingFeatures: featEv.opposingFeatures,
+        riskMetadata: {
+          slBp: meta.sl_bp,
+          tpBp: meta.tp_bp,
+          rewardRiskRatio: roundTo(rewardRiskRatio, 3),
+          requiredEdgeR: Number.isFinite(requiredEdgeR) ? roundTo(requiredEdgeR, 3) : 0,
+          rawEvLongR: evLongRaw != null ? roundTo(evLongRaw, 4) : null,
+          rawEvShortR: evShortRaw != null ? roundTo(evShortRaw, 4) : null,
+          adjEvLongR: evLongAdj != null ? roundTo(evLongAdj, 4) : null,
+          adjEvShortR: evShortAdj != null ? roundTo(evShortAdj, 4) : null,
+          costEntryBp: chosenCosts.entry_bp ?? null,
+          costTargetBp: chosenCosts.target_bp ?? null,
+          costStopBp: chosenCosts.stop_bp ?? null,
+          costTimeBp: chosenCosts.time_bp ?? null,
+          fundingCostBp: chosenCosts.funding_bp ?? null,
+          spreadBp: state.order_book?.spread_bp ?? null,
+          depth10Usd: meta.depth10_usd ?? null,
+          tailSkewPenaltyR: chosenDistRisk?.skew_penalty_r ?? null,
+          riskScale: activeStrategyRiskScale ?? null,
+          costUncertaintyBp: (chosenCosts as any).uncertainty_bp ?? 0,
+        },
+        forecastValidationStatus: integrity.state,
+        authorizationStatus: sigAuthStatus,
+        lifecycleState: sigLifecycle,
+        qualityGates: gateEval.gates,
+        rejectionReasons: combinedRejectionReasons,
+        calibrated: signalCalibrated,
+        calibrationMetadata,
+        marketDataIntegrity: mdReport,
+        consensusStatus: consensusResult?.status ?? null,
+        consensusPerformed: consensusResult?.consensusPerformed ?? false,
+        providerConfigHash: this.getCurrentProviderConfigHash(),
+      };
+      const contractCheck = validateSignalContract(signalContract);
+      if (!contractCheck.ok) {
+        issues.push(...contractCheck.errors.map((e) => `contract:${e}`));
+        action = "flat";
+        strictAction = "flat";
+        exploration = false;
+        explorationModeClass = "none";
+        signalContract.direction = "FLAT";
+        signalContract.proposedSide = "flat";
+        signalContract.authorizationStatus = "REJECTED";
+        signalContract.lifecycleState = "REJECTED";
+        signalContract.rejectionReasons = Array.from(new Set([...signalContract.rejectionReasons, ...contractCheck.errors]));
+      }
+
       const rec: DecisionRecord = {
         id: this.nextId.dec++,
         run_id: this.run.id,
-        ts: Date.now() / 1000,
+        ts: nowMs / 1000,
         symbol,
         decision_tf: this.s.decision_tf,
         model_provider: this.s.model_provider,
@@ -5324,11 +6465,23 @@ export class Engine {
           reason: reasons.join(" · "),
           ev_long_r: evLong != null ? roundTo(evLong, 3) : null,
           ev_short_r: evShort != null ? roundTo(evShort, 3) : null,
+          ev_long_adj_r: evLongAdj != null ? roundTo(evLongAdj, 3) : null,
+          ev_short_adj_r: evShortAdj != null ? roundTo(evShortAdj, 3) : null,
           ev_long_raw_r: evLongRaw != null ? roundTo(evLongRaw, 3) : null,
           ev_short_raw_r: evShortRaw != null ? roundTo(evShortRaw, 3) : null,
           ev_long_base_r: evLongBase != null ? roundTo(evLongBase, 3) : null,
           ev_short_base_r: evShortBase != null ? roundTo(evShortBase, 3) : null,
           setup_quality: setupQ,
+          setup_quality_calibration: {
+            n: setupCal.n,
+            spearman_rho: setupCal.spearman_rho,
+            reliable: setupCal.reliable,
+            bucket: setupBucket,
+            bucket_mean_r: setupBucketStats.mean_r,
+            hurdle_bump_r: setupPenaltyR,
+          },
+          dist_risk: chosenDistRisk,
+          regime_hurdle: regimeHurdle,
           data_sufficient: true,
           integrity_state: integrity.state,
           integrity_reasons: integrity.reasons,
@@ -5414,6 +6567,10 @@ export class Engine {
           model_side: modelPreferred,
           symmetrized,
           mirror_agree: mirrorAgree,
+          signal_id: signalContract.signalId,
+          signal_lifecycle: signalContract.lifecycleState,
+          signal_contract: signalContract,
+          quality_gates: gateEval.gates,
           meta,
         },
         state_json: state,
@@ -5493,13 +6650,60 @@ export class Engine {
       this.validationEpoch++;
       this.last_decision_error = null;
       this.recordReadingFromDecision(rec, false);
+      try {
+        const initHistory = [
+          { from: null, to: "GENERATED", ts: nowMs, reason: "forecast generated" },
+          { from: "GENERATED", to: "VALIDATING", ts: nowMs, reason: "evaluating signal contract and quality gates" },
+          {
+            from: "VALIDATING",
+            to: signalContract.lifecycleState,
+            ts: nowMs,
+            reason:
+              signalContract.lifecycleState === "APPROVED"
+                ? `authorized (${signalContract.authorizationStatus})`
+                : signalContract.rejectionReasons[0] || "rejected by quality gates",
+          },
+        ];
+        recordSignalDb({
+          signal_id: signalContract.signalId,
+          decision_id: rec.id,
+          snapshot_id: signalContract.snapshotId,
+          symbol: signalContract.symbol,
+          market_type: signalContract.marketType,
+          direction: signalContract.direction,
+          proposed_side: signalContract.proposedSide,
+          strategy_id: signalContract.strategyId,
+          strategy_version: signalContract.strategyVersion,
+          market_regime: signalContract.marketRegime,
+          forecast_horizon: signalContract.forecastHorizon,
+          forecast_ts: signalContract.forecastTimestamp,
+          expires_at: signalContract.expiresAt,
+          probability_up: signalContract.probabilityUp,
+          probability_down: signalContract.probabilityDown,
+          probability_neutral: signalContract.probabilityNeutral,
+          expected_return: signalContract.expectedReturn,
+          expected_value: signalContract.expectedValue,
+          uncertainty: signalContract.uncertainty,
+          confidence: signalContract.confidence,
+          validation_status: signalContract.forecastValidationStatus,
+          authorization_status: signalContract.authorizationStatus,
+          lifecycle_state: signalContract.lifecycleState,
+          calibrated: signalContract.calibrated,
+          payload: {
+            ...(signalContract as unknown as Record<string, any>),
+            lifecycleHistory: initHistory,
+          },
+        });
+      } catch {
+        // non-fatal signal persistence
+      }
       this.scheduleSave();
       this.emit("decision", this.decisionView(rec));
 
-      const riskBlocked = action === "flat" && (safetyReasons.length > 0 || alphaReasons.length > 0);
+      const riskBlocked = action === "flat" && (gateEval.failedHardReasons.length > 0 || safetyReasons.length > 0 || alphaReasons.length > 0);
       const isPaperOnly = exploration && explorationModeClass === "paper_experimental";
       const finalDir = action === "long" ? "BUY" : action === "short" ? "SELL" : "FLAT";
-      const finalConf = action === "long" ? pUp : action === "short" ? 1 - pUp : Math.max(pUp, 1 - pUp);
+      const finalConf = signalContract.confidence;
       const riskStatus = action === "flat" ? "blocked" : isPaperOnly ? "paper_only" : "completed";
       this.emitNeural({
         decisionId: neuralDecisionId,
@@ -5512,17 +6716,22 @@ export class Engine {
         provider: null,
         direction: finalDir,
         confidence: finalConf,
-        expectedValue: bestEv != null ? roundTo(bestEv, 3) : null,
+        expectedValue: signalContract.expectedValue != null ? roundTo(signalContract.expectedValue, 3) : null,
         integrityState: integrity.state,
         message:
           action === "flat"
-            ? (safetyReasons[0] || alphaReasons[0] || reasons[0] || "Blocked by risk/integrity gates")
+            ? (gateEval.failedHardReasons[0] || safetyReasons[0] || alphaReasons[0] || reasons[0] || "Blocked by risk/quality gates")
             : isPaperOnly
               ? "Authorized for paper experimental exploration only"
-              : `Risk gates passed (req EV ≥ ${requiredEdgeR.toFixed(2)}R)`,
+              : `All quality & risk gates passed (req EV ≥ ${requiredEdgeR.toFixed(2)}R)`,
         metadata: {
+          signal_id: signalContract.signalId,
+          lifecycle_state: signalContract.lifecycleState,
+          authorization_status: signalContract.authorizationStatus,
           safety_reasons: safetyReasons,
           alpha_reasons: alphaReasons,
+          failed_hard_gates: gateEval.failedHardReasons,
+          quality_gates: gateEval.gates,
           required_edge_r: Number.isFinite(requiredEdgeR) ? roundTo(requiredEdgeR, 3) : null,
           exploration_mode_class: explorationModeClass,
         },
@@ -5538,14 +6747,30 @@ export class Engine {
         provider: sysRes.actualProvider || requestedProvider,
         direction: finalDir,
         confidence: finalConf,
-        expectedValue: bestEv != null ? roundTo(bestEv, 3) : null,
+        expectedValue: signalContract.expectedValue != null ? roundTo(signalContract.expectedValue, 3) : null,
         integrityState: integrity.state,
         message:
           action === "flat"
-            ? `FLAT — ${riskBlocked ? (reasons[0] || "rejected") : "no trade"}`
-            : `${finalDir} ${isPaperOnly ? "(paper)" : "authorized"} · EV ${bestEv != null ? `${bestEv >= 0 ? "+" : ""}${bestEv.toFixed(2)}R` : "—"}`,
+            ? `FLAT — ${riskBlocked ? (gateEval.failedHardReasons[0] || reasons[0] || "rejected") : "no trade"}`
+            : `${finalDir} ${isPaperOnly ? "(paper)" : "authorized"} · EV ${signalContract.expectedValue != null ? `${signalContract.expectedValue >= 0 ? "+" : ""}${signalContract.expectedValue.toFixed(2)}R` : "—"}`,
         metadata: {
           persistedDecisionId: rec.id,
+          signal_id: signalContract.signalId,
+          lifecycle_state: signalContract.lifecycleState,
+          authorization_status: signalContract.authorizationStatus,
+          calibrated: signalContract.calibrated,
+          calibration_source: signalContract.calibrationMetadata?.calibrationSource ?? "uncalibrated",
+          forecast_horizon_min: signalContract.forecastHorizon,
+          uncertainty: signalContract.uncertainty,
+          probability_distribution: {
+            up: signalContract.probabilityUp,
+            down: signalContract.probabilityDown,
+            neutral: signalContract.probabilityNeutral,
+          },
+          supporting_features: signalContract.supportingFeatures,
+          opposing_features: signalContract.opposingFeatures,
+          invalidation_conditions: signalContract.invalidationConditions,
+          rejection_reasons: signalContract.rejectionReasons,
           action,
           exploration,
           exploration_mode_class: explorationModeClass,
@@ -5996,14 +7221,12 @@ export class Engine {
       }
     } catch (lookupErr: any) {
       const msg = `Trade protection lookup failed on ${tr.symbol} (${tr.side}): ${String(lookupErr?.message || lookupErr)}`;
-      this.recordDiagnostic("order", "critical", msg, tr.symbol);
+      this.recordDiagnostic("order", "warn", msg, tr.symbol);
       tr.protection_verified = false;
       tr.reconciled = false;
-      if (tr.qty > 0) {
-        await this.emergencyCloseExposedPosition(tr, "protective_order_failure").catch(() => null);
-      } else {
-        await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
-      }
+      this.scheduleSave(true);
+      this.emit("trade", tr);
+      await this.syncAccount().catch((err: any) => { this.recordDiagnostic("reconciliation", "warn", `syncAccount failed: ${String(err?.message || err)}`); });
       return false;
     } finally {
       this.protectionInFlight.delete(tr.id);
@@ -6138,20 +7361,29 @@ export class Engine {
     tr.emergency_closed = true;
     tr.close_error = row ? null : "No closed PnL row found after emergency exit; accounting unverified";
     tr.exit_price = exitPx;
-    const finalGross = row ? Number(row.closed_pnl || 0) : Number(closeRes?.prevPosition?.unrealised_pnl || 0);
-    tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
-    tr.pnl_usdt = tr.gross_pnl_usdt;
-    tr.realized_pnl = tr.gross_pnl_usdt;
-    const entryFee = Number(tr.entry_fee ?? Math.max(0, (tr.fees ?? 0) - partialComm)) || 0;
-    const totalFees = row
-      ? roundTo(entryFee + partialComm + (row.close_fee || 0), 4)
-      : roundTo(entryFee + partialComm + (tr.qty || 0) * exitPx * (this.s.taker_fee_bp / 10000), 4);
-    tr.fees = totalFees;
-    tr.commissions_usdt = totalFees;
-    const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
-    syncTradeFinancialFields(tr, fMap.has(tr.id) ? fMap.get(tr.id)! : null);
-    tr.exit_fills = row?.fill_count || 1;
-    tr.reconciled = Boolean(row);
+    if (row) {
+      const finalGross = Number(row.closed_pnl || 0);
+      tr.gross_pnl_usdt = roundTo(finalGross + partialGross, 4);
+      tr.pnl_usdt = tr.gross_pnl_usdt;
+      tr.realized_pnl = tr.gross_pnl_usdt;
+      const entryFee = Number(tr.entry_fee ?? Math.max(0, (tr.fees ?? 0) - partialComm)) || 0;
+      const totalFees = roundTo(entryFee + partialComm + (row.close_fee || 0), 4);
+      tr.fees = totalFees;
+      tr.commissions_usdt = totalFees;
+      const fMap = attributeFundingFeesToTrades([tr], this.riskState?.income_ledger || [], tr.closed_ts);
+      syncTradeFinancialFields(tr, fMap.has(tr.id) ? fMap.get(tr.id)! : null);
+      tr.exit_fills = row.fill_count || 1;
+      tr.reconciled = true;
+    } else {
+      tr.gross_pnl_usdt = null;
+      tr.net_pnl_usdt = null;
+      tr.pnl_usdt = null;
+      tr.realized_pnl = null;
+      tr.exit_fills = null;
+      tr.reconciled = false;
+      this.riskState.accounting_state = "INCOMPLETE";
+      this.riskState.accounting_error = `No closed PnL row after emergency exit for ${tr.symbol} (${tr.side})`;
+    }
     this.resolveEmergencyFailuresForSide(tr.symbol, tr.side);
     this.refreshStrategyEvaluations(true);
     this.validationEpoch++;
@@ -6162,7 +7394,503 @@ export class Engine {
     return { closed: true, remainingSize: 0, error: null };
   }
 
+  private validatePreSubmissionExecution(
+    dec: DecisionRecord,
+    sc: SignalContract | undefined,
+    ctx: {
+      nowMs: number;
+      startKillEpoch: number;
+      allowExecutionPending?: boolean;
+      bboMidFallback?: number;
+      checkMarketData?: boolean;
+    }
+  ): {
+    ok: boolean;
+    kind: string;
+    reason: string;
+    targetLifecycle: "REJECTED" | "EXPIRED" | "INVALIDATED" | "CANCELLED";
+    allReasons?: string[];
+  } {
+    const nowSec = ctx.nowMs / 1000;
+    const dj = dec.decision_json || {};
+    const st = this.store.state[dec.symbol];
+    const marketTypeNorm: "futures" | "spot" = this.s.market_type === "spot" ? "spot" : "futures";
+
+    if (this.killEpoch !== ctx.startKillEpoch) {
+      return {
+        ok: false,
+        kind: "kill_switch",
+        reason: "kill switch activated prior to order submission",
+        targetLifecycle: "CANCELLED",
+      };
+    }
+    if (!this.s.trading_enabled || this.haltedReason || this.reconciliationPending || this.emergencyFailures.some((f) => !f.resolved)) {
+      const msg =
+        this.haltedReason ||
+        (this.reconciliationPending
+          ? "reconciliation pending"
+          : this.emergencyFailures.some((f) => !f.resolved)
+            ? "unresolved emergency closure failure"
+            : "trading disabled");
+      return { ok: false, kind: "trading_halt", reason: msg, targetLifecycle: "REJECTED" };
+    }
+    if (!Number.isFinite(dec.ts) || dec.ts <= 0 || dec.ts > nowSec + 15) {
+      return {
+        ok: false,
+        kind: "stale_signal",
+        reason: `invalid signal timestamp (${dec.ts})`,
+        targetLifecycle: "REJECTED",
+      };
+    }
+    const contractExpiresSec =
+      sc?.expiresAt != null && Number.isFinite(Number(sc.expiresAt))
+        ? Number(sc.expiresAt) / 1000
+        : 0;
+    const expiresAt = Number(dj.expires_at || contractExpiresSec || 0);
+    if (expiresAt > 0 && nowSec > expiresAt) {
+      return {
+        ok: false,
+        kind: "stale_signal",
+        reason: `signal expired ${(nowSec - expiresAt).toFixed(1)}s ago`,
+        targetLifecycle: "EXPIRED",
+      };
+    }
+    const signalAge = nowSec - dec.ts;
+    if (this.s.signal_max_age_s > 0 && signalAge > this.s.signal_max_age_s) {
+      return {
+        ok: false,
+        kind: "stale_signal",
+        reason: `signal age ${signalAge.toFixed(1)}s > max ${this.s.signal_max_age_s}s`,
+        targetLifecycle: "EXPIRED",
+      };
+    }
+
+    const dbAvail = getDbHealth().available;
+    const persistedSig = sc?.signalId ? readSignalByIdDb(sc.signalId) : null;
+    const authRes = verifyExecutionAuthorization({
+      signal: sc,
+      venue: this.s.venue,
+      symbol: dec.symbol,
+      marketType: marketTypeNorm,
+      action: dec.action,
+      persistedSignal: persistedSig,
+      requirePersistedRecord: dbAvail,
+      forExchangeOrder: true,
+      allowExecutionPending: ctx.allowExecutionPending,
+    });
+    if (!authRes.authorized || !sc) {
+      return {
+        ok: false,
+        kind: sc ? "gate_skip" : "contract_invalid",
+        reason: authRes.reasons[0] || "execution authorization failed",
+        targetLifecycle: authRes.targetLifecycle,
+        allReasons: authRes.reasons,
+      };
+    }
+
+    const isLiveVenue = this.s.venue === "binance";
+    const assignedStrategyId =
+      typeof dj.strategy_id === "string" && dj.strategy_id.trim()
+        ? dj.strategy_id.trim()
+        : sc.strategyId || null;
+    const decStrategyVersion =
+      typeof dj.strategy_version === "string" && dj.strategy_version.trim()
+        ? dj.strategy_version.trim()
+        : null;
+    const decConfigVersion =
+      typeof dj.strategy_config_version === "string" && dj.strategy_config_version.trim()
+        ? dj.strategy_config_version.trim()
+        : null;
+    const hasExplicitDirPref = Object.prototype.hasOwnProperty.call(dj, "strategy_directional_preference");
+    const hasExplicitStrategyField =
+      Object.prototype.hasOwnProperty.call(dj, "strategy_selection_status") ||
+      Object.prototype.hasOwnProperty.call(dj, "strategy_id") ||
+      Object.prototype.hasOwnProperty.call(dj, "strategy_version") ||
+      Object.prototype.hasOwnProperty.call(dj, "strategy_config_version") ||
+      hasExplicitDirPref;
+
+    if (!dj.exploration) {
+      if (
+        dj.consensus_mode &&
+        dj.consensus_mode !== "CONSENSUS_DISABLED" &&
+        dj.consensus_authorized !== true
+      ) {
+        const cReason =
+          Array.isArray(dj.consensus_reasons) && dj.consensus_reasons[0]
+            ? String(dj.consensus_reasons[0])
+            : `consensus ${dj.consensus_status || "blocked"}`;
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: `dual-AI consensus blocked entry: ${cReason}`,
+          targetLifecycle: "REJECTED",
+        };
+      }
+      if (dj.consensus_mode === "DUAL_PROVIDER_REQUIRED" && dj.consensus_status !== "AGREEMENT") {
+        const cReason =
+          Array.isArray(dj.consensus_reasons) && dj.consensus_reasons[0]
+            ? String(dj.consensus_reasons[0])
+            : `consensus status ${dj.consensus_status || "missing"}`;
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: `dual-AI consensus requires AGREEMENT: ${cReason}`,
+          targetLifecycle: "REJECTED",
+        };
+      }
+      if (
+        this.s.strategy_selection_enabled &&
+        dj.strategy_selection_status !== undefined &&
+        dj.strategy_selection_status !== "SELECTED"
+      ) {
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: `strategy selection ${dj.strategy_selection_status} (${dj.strategy_selection_reason || "no eligible strategy"})`,
+          targetLifecycle: "REJECTED",
+        };
+      }
+      if (this.s.strategy_selection_enabled && (isLiveVenue || hasExplicitStrategyField) && !assignedStrategyId) {
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: "no eligible strategy assigned to decision",
+          targetLifecycle: "REJECTED",
+        };
+      }
+      if (this.s.strategy_selection_enabled && isLiveVenue && dj.strategy_selection_status !== "SELECTED") {
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: "live entry requires verified strategy_selection_status=SELECTED",
+          targetLifecycle: "REJECTED",
+        };
+      }
+      if (this.s.strategy_selection_enabled && isLiveVenue && (!decStrategyVersion || !decConfigVersion)) {
+        return {
+          ok: false,
+          kind: "gate_skip",
+          reason: "live entry missing required strategy_version or strategy_config_version",
+          targetLifecycle: "REJECTED",
+        };
+      }
+      const rawSelTs = dj.strategy_selection_ts ?? dj.strategy_evaluated_at;
+      if (rawSelTs !== undefined && rawSelTs !== null) {
+        const selTsNum = Number(rawSelTs);
+        const selTsSec = selTsNum > 1e11 ? selTsNum / 1000 : selTsNum;
+        if (!Number.isFinite(selTsSec) || selTsSec <= 0 || selTsSec > nowSec + 15) {
+          return {
+            ok: false,
+            kind: "stale_signal",
+            reason: `invalid strategy_selection_ts (${String(rawSelTs)})`,
+            targetLifecycle: "INVALIDATED",
+          };
+        }
+        const selAge = nowSec - selTsSec;
+        if (this.s.signal_max_age_s > 0 && selAge > this.s.signal_max_age_s) {
+          return {
+            ok: false,
+            kind: "stale_signal",
+            reason: `strategy selection expired (age ${selAge.toFixed(1)}s > max ${this.s.signal_max_age_s}s)`,
+            targetLifecycle: "EXPIRED",
+          };
+        }
+      }
+      if (this.s.strategy_selection_enabled && (hasExplicitDirPref || isLiveVenue)) {
+        const execDirCompat = checkStrategyDirectionCompatibility(dj.strategy_directional_preference, dec.action);
+        if (!execDirCompat.compatible) {
+          return {
+            ok: false,
+            kind: "gate_skip",
+            reason: execDirCompat.reason,
+            targetLifecycle: "REJECTED",
+          };
+        }
+      }
+      if (assignedStrategyId) {
+        const stratRec = this.adaptiveStrategy.registry.get(assignedStrategyId);
+        if (!stratRec && this.s.strategy_selection_enabled) {
+          return {
+            ok: false,
+            kind: "signal_invalidated",
+            reason: `assigned strategy ${assignedStrategyId} not found in registry`,
+            targetLifecycle: "INVALIDATED",
+          };
+        }
+        if (stratRec) {
+          const allowedStates = new Set<string>(["ACTIVE"]);
+          if (this.s.allow_degraded_strategy_entries) allowedStates.add("DEGRADED");
+          if (!isLiveVenue) {
+            allowedStates.add("TESTNET_VALIDATED");
+            allowedStates.add("APPROVED");
+          }
+          if (!allowedStates.has(stratRec.lifecycle_state)) {
+            return {
+              ok: false,
+              kind: "signal_invalidated",
+              reason: `strategy ${stratRec.name} is ${stratRec.lifecycle_state} (${stratRec.suspended_reason || "approval required"})`,
+              targetLifecycle: "INVALIDATED",
+            };
+          }
+          if (decStrategyVersion !== null && decStrategyVersion !== stratRec.version) {
+            return {
+              ok: false,
+              kind: "signal_invalidated",
+              reason: `strategy version mismatch for ${assignedStrategyId}: decision=${decStrategyVersion}, registry=${stratRec.version}`,
+              targetLifecycle: "INVALIDATED",
+            };
+          }
+          const currentConfigVersion = resolveStrategyConfigVersion(stratRec);
+          if (decConfigVersion !== null && decConfigVersion !== currentConfigVersion) {
+            return {
+              ok: false,
+              kind: "signal_invalidated",
+              reason: `strategy config version mismatch for ${assignedStrategyId}: decision=${decConfigVersion}, registry=${currentConfigVersion}`,
+              targetLifecycle: "INVALIDATED",
+            };
+          }
+        }
+      }
+    }
+
+    const liveStratRec = sc.strategyId ? this.adaptiveStrategy.registry.get(sc.strategyId) : null;
+    const liveStratId = liveStratRec ? liveStratRec.strategy_id : sc.strategyId;
+    const liveStratVer = liveStratRec ? liveStratRec.version : sc.strategyVersion;
+    const liveRegime = this.latest_state[dec.symbol]?.meta?.regime ?? null;
+    const evGate = Array.isArray(sc.qualityGates) ? sc.qualityGates.find((g) => g.gate === "net_expected_value") : undefined;
+    const enforceNetEv = sc.authorizationStatus !== "AUTHORIZED_PAPER" && evGate?.hard !== false;
+    const liveNetEv = enforceNetEv
+      ? dec.action === "long"
+        ? (dj.ev_long_adj_r ?? dj.ev_long_r ?? null)
+        : (dj.ev_short_adj_r ?? dj.ev_short_r ?? null)
+      : null;
+
+    const snapMeta = this.getCurrentMarketSnapshotMeta(dec.symbol);
+    const snapOriginMs =
+      sc.snapshotTimestamp != null && Number.isFinite(sc.snapshotTimestamp)
+        ? sc.snapshotTimestamp
+        : sc.forecastTimestamp;
+    const snapshotAgeMs = Math.max(0, ctx.nowMs - snapOriginMs);
+    const maxSnapshotAgeMs = Math.max(1000, (this.s.signal_max_age_s || 60) * 1000);
+
+    const inv = shouldInvalidateSignal({
+      signal: sc,
+      currentSnapshotId: snapMeta.snapshotId ?? undefined,
+      snapshotAgeMs,
+      maxSnapshotAgeMs,
+      currentStrategyId: liveStratId,
+      currentStrategyVersion: liveStratVer,
+      currentMarketRegime: liveRegime,
+      currentNetEvR: liveNetEv,
+      currentProviderConfigHash: this.getCurrentProviderConfigHash(),
+      riskConditionChanged: Boolean(this.haltedReason || this.reconciliationPending || !this.s.trading_enabled),
+      nowMs: ctx.nowMs,
+    });
+    if (inv.invalid) {
+      const target = inv.targetState ?? "INVALIDATED";
+      return {
+        ok: false,
+        kind: target === "EXPIRED" ? "stale_signal" : "signal_invalidated",
+        reason: inv.reasons.join("; "),
+        targetLifecycle: target,
+        allReasons: inv.reasons,
+      };
+    }
+
+    if (ctx.checkMarketData) {
+      const hasMarketContext = Boolean(
+        this.store.ws_messages > 0 ||
+        (st &&
+          (st.ticker_ts > 0 ||
+            st.testnet_ticker_ts > 0 ||
+            st.book_ts > 0 ||
+            Object.keys(st.ticker || {}).length > 0 ||
+            st.bids.length > 0)) ||
+        dec.state_json != null
+      );
+      if (hasMarketContext) {
+        const fresh = st?.freshnessSummary(nowSec);
+        if (!fresh || fresh.ticker_age_s == null || fresh.ticker_age_s > 45) {
+          return {
+            ok: false,
+            kind: "stale_signal",
+            reason: `stale market ticker (${fresh?.ticker_age_s ?? "missing"}s)`,
+            targetLifecycle: "INVALIDATED",
+          };
+        }
+        if (this.s.entry_mode === "maker") {
+          const makerAgeLimit = Math.max(1, this.s.maker_max_book_age_s || 15);
+          if (fresh.book_age_s == null || fresh.book_age_s > makerAgeLimit) {
+            if (!this.s.maker_allow_market_fallback) {
+              return {
+                ok: false,
+                kind: "stale_signal",
+                reason: `maker mode requires fresh orderbook (${fresh.book_age_s ?? "missing"}s > ${makerAgeLimit}s)`,
+                targetLifecycle: "INVALIDATED",
+              };
+            }
+          }
+        }
+        const execOrderBookRequired = Boolean(
+          (this.s.entry_mode === "maker" && !this.s.maker_allow_market_fallback) ||
+            this.s.venue === "binance" ||
+            (this.s as any).require_order_book ||
+            dj.strategy_id === "order-flow-imbalance-v1"
+        );
+        if (execOrderBookRequired && (!st?.bids?.length || !st?.asks?.length)) {
+          return {
+            ok: false,
+            kind: "gate_skip",
+            reason: "required order book unavailable at execution",
+            targetLifecycle: "REJECTED",
+          };
+        }
+
+        const decBars = st?.bars?.[this.s.decision_tf] || [];
+        if (decBars.length > 0 || sc.marketDataIntegrity != null) {
+          const decTfLabel = TF_LABEL[this.s.decision_tf] || this.s.decision_tf;
+          const livePreview = this.latest_state[dec.symbol];
+          const decTfBlock = livePreview?.state?.trend_by_timeframe?.[decTfLabel];
+          const liveMeta = livePreview?.meta;
+          let barsMonotonic = true;
+          for (let bi = 1; bi < decBars.length; bi++) {
+            if (Number(decBars[bi]?.t ?? 0) <= Number(decBars[bi - 1]?.t ?? 0)) {
+              barsMonotonic = false;
+              break;
+            }
+          }
+          const unfinalizedCount = decBars.filter((b) => b.closed === false).length;
+          const lastBarPrice = Number(decBars[decBars.length - 1]?.c || 0);
+          const bookMidPx =
+            st?.bids?.length && st?.asks?.length ? (st.bids[0][0] + st.asks[0][0]) / 2 : null;
+          const bookSpr =
+            bookMidPx && bookMidPx > 0
+              ? ((st.asks[0][0] - st.bids[0][0]) / bookMidPx) * 10000
+              : null;
+          const maxTickerAgeGateS = Math.min(45, Math.max(15, this.s.signal_max_age_s || 45));
+          const maxBookAgeGateS =
+            this.s.entry_mode === "maker"
+              ? Math.max(1, this.s.maker_max_book_age_s || 15)
+              : Math.max(45, this.s.signal_max_age_s || 60);
+          const equityForDepth = this.accountState?.wallet?.equity || 1000;
+          const slFracForDepth = Math.max(0.0005, (dec.sl_bp || 40) / 10000);
+          const estNotionalForDepth = Math.min(
+            this.s.max_notional_usdt,
+            ((equityForDepth * this.s.risk_per_trade_pct) / 100) / slFracForDepth
+          );
+          const minReqDepth = this.s.min_depth_mult > 0 ? estNotionalForDepth * this.s.min_depth_mult : 0;
+          const liveMd = evaluateMarketDataIntegrity({
+            price: Number(st?.ticker?.lastPrice || st?.testnet_ticker?.lastPrice || lastBarPrice || dec.price),
+            tickerAgeS: fresh.ticker_age_s,
+            maxTickerAgeS: maxTickerAgeGateS,
+            candlesFinalized: decBars.length > 0 ? unfinalizedCount === 0 : true,
+            decisionBarsCount: decBars.length,
+            minDecisionBars: 20,
+            candlesMonotonic: barsMonotonic,
+            candleGapsCount: Number(st?.missing_candle_gaps?.[this.s.decision_tf] ?? 0),
+            requiredTimeframesPresent: livePreview ? Boolean(decTfBlock) : decBars.length >= 20,
+            indicatorsValid: liveMeta
+              ? Boolean(
+                  decTfBlock &&
+                    Number.isFinite(decTfBlock.atr14_pct) &&
+                    Number.isFinite(decTfBlock.rsi14) &&
+                    liveMeta.sigma_bp != null &&
+                    Number.isFinite(liveMeta.sigma_bp) &&
+                    liveMeta.sigma_bp > 0
+                )
+              : decBars.length >= 20,
+            orderBookRequired: execOrderBookRequired,
+            bookAvailable: Boolean(st?.bids?.length && st?.asks?.length),
+            bookAgeS: fresh.book_age_s,
+            maxBookAgeS: maxBookAgeGateS,
+            spreadBp: bookSpr,
+            maxSpreadBp: this.s.max_spread_bp,
+            depth10Usd: liveMeta?.depth10_usd ?? sc.riskMetadata?.depth10Usd ?? null,
+            minRequiredDepthUsd: minReqDepth,
+            marketType: marketTypeNorm,
+            derivativesAvailable: livePreview
+              ? Boolean(livePreview.state?.derivatives && livePreview.state.derivatives.funding_rate_bp != null)
+              : true,
+            derivativesFresh: livePreview ? fresh.derivs_fresh : true,
+          });
+          if (!liveMd.dataIntegrityOk || !liveMd.snapshotFresh || !liveMd.liquidityOk) {
+            return {
+              ok: false,
+              kind: "stale_signal",
+              reason: liveMd.reasons[0] || "live market-data integrity check failed",
+              targetLifecycle: "INVALIDATED",
+              allReasons: liveMd.reasons,
+            };
+          }
+        }
+      }
+
+      const tn = st?.testnet_ticker;
+      const mainPx = Number(st?.ticker?.lastPrice || 0);
+      const livePx = Number(tn?.lastPrice || mainPx || ctx.bboMidFallback || 0);
+      if (livePx > 0 && dec.price > 0 && this.s.max_signal_drift_bp > 0) {
+        const driftBp = Math.abs((livePx / dec.price - 1) * 10000);
+        if (driftBp > this.s.max_signal_drift_bp) {
+          return {
+            ok: false,
+            kind: "stale_signal",
+            reason: `price drifted ${driftBp.toFixed(1)}bp > max ${this.s.max_signal_drift_bp}bp`,
+            targetLifecycle: "INVALIDATED",
+          };
+        }
+      }
+      if (st?.bids?.length && st?.asks?.length && st.bids[0][0] > 0 && st.asks[0][0] > 0) {
+        const bookMid = (st.bids[0][0] + st.asks[0][0]) / 2;
+        if (bookMid > 0) {
+          const bookSpr = ((st.asks[0][0] - st.bids[0][0]) / bookMid) * 10000;
+          if (bookSpr > this.s.max_spread_bp) {
+            return {
+              ok: false,
+              kind: "gate_skip",
+              reason: `orderbook spread ${bookSpr.toFixed(1)}bp > ${this.s.max_spread_bp}bp`,
+              targetLifecycle: "INVALIDATED",
+            };
+          }
+        }
+      }
+      if (tn?.bid1Price && tn?.ask1Price) {
+        const mid = (Number(tn.bid1Price) + Number(tn.ask1Price)) / 2;
+        if (mid > 0) {
+          const spr = ((Number(tn.ask1Price) - Number(tn.bid1Price)) / mid) * 10000;
+          if (spr > this.s.max_testnet_spread_bp) {
+            return {
+              ok: false,
+              kind: "gate_skip",
+              reason: `venue spread ${spr.toFixed(1)}bp > ${this.s.max_testnet_spread_bp}bp`,
+              targetLifecycle: "INVALIDATED",
+            };
+          }
+        }
+      }
+      const divRefPx = mainPx > 0 ? mainPx : dec.price;
+      if (tn?.lastPrice && divRefPx > 0) {
+        const divBp = Math.abs((Number(tn.lastPrice) / divRefPx - 1) * 10000);
+        if (divBp > this.s.max_venue_divergence_bp) {
+          return {
+            ok: false,
+            kind: "gate_skip",
+            reason: `venue divergence ${divBp.toFixed(1)}bp > ${this.s.max_venue_divergence_bp}bp`,
+            targetLifecycle: "INVALIDATED",
+          };
+        }
+      }
+    }
+
+    return { ok: true, kind: "ok", reason: "authorized", targetLifecycle: "REJECTED" };
+  }
+
   private async executeSignal(dec: DecisionRecord): Promise<void> {
+    const preDj = dec.decision_json || {};
+    const preSigId = String(preDj.signal_id || preDj.signal_contract?.signalId || "");
+    if (preSigId && this.executingSignalIds.has(preSigId)) {
+      this.recordDiagnostic("order", "warn", `Rejected duplicate concurrent execution for ${dec.symbol} (${preSigId})`, dec.symbol);
+      return;
+    }
     const prev = this.execChain;
     let release!: () => void;
     this.execChain = new Promise<void>((r) => {
@@ -6191,7 +7919,28 @@ export class Engine {
       }
     };
     const execNeuralId = this.decisionNeuralIds.get(dec.id) || `ncd-dec-${dec.id}`;
-    const rejectSignal = (kind: string, reason: string) => {
+    const dj = dec.decision_json || {};
+    const originSigId = String(dj.signal_id || dj.signal_contract?.signalId || "");
+    const rejectSignal = (
+      kind: string,
+      reason: string,
+      targetLifecycle: "REJECTED" | "EXPIRED" | "INVALIDATED" | "CANCELLED" = "REJECTED",
+      allReasons?: string[]
+    ) => {
+      if (originSigId) {
+        updateSignalLifecycleDb(originSigId, targetLifecycle, reason, {
+          authorizationStatus: "REJECTED",
+          reasons: allReasons && allReasons.length ? allReasons : [reason],
+        });
+        dj.signal_lifecycle = targetLifecycle;
+        if (dj.signal_contract) {
+          dj.signal_contract.lifecycleState = targetLifecycle;
+          dj.signal_contract.authorizationStatus = "REJECTED";
+          dj.signal_contract.rejectionReasons = Array.from(
+            new Set([...(dj.signal_contract.rejectionReasons || []), ...(allReasons && allReasons.length ? allReasons : [reason])])
+          );
+        }
+      }
       this.recordDiagnostic("order", "warn", `Rejected ${dec.symbol} ${dec.action}: ${reason}`, dec.symbol);
       this.emit("event", this.recordEvent("warn", kind, `Rejected ${dec.symbol}: ${reason}`, dec.symbol));
       this.emitNeural({
@@ -6206,26 +7955,43 @@ export class Engine {
         direction: dec.action === "long" ? "BUY" : "SELL",
         confidence: null,
         expectedValue: null,
-        integrityState: dec.decision_json?.integrity_state ?? null,
+        integrityState: dj.integrity_state ?? null,
         message: `Execution blocked (${kind}): ${reason}`,
+        metadata: originSigId ? { signal_id: originSigId, lifecycle_state: targetLifecycle, reason } : { reason },
       });
     };
 
+    const sc = dj.signal_contract as SignalContract | undefined;
+    const sigIdForLock = String(sc?.signalId || originSigId || "");
+    if (sigIdForLock && this.executingSignalIds.has(sigIdForLock)) {
+      rejectSignal("duplicate_signal", `concurrent execution already in flight for ${sigIdForLock}`, "REJECTED");
+      return;
+    }
+    if (
+      this.trades.some(
+        (t) =>
+          (sigIdForLock && t.signal_id === sigIdForLock) ||
+          (dec.id > 0 && t.decision_id === dec.id && (t.status === "opening" || t.status === "open" || t.status === "closed"))
+      )
+    ) {
+      rejectSignal("duplicate_signal", `signal ${sigIdForLock || dec.id} already executed/opening`, "REJECTED");
+      return;
+    }
+    if (sigIdForLock) this.executingSignalIds.add(sigIdForLock);
+    this.activeExecutionDecisions.set(dec.id, dec);
+
     try {
-      // 1. Queued signal expiration & timestamp validation immediately prior to execution
-      const nowSec = Date.now() / 1000;
-      if (!Number.isFinite(dec.ts) || dec.ts <= 0 || dec.ts > nowSec + 15) {
-        rejectSignal("stale_signal", `invalid signal timestamp (${dec.ts})`);
-        return;
-      }
-      const expiresAt = Number(dec.decision_json?.expires_at || 0);
-      if (expiresAt > 0 && nowSec > expiresAt) {
-        rejectSignal("stale_signal", `signal expired ${(nowSec - expiresAt).toFixed(1)}s ago`);
-        return;
-      }
-      const signalAge = nowSec - dec.ts;
-      if (this.s.signal_max_age_s > 0 && signalAge > this.s.signal_max_age_s) {
-        rejectSignal("stale_signal", `signal age ${signalAge.toFixed(1)}s > max ${this.s.signal_max_age_s}s`);
+      // 1. Phase 4.2 Mandatory SignalContract, Strict Venue Authorization, Snapshot & Strategy Pre-Check
+      const nowMsExec = Date.now();
+      const nowSec = nowMsExec / 1000;
+      const preCheck = this.validatePreSubmissionExecution(dec, sc, {
+        nowMs: nowMsExec,
+        startKillEpoch,
+        allowExecutionPending: false,
+        checkMarketData: false,
+      });
+      if (!preCheck.ok) {
+        rejectSignal(preCheck.kind, preCheck.reason, preCheck.targetLifecycle, preCheck.allReasons);
         return;
       }
 
@@ -6236,68 +8002,22 @@ export class Engine {
       const bboPre = await this.getVenueBbo(dec.symbol, false);
       const bboMidPre = bboPre.bid1 > 0 && bboPre.ask1 > 0 ? (bboPre.bid1 + bboPre.ask1) / 2 : 0;
 
-      // 2. Market data freshness, live spread & price drift validation (post-mutex!)
-      const hasMarketContext = Boolean(
-        this.store.ws_messages > 0 ||
-        (st && (st.ticker_ts > 0 || st.testnet_ticker_ts > 0 || st.book_ts > 0 || Object.keys(st.ticker || {}).length > 0 || st.bids.length > 0)) ||
-        dec.state_json != null
-      );
-      if (hasMarketContext) {
-        const fresh = st?.freshnessSummary(nowSec);
-        if (!fresh || fresh.ticker_age_s == null || fresh.ticker_age_s > 45) {
-          rejectSignal("stale_signal", `stale market ticker (${fresh?.ticker_age_s ?? "missing"}s)`);
-          return;
-        }
-        if (this.s.entry_mode === "maker") {
-          const makerAgeLimit = Math.max(1, this.s.maker_max_book_age_s || 15);
-          if (fresh.book_age_s == null || fresh.book_age_s > makerAgeLimit) {
-            if (!this.s.maker_allow_market_fallback) {
-              rejectSignal("stale_signal", `maker mode requires fresh orderbook (${fresh.book_age_s ?? "missing"}s > ${makerAgeLimit}s)`);
-              return;
-            }
-          }
-        }
+      // 2. Market data freshness, snapshot age, spread & price drift validation (after pollVenueTicker!)
+      const mdCheck = this.validatePreSubmissionExecution(dec, sc, {
+        nowMs: Date.now(),
+        startKillEpoch,
+        allowExecutionPending: false,
+        bboMidFallback: bboMidPre,
+        checkMarketData: true,
+      });
+      if (!mdCheck.ok) {
+        rejectSignal(mdCheck.kind, mdCheck.reason, mdCheck.targetLifecycle, mdCheck.allReasons);
+        return;
       }
 
       const tn = st?.testnet_ticker;
       const mainPx = Number(st?.ticker?.lastPrice || 0);
       const livePx = Number(tn?.lastPrice || mainPx || bboMidPre || 0);
-      if (livePx > 0 && dec.price > 0 && this.s.max_signal_drift_bp > 0) {
-        const driftBp = Math.abs((livePx / dec.price - 1) * 10000);
-        if (driftBp > this.s.max_signal_drift_bp) {
-          rejectSignal("stale_signal", `price drifted ${driftBp.toFixed(1)}bp > max ${this.s.max_signal_drift_bp}bp`);
-          return;
-        }
-      }
-
-      if (st?.bids?.length && st?.asks?.length && st.bids[0][0] > 0 && st.asks[0][0] > 0) {
-        const bookMid = (st.bids[0][0] + st.asks[0][0]) / 2;
-        if (bookMid > 0) {
-          const bookSpr = ((st.asks[0][0] - st.bids[0][0]) / bookMid) * 10000;
-          if (bookSpr > this.s.max_spread_bp) {
-            rejectSignal("gate_skip", `orderbook spread ${bookSpr.toFixed(1)}bp > ${this.s.max_spread_bp}bp`);
-            return;
-          }
-        }
-      }
-      if (tn?.bid1Price && tn?.ask1Price) {
-        const mid = (Number(tn.bid1Price) + Number(tn.ask1Price)) / 2;
-        if (mid > 0) {
-          const spr = ((Number(tn.ask1Price) - Number(tn.bid1Price)) / mid) * 10000;
-          if (spr > this.s.max_testnet_spread_bp) {
-            rejectSignal("gate_skip", `venue spread ${spr.toFixed(1)}bp > ${this.s.max_testnet_spread_bp}bp`);
-            return;
-          }
-        }
-      }
-      const divRefPx = mainPx > 0 ? mainPx : dec.price;
-      if (tn?.lastPrice && divRefPx > 0) {
-        const divBp = Math.abs((Number(tn.lastPrice) / divRefPx - 1) * 10000);
-        if (divBp > this.s.max_venue_divergence_bp) {
-          rejectSignal("gate_skip", `venue divergence ${divBp.toFixed(1)}bp > ${this.s.max_venue_divergence_bp}bp`);
-          return;
-        }
-      }
 
       // 3. Fetch authoritative live account, exposure & bracket state inside mutex
       const [wallet, positions, openOrdersResult, dualSideResult, bracketInfo] = await Promise.all([
@@ -6463,7 +8183,6 @@ export class Engine {
       // direction compatibility, lifecycle state, version, and config version before opening
       // new entries. Never silently substitute current version/config for originating version.
       // Existing protective exits and position management are unaffected.
-      const dj = dec.decision_json || {};
       const hasExplicitStrategyField =
         Object.prototype.hasOwnProperty.call(dj, "strategy_selection_status") ||
         Object.prototype.hasOwnProperty.call(dj, "strategy_id") ||
@@ -6891,11 +8610,31 @@ export class Engine {
       const evR = dec.action === "long" ? dec.decision_json.ev_long_r : dec.decision_json.ev_short_r;
       const openTs = Date.now() / 1000;
 
+      // Phase B: Final pre-submission revalidation immediately before EXECUTION_PENDING & private placeOrder
+      // Catches any async drift across REST lookups (venue, snapshot, expiry, strategy, provider, regime, spread, kill-switch, reconciliation).
+      const finalCheck = this.validatePreSubmissionExecution(dec, sc, {
+        nowMs: Date.now(),
+        startKillEpoch,
+        allowExecutionPending: false,
+        bboMidFallback: bboFinal.bid1 > 0 && bboFinal.ask1 > 0 ? (bboFinal.bid1 + bboFinal.ask1) / 2 : bboMidPre,
+        checkMarketData: true,
+      });
+      if (!finalCheck.ok) {
+        rejectSignal(finalCheck.kind, finalCheck.reason, finalCheck.targetLifecycle, finalCheck.allReasons);
+        return;
+      }
+
       // Register AND persist provisional opening trade BEFORE placeOrder so crashes / WS races never lose clientOrderId or cause duplicate orders
+      if (originSigId) {
+        updateSignalLifecycleDb(originSigId, "EXECUTION_PENDING", "order submission initiated");
+        dj.signal_lifecycle = "EXECUTION_PENDING";
+        if (dj.signal_contract) dj.signal_contract.lifecycleState = "EXECUTION_PENDING";
+      }
       provisionalTr = {
         id: this.nextId.trade++,
         run_id: dec.run_id,
         decision_id: dec.id,
+        signal_id: originSigId || null,
         symbol: dec.symbol,
         side: dec.action,
         position_side: positionSide,
@@ -6975,6 +8714,9 @@ export class Engine {
       try {
         if (this.killEpoch !== startKillEpoch) {
           removeProvisionalIfUntouched();
+          if (originSigId) {
+            updateSignalLifecycleDb(originSigId, "CANCELLED", "kill switch triggered prior to placeOrder", { authorizationStatus: "REJECTED" });
+          }
           return;
         }
         orderRes = await this.privateClient.placeOrder(
@@ -7035,6 +8777,15 @@ export class Engine {
           return;
         }
         removeProvisionalIfUntouched();
+        if (originSigId) {
+          const stTarget: SignalLifecycleState =
+            orderRes.status === "Expired" ? "EXPIRED" : orderRes.status === "Cancelled" ? "CANCELLED" : "REJECTED";
+          updateSignalLifecycleDb(originSigId, stTarget, `exchange order ${orderRes.status}`, {
+            authorizationStatus: "REJECTED",
+          });
+          dj.signal_lifecycle = stTarget;
+          if (dj.signal_contract) dj.signal_contract.lifecycleState = stTarget;
+        }
         this.scheduleSave(true);
         this.recordDiagnostic("order", "warn", `Entry ${orderRes.status} for ${dec.symbol} (${clientOrderId})`, dec.symbol);
         this.emit("event", this.recordEvent("warn", "order_rejected", `Entry ${dec.symbol} ${orderRes.status}`, dec.symbol));
@@ -7052,6 +8803,13 @@ export class Engine {
         );
         if (!liveAfter || liveAfter.size <= 0) {
           removeProvisionalIfUntouched();
+          if (originSigId) {
+            updateSignalLifecycleDb(originSigId, "REJECTED", `order ${orderRes.status} left 0 fill`, {
+              authorizationStatus: "REJECTED",
+            });
+            dj.signal_lifecycle = "REJECTED";
+            if (dj.signal_contract) dj.signal_contract.lifecycleState = "REJECTED";
+          }
           this.scheduleSave(true);
           this.recordDiagnostic("order", "warn", `Order ${orderRes.order_id} (${dec.symbol}) left status=${orderRes.status} with 0 fill`, dec.symbol);
           return;
@@ -7169,6 +8927,12 @@ export class Engine {
         status: isResting ? "resting" : tr.risk_breach ? "filled_risk_breach" : "filled",
       });
 
+      if ((!isResting || resolvedQty > 0) && originSigId) {
+        updateSignalLifecycleDb(originSigId, "EXECUTED", `filled qty=${resolvedQty} @ ${fillRef}`);
+        dj.signal_lifecycle = "EXECUTED";
+        if (dj.signal_contract) dj.signal_contract.lifecycleState = "EXECUTED";
+      }
+
       this.scheduleSave(true);
       this.emit("trade", tr);
       this.recordDiagnostic(
@@ -7192,7 +8956,14 @@ export class Engine {
         expectedValue: evR ?? null,
         integrityState: dec.decision_json?.integrity_state ?? null,
         message: `${isResting ? "Resting maker order placed" : "Order filled"} qty=${resolvedQty} @ ${fillRef}${tr.risk_breach ? " (risk breach logged)" : ""}`,
-        metadata: { trade_id: tr.id, requested_mode: requestedExecutionMode, actual_mode: actualExecutionMode, fallback_occurred: fallbackOccurred },
+        metadata: {
+          trade_id: tr.id,
+          signal_id: originSigId || null,
+          lifecycle_state: originSigId ? dj.signal_lifecycle : null,
+          requested_mode: requestedExecutionMode,
+          actual_mode: actualExecutionMode,
+          fallback_occurred: fallbackOccurred,
+        },
       });
 
       if (isResting) {
@@ -7202,8 +8973,13 @@ export class Engine {
       await this.syncAccount();
     } catch (err: any) {
       removeProvisionalIfUntouched();
-      this.scheduleSave(true);
       const msg = redactSecrets(String(err?.message || err));
+      if (originSigId && (!provisionalTr || provisionalTr.qty === 0) && provisionalTr?.order_state !== "uncertain") {
+        updateSignalLifecycleDb(originSigId, "REJECTED", `execution error: ${msg}`, { authorizationStatus: "REJECTED" });
+        dj.signal_lifecycle = "REJECTED";
+        if (dj.signal_contract) dj.signal_contract.lifecycleState = "REJECTED";
+      }
+      this.scheduleSave(true);
       this.recordDiagnostic("order", "error", `${dec.symbol} order failed: ${msg}`, dec.symbol);
       this.emit("event", this.recordEvent("error", "order_error", `${dec.symbol}: ${msg}`, dec.symbol));
       this.emitNeural({
@@ -7221,6 +8997,9 @@ export class Engine {
         integrityState: dec.decision_json?.integrity_state ?? null,
         message: `Execution failed: ${msg}`,
       });
+    } finally {
+      if (sigIdForLock) this.executingSignalIds.delete(sigIdForLock);
+      this.activeExecutionDecisions.delete(dec.id);
     }
   }
 
@@ -7343,30 +9122,45 @@ export class Engine {
         tr.entry_wait_ms = Math.round((Date.now() / 1000 - tr.opened_ts) * 1000);
         tr.reconciled = true;
         if (!livePos.stop_loss || (tr.tp_price && !livePos.take_profit)) {
-          try {
-            const prot = await this.privateClient.placeProtectiveOrders({
-              symbol: tr.symbol,
-              positionSide: tr.side,
-              stopLoss: tr.exchange_sl_price || tr.sl_price,
-              takeProfit: tr.tp_price,
-              workingType: this.s.tpsl_trigger,
-              filters,
-              clientPrefix: `cb_mp${tr.id}`,
-            });
-            tr.sl_order_id = prot.slOrder?.order_id || tr.sl_order_id;
-            tr.tp_order_id = prot.tpOrder?.order_id || tr.tp_order_id;
-            tr.protection_verified = prot.verified;
-            if (!prot.verified) {
-              throw new Error("Protective SL/TP orders missing from openOrders after maker fill");
+          if (!this.protectionInFlight.has(tr.id)) {
+            this.protectionInFlight.add(tr.id);
+            try {
+              const prot = await this.privateClient.placeProtectiveOrders({
+                symbol: tr.symbol,
+                positionSide: tr.side,
+                stopLoss: tr.exchange_sl_price || tr.sl_price,
+                takeProfit: tr.tp_price,
+                workingType: this.s.tpsl_trigger,
+                filters,
+                clientPrefix: `cb_mp${tr.id}`,
+              });
+              tr.sl_order_id = prot.slOrder?.order_id || tr.sl_order_id;
+              tr.tp_order_id = prot.tpOrder?.order_id || tr.tp_order_id;
+              tr.protection_verified = prot.verified;
+              if (!prot.verified) {
+                throw new Error("Protective SL/TP orders missing from openOrders after maker fill");
+              }
+            } catch (protErr: any) {
+              this.protectionInFlight.delete(tr.id);
+              const msg = `Maker fill protective SL/TP failed on ${tr.symbol} (${tr.side}): ${String(protErr?.message || protErr)}`;
+              this.recordDiagnostic("order", "critical", msg, tr.symbol);
+              await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
+              return;
+            } finally {
+              this.protectionInFlight.delete(tr.id);
             }
-          } catch (protErr: any) {
-            const msg = `Maker fill protective SL/TP failed on ${tr.symbol} (${tr.side}): ${String(protErr?.message || protErr)}`;
-            this.recordDiagnostic("order", "critical", msg, tr.symbol);
-            await this.emergencyCloseExposedPosition(tr, "protective_order_failure", filters);
-            return;
           }
         } else {
           tr.protection_verified = true;
+        }
+        const makerDec = tr.decision_id ? this.decisions.find((d) => d.id === tr.decision_id) : undefined;
+        const makerSigId = String(makerDec?.decision_json?.signal_id || makerDec?.decision_json?.signal_contract?.signalId || "");
+        if (makerSigId) {
+          updateSignalLifecycleDb(makerSigId, "EXECUTED", `maker filled qty=${tr.qty} @ ${tr.entry_price}`);
+          if (makerDec?.decision_json) {
+            makerDec.decision_json.signal_lifecycle = "EXECUTED";
+            if (makerDec.decision_json.signal_contract) makerDec.decision_json.signal_contract.lifecycleState = "EXECUTED";
+          }
         }
         this.emit("trade", tr);
         this.scheduleSave(true);
@@ -7391,6 +9185,12 @@ export class Engine {
         tr.qty = 0;
         tr.fees = 0;
         tr.reconciled = true;
+        const makerDec = tr.decision_id ? this.decisions.find((d) => d.id === tr.decision_id) : undefined;
+        const makerSigId = String(makerDec?.decision_json?.signal_id || makerDec?.decision_json?.signal_contract?.signalId || "");
+        if (makerSigId) {
+          updateSignalLifecycleDb(makerSigId, "EXPIRED", "maker timeout with 0 fill", { authorizationStatus: "REJECTED" });
+          if (makerDec?.decision_json) makerDec.decision_json.signal_lifecycle = "EXPIRED";
+        }
         this.emit("trade", tr);
         this.scheduleSave(true);
       }
@@ -7412,16 +9212,82 @@ export class Engine {
     missReason = "maker_timeout"
   ): Promise<boolean> {
     if (!this.privateClient) return false;
+    const fbDec =
+      (tr.decision_id ? this.decisions.find((d) => d.id === tr.decision_id) : undefined) ||
+      (tr.decision_id ? this.activeExecutionDecisions.get(tr.decision_id) : undefined);
+    const fbSigId = String(tr.signal_id || fbDec?.decision_json?.signal_id || fbDec?.decision_json?.signal_contract?.signalId || "");
+    const persistedFb = fbSigId ? readSignalByIdDb(fbSigId) : null;
+    const fbSc =
+      (fbDec?.decision_json?.signal_contract as SignalContract | undefined) ||
+      (persistedFb?.payload as SignalContract | undefined);
+    const markFbTerminated = (state: "EXPIRED" | "INVALIDATED" | "CANCELLED" | "REJECTED", reason: string) => {
+      if (fbSigId) {
+        updateSignalLifecycleDb(fbSigId, state, reason, { authorizationStatus: "REJECTED" });
+        if (fbDec?.decision_json) {
+          fbDec.decision_json.signal_lifecycle = state;
+          if (fbDec.decision_json.signal_contract) {
+            fbDec.decision_json.signal_contract.lifecycleState = state;
+            fbDec.decision_json.signal_contract.authorizationStatus = "REJECTED";
+          }
+        }
+      }
+    };
+    const rejectFallback = (state: "EXPIRED" | "INVALIDATED" | "CANCELLED" | "REJECTED", reason: string) => {
+      markFbTerminated(state, reason);
+      tr.status = "unfilled";
+      tr.order_state = state === "CANCELLED" ? "cancelled" : state === "EXPIRED" ? "expired" : "rejected";
+      tr.closed_ts = Date.now() / 1000;
+      tr.close_reason = state.toLowerCase();
+      tr.qty = 0;
+      tr.fees = 0;
+      tr.reconciled = true;
+      this.recordDiagnostic("order", "warn", `IOC fallback blocked for ${tr.symbol}: ${reason}`, tr.symbol);
+      this.emit("trade", tr);
+      this.scheduleSave(true);
+    };
     if (!(this.s.maker_fallback_taker && tr.ev_r != null && tr.ev_r >= this.s.min_edge_r)) {
       return false;
     }
+    const fbAuth = verifyExecutionAuthorization({
+      signal: fbSc,
+      venue: this.s.venue,
+      symbol: tr.symbol,
+      marketType: this.s.market_type || "futures",
+      action: tr.side,
+      persistedSignal: persistedFb,
+      requirePersistedRecord: getDbHealth().available,
+      forExchangeOrder: true,
+      allowExecutionPending: true,
+    });
+    if (!fbAuth.authorized || !fbSc) {
+      rejectFallback(fbAuth.targetLifecycle, fbAuth.reasons[0] || "IOC fallback missing valid SignalContract authorization");
+      return false;
+    }
+    const fbNowMs = Date.now();
+    const fbSnapMeta = this.getCurrentMarketSnapshotMeta(tr.symbol);
+    const fbSnapOriginMs =
+      fbSc.snapshotTimestamp != null && Number.isFinite(fbSc.snapshotTimestamp)
+        ? fbSc.snapshotTimestamp
+        : fbSc.forecastTimestamp;
+    const fbLiveStrat = fbSc.strategyId ? this.adaptiveStrategy.registry.get(fbSc.strategyId) : null;
+    const inv = shouldInvalidateSignal({
+      signal: fbSc,
+      currentSnapshotId: fbSnapMeta.snapshotId ?? undefined,
+      snapshotAgeMs: Math.max(0, fbNowMs - fbSnapOriginMs),
+      maxSnapshotAgeMs: Math.max(1000, (this.s.signal_max_age_s || 60) * 1000),
+      currentStrategyId: fbLiveStrat ? fbLiveStrat.strategy_id : fbSc.strategyId,
+      currentStrategyVersion: fbLiveStrat ? fbLiveStrat.version : fbSc.strategyVersion,
+      currentMarketRegime: this.latest_state[tr.symbol]?.meta?.regime ?? null,
+      currentProviderConfigHash: this.getCurrentProviderConfigHash(),
+      riskConditionChanged: Boolean(this.haltedReason || this.reconciliationPending || !this.s.trading_enabled),
+      nowMs: fbNowMs,
+    });
+    if (inv.invalid) {
+      rejectFallback(inv.targetState ?? "INVALIDATED", inv.reasons.join("; "));
+      return false;
+    }
     if (this.killEpoch !== startKillEpoch) {
-      tr.status = "unfilled";
-      tr.order_state = "cancelled";
-      tr.closed_ts = Date.now() / 1000;
-      tr.close_reason = "kill_switch";
-      tr.qty = 0;
-      tr.reconciled = true;
+      rejectFallback("CANCELLED", "kill switch activated prior to IOC fallback");
       return false;
     }
     const { bid1, ask1 } = await this.getVenueBbo(tr.symbol, true);
@@ -7588,6 +9454,13 @@ export class Engine {
           status: tr.risk_breach ? "filled_risk_breach" : "filled",
         });
         this.validationEpoch++;
+        if (fbSigId) {
+          updateSignalLifecycleDb(fbSigId, "EXECUTED", `IOC fallback filled qty=${tr.qty} @ ${fillPx}`);
+          if (fbDec?.decision_json) {
+            fbDec.decision_json.signal_lifecycle = "EXECUTED";
+            if (fbDec.decision_json.signal_contract) fbDec.decision_json.signal_contract.lifecycleState = "EXECUTED";
+          }
+        }
         this.emit("trade", tr);
         this.emit("event", this.recordEvent("trade", "maker_fallback", `Maker ${missReason === "maker_timeout" ? "timeout" : "reject"} → IOC filled ${tr.symbol} (${tr.qty}) @ ${fillPx}`, tr.symbol));
         this.scheduleSave(true);
@@ -7603,6 +9476,7 @@ export class Engine {
     tr.qty = 0;
     tr.fees = 0;
     tr.reconciled = true;
+    markFbTerminated("EXPIRED", `IOC fallback unfilled (${missReason})`);
     this.emit("trade", tr);
     this.scheduleSave(true);
     return false;
@@ -7850,7 +9724,7 @@ export class Engine {
   async closePosition(
     symbol: string,
     reason = "manual",
-    opts: { side?: "long" | "short"; positionSide?: "BOTH" | "LONG" | "SHORT" } = {}
+    opts: { side?: "long" | "short"; positionSide?: "BOTH" | "LONG" | "SHORT"; skipSync?: boolean } = {}
   ): Promise<boolean> {
     if (!this.privateClient) return false;
     const upper = symbol.toUpperCase();
@@ -7858,7 +9732,7 @@ export class Engine {
       opts.side ||
       (opts.positionSide === "LONG" ? "long" : opts.positionSide === "SHORT" ? "short" : undefined);
     const lockKey = this.closingKey(upper, targetSide);
-    if (this.closingSymbols.has(lockKey)) {
+    if (this.isClosingSide(upper, targetSide)) {
       throw new BinanceValidationError(`Close already in progress for ${upper}${targetSide ? ` (${targetSide})` : ""}`);
     }
     this.closingSymbols.add(lockKey);
@@ -8017,7 +9891,9 @@ export class Engine {
       });
       this.emit("event", this.recordEvent("trade", "trade_close", `Closed ${upper}${closedSide ? ` (${closedSide})` : ""} (${reason})`, upper));
       this.scheduleSave(true);
-      await this.syncAccount();
+      if (!opts.skipSync) {
+        await this.syncAccount();
+      }
       return true;
     } catch (err: any) {
       if (!(err instanceof BinanceValidationError)) {
@@ -8078,20 +9954,28 @@ export class Engine {
         failures.push(`getPositions: ${redactSecrets(String(err?.message || err))}`);
       }
 
-      for (const p of positions) {
-        try {
-          const ok = await this.closePosition(p.symbol, reason, {
-            side: p.side,
-            positionSide: p.positionSide,
-          });
-          if (ok) {
-            closedPositions++;
+      if (positions.length > 0) {
+        const results = await Promise.allSettled(
+          positions.map((p) =>
+            this.closePosition(p.symbol, reason, {
+              side: p.side,
+              positionSide: p.positionSide,
+              skipSync: true,
+            })
+          )
+        );
+        results.forEach((res, idx) => {
+          const p = positions[idx];
+          if (res.status === "fulfilled") {
+            if (res.value) closedPositions++;
+            else failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""} close failed or partial`);
           } else {
-            failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""} close failed or partial`);
+            failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""}: ${redactSecrets(String(res.reason?.message || res.reason))}`);
           }
-        } catch (err: any) {
-          failures.push(`${p.symbol}${p.side ? ` (${p.side})` : ""}: ${redactSecrets(String(err?.message || err))}`);
-        }
+        });
+        await this.syncAccount().catch((err: any) => {
+          this.recordDiagnostic("reconciliation", "warn", `syncAccount after killAll failed: ${String(err?.message || err)}`);
+        });
       }
 
       try {
@@ -8318,6 +10202,8 @@ export class Engine {
         long: { outcome: lb },
         short: { outcome: sb },
         direction: endPx > entry,
+        direction_up: endPx > entry ? 1 : 0,
+        resolved_ts: Math.round(endTs),
         big_move: big,
         return_bin: bin,
         return_pct: roundTo(retPct, 3),
@@ -8476,6 +10362,87 @@ export class Engine {
         this.flushNewsQueue().catch(() => {});
       }, 5_000);
     }
+  }
+
+  getRegimeEdgeAdjustment(regime: string | null | undefined): {
+    regime: string;
+    n: number;
+    mean_r: number | null;
+    shrunk_r: number | null;
+    hurdle_bump_r: number;
+    effective_min_edge_r: number;
+  } {
+    const key = String(regime || "unknown").toLowerCase();
+    const rs: number[] = [];
+    for (const d of this.decisions) {
+      if (d.probe || d.error_kind || !d.label_json || d.label_json.unlabelable) continue;
+      if (String(d.decision_json?.regime || "").toLowerCase() !== key) continue;
+      if (this.s.decision_tf && d.decision_tf && d.decision_tf !== this.s.decision_tf) continue;
+      const side = (d.decision_json?.ev_long_r ?? -99) >= (d.decision_json?.ev_short_r ?? -99) ? "long" : "short";
+      const r = d.label_json[`${side}_r`];
+      if (typeof r === "number" && Number.isFinite(r)) rs.push(r);
+    }
+    const n = rs.length;
+    if (n < 20) {
+      return {
+        regime: key,
+        n,
+        mean_r: n > 0 ? roundTo(rs.reduce((a, b) => a + b, 0) / n, 3) : null,
+        shrunk_r: null,
+        hurdle_bump_r: 0,
+        effective_min_edge_r: this.s.min_edge_r,
+      };
+    }
+    const meanR = rs.reduce((a, b) => a + b, 0) / n;
+    const shrunkR = (n * meanR) / (n + 15);
+    const bump = shrunkR < 0 ? roundTo(clamp(-shrunkR * 0.5, 0, 0.25), 3) : 0;
+    return {
+      regime: key,
+      n,
+      mean_r: roundTo(meanR, 3),
+      shrunk_r: roundTo(shrunkR, 3),
+      hurdle_bump_r: bump,
+      effective_min_edge_r: roundTo(this.s.min_edge_r + bump, 3),
+    };
+  }
+
+  getSetupQualityCalibration(): {
+    n: number;
+    spearman_rho: number | null;
+    reliable: boolean | null;
+    buckets: Record<"low" | "mid" | "high", { n: number; mean_r: number | null; win_rate: number | null }>;
+  } {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const buckets: Record<"low" | "mid" | "high", number[]> = { low: [], mid: [], high: [] };
+    for (const d of this.decisions) {
+      if (d.probe || d.error_kind || !d.label_json || d.label_json.unlabelable) continue;
+      const sq = d.decision_json?.setup_quality;
+      if (typeof sq !== "number" || !Number.isFinite(sq)) continue;
+      const side = (d.decision_json?.ev_long_r ?? -99) >= (d.decision_json?.ev_short_r ?? -99) ? "long" : "short";
+      const r = d.label_json[`${side}_r`];
+      if (typeof r !== "number" || !Number.isFinite(r)) continue;
+      xs.push(sq);
+      ys.push(r);
+      const bKey = sq < 2 ? "low" : sq < 3 ? "mid" : "high";
+      buckets[bKey].push(r);
+    }
+    const stat = (arr: number[]) => ({
+      n: arr.length,
+      mean_r: arr.length ? roundTo(arr.reduce((a, b) => a + b, 0) / arr.length, 3) : null,
+      win_rate: arr.length ? roundTo(arr.filter((v) => v > 0).length / arr.length, 3) : null,
+    });
+    const rho = xs.length >= 10 ? spearman(xs, ys) : null;
+    return {
+      n: xs.length,
+      spearman_rho: rho != null ? roundTo(rho, 3) : null,
+      reliable: xs.length >= 25 && rho != null ? rho >= 0.05 : null,
+      buckets: {
+        low: stat(buckets.low),
+        mid: stat(buckets.mid),
+        high: stat(buckets.high),
+      },
+    };
   }
 
   async analyzeLatestNews(maxItems = 6): Promise<number> {
@@ -8840,7 +10807,6 @@ export class Engine {
         }
       } finally {
         bf.running = false;
-        bf.waiting = false;
         this.emit("readings_backfill", { symbol });
       }
     })();
@@ -9724,7 +11690,8 @@ export class Engine {
     const feeBps = closedTrades.filter((t) => t.notional > 0).map((t) => (t.fees / t.notional) * 10000);
     const entryLatencies = filteredTrades.map((t) => t.entry_latency_ms).filter((x): x is number => typeof x === "number");
     const makerOrders = filteredTrades.filter((t) => t.entry_mode === "maker");
-    const makerFilled = makerOrders.filter((t) => t.status === "open" || t.status === "closed");
+    const makerResolved = makerOrders.filter((t) => t.status !== "opening");
+    const makerFilled = makerResolved.filter((t) => t.status === "open" || t.status === "closed");
     const makerWaits = makerFilled.map((t) => t.entry_wait_ms).filter((x): x is number => typeof x === "number");
     const makerMissedRs = makerOrders
       .filter((t) => t.status === "unfilled" && t.decision_id)
@@ -9756,7 +11723,10 @@ export class Engine {
         big_move: drM,
       },
       walk_forward: {
-        oos_bracket_skill: wfFolds.length ? roundTo(wfFolds.reduce((a, f) => a + (f.oos_bracket_skill || 0), 0) / wfFolds.length, 3) : null,
+        oos_bracket_skill: (() => {
+          const valid = wfFolds.map((f) => f.oos_bracket_skill).filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+          return valid.length ? roundTo(valid.reduce((a, b) => a + b, 0) / valid.length, 3) : null;
+        })(),
         folds: wfFolds,
         note: wfFolds.length ? undefined : "Needs at least 40 independent windows for walk-forward folds",
       },
@@ -9776,7 +11746,7 @@ export class Engine {
         maker: {
           orders: makerOrders.length,
           filled: makerFilled.length,
-          fill_rate: makerOrders.length ? roundTo(makerFilled.length / makerOrders.length, 3) : null,
+          fill_rate: makerResolved.length ? roundTo(makerFilled.length / makerResolved.length, 3) : null,
           wait_ms: makerWaits.length ? distStats(makerWaits) : null,
           missed_trades: makerOrders.filter((t) => t.status === "unfilled").length,
           missed_mean_r: makerMissedRs.length ? roundTo(makerMissedRs.reduce((a, b) => a + b, 0) / makerMissedRs.length, 3) : null,
@@ -9785,6 +11755,10 @@ export class Engine {
       },
       filters: { run: filters.runId ?? null, model: filters.model ?? null, tf: filters.tf ?? null },
       live_cost_model: { target_bp: fallbackCosts.target_bp, stop_bp: fallbackCosts.stop_bp, time_bp: fallbackCosts.neither_bp, entry_mode: this.s.entry_mode },
+      setup_quality_calibration: this.getSetupQualityCalibration(),
+      regime_hurdles: Array.from(
+        new Set(lab.map((d) => String(d.decision_json?.regime || "").toLowerCase()).filter(Boolean))
+      ).map((reg) => this.getRegimeEdgeAdjustment(reg)),
       calibration: {
         weights: this.calibrator.weights,
         overrides: this.calibrator.overrides,
@@ -9961,6 +11935,7 @@ export class Engine {
       CTB_PINNED_STRATEGY_ID: cleanPin,
     });
     this.validationEpoch++;
+    this.revalidateActiveSignals(`adaptive_strategy_mode:${cleanMode}`);
     this.emit("event", this.recordEvent("info", "strategy", `Adaptive strategy mode: ${cleanMode}${cleanPin ? ` (${cleanPin})` : ""}`));
     this.emit("settings", { adaptive_strategy_mode: cleanMode, pinned_strategy_id: cleanPin });
     return {

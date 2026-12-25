@@ -1003,13 +1003,18 @@ export function LogView() {
   const [q, setQ] = useState<string>("");
   const [err, setErr] = useState<string | null>(null);
 
+  const logReqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const reqId = ++logReqRef.current;
     try {
       const [eList, dObj] = await Promise.all([api<any[]>("/api/events"), api<any>("/api/diagnostics")]);
+      if (reqId !== logReqRef.current) return;
       setEv(eList);
       setDiag(dObj);
       setErr(null);
     } catch (e: any) {
+      if (reqId !== logReqRef.current) return;
       setErr(String(e?.message || e));
     }
   }, []);
@@ -1073,7 +1078,7 @@ export function LogView() {
           <option value="trade">Trades</option>
           <option value="info">Info</option>
         </select>
-        <input className="field" type="text" placeholder="Filter messages" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 165 }} />
+        <input className="field" type="text" placeholder="Filter messages" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: "1 1 130px", maxWidth: 165, minWidth: 110 }} />
         {(cat || sevF || q) && <button className="btn" type="button" onClick={() => { setCat(""); setSevF(""); setQ(""); }}>Reset</button>}
         <button className="btn sm" type="button" onClick={() => load()}>
           <RefreshCw size={13} strokeWidth={1.7} aria-hidden="true" />Refresh

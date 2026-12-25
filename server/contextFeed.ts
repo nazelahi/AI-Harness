@@ -144,10 +144,11 @@ export class ContextFeed {
       })
     );
     if (Object.keys(out).length) {
-      const prev = this.store.context.macro;
-      this.store.context.macro = out;
+      const prev = this.store.context.macro || {};
+      const merged = { ...prev, ...out };
+      this.store.context.macro = merged;
       this.store.context.macro_ts = Date.now() / 1000;
-      if (JSON.stringify(prev) !== JSON.stringify(out)) this.onUpdate?.("context");
+      if (JSON.stringify(prev) !== JSON.stringify(merged)) this.onUpdate?.("context");
     }
   }
 

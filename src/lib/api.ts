@@ -42,7 +42,12 @@ export async function api<T = any>(path: string, opts?: RequestInit): Promise<T>
   if (method !== "GET" && method !== "HEAD" && !headers.has("X-Calibrain-Request")) {
     headers.set("X-Calibrain-Request", "1");
   }
-  const r = await fetch(API_BASE + path, { cache: "no-store", ...opts, headers });
+  const signal =
+    opts?.signal ||
+    (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(30_000)
+      : undefined);
+  const r = await fetch(API_BASE + path, { cache: "no-store", ...opts, headers, ...(signal ? { signal } : {}) });
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
     if (r.status === 401 && body?.auth_required) {

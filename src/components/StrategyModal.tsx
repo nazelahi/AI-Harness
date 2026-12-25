@@ -439,11 +439,16 @@ export function StrategyModal({
     const body: any = {};
     for (const f of changed) {
       if (f.kind === "num") {
-        if (draft[f.k] === "" || !Number.isFinite(Number(draft[f.k]))) {
+        const n = Number(draft[f.k]);
+        if (draft[f.k] === "" || !Number.isFinite(n)) {
           setMsg({ ok: false, text: `${f.label} requires a valid number.` });
           return;
         }
-        body[f.k] = Number(draft[f.k]);
+        if ((f.min !== undefined && n < f.min) || (f.max !== undefined && n > f.max)) {
+          setMsg({ ok: false, text: `${f.label} must be between ${f.min ?? "-∞"} and ${f.max ?? "∞"}.` });
+          return;
+        }
+        body[f.k] = n;
       } else {
         body[f.k] = draft[f.k];
       }

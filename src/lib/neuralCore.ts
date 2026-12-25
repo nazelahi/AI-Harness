@@ -379,6 +379,10 @@ export function applyNeuralCoreEvent(
       normalized.stage === "AI_APPLE" ||
       normalized.stage === "AI_PRIMARY" ||
       normalized.stage === "AI_SECONDARY" ||
+      normalized.stage === "AI_CONSENSUS" ||
+      normalized.stage === "FORECAST_INTEGRITY" ||
+      normalized.stage === "RISK_AUTHORIZATION" ||
+      normalized.stage === "EXECUTION" ||
       normalized.stage === "MARKET_DATA") &&
     !base.completedAt
   ) {
@@ -512,6 +516,10 @@ export function summarizeNeuralEvents(events: NeuralCoreEvent[] = []): NeuralCor
         ev.stage === "AI_APPLE" ||
         ev.stage === "AI_PRIMARY" ||
         ev.stage === "AI_SECONDARY" ||
+        ev.stage === "AI_CONSENSUS" ||
+        ev.stage === "FORECAST_INTEGRITY" ||
+        ev.stage === "RISK_AUTHORIZATION" ||
+        ev.stage === "EXECUTION" ||
         ev.stage === "MARKET_DATA") &&
       !s.completedAt
     ) {
@@ -566,6 +574,16 @@ export interface NeuralCoreExplanationView extends PersistedInspectorView {
   gateItems: NeuralCoreGateItem[];
   weights: Record<string, unknown> | null;
   bestEvR: number | null;
+  signalId: string | null;
+  signalLifecycle: string | null;
+  probabilityUp: number | null;
+  probabilityDown: number | null;
+  probabilityNeutral: number | null;
+  uncertainty: number | null;
+  supportingFeatures: string[];
+  opposingFeatures: string[];
+  invalidationConditions: string[];
+  rejectionReasons: string[];
 }
 
 function numOrNull(v: unknown): number | null {
@@ -690,7 +708,59 @@ export function buildExplanationView(d: any, events: NeuralCoreEvent[] = []): Ne
     horizonMin: numOrNull(d?.horizon_min),
     price: numOrNull(d?.price),
     weights: dj.weights && typeof dj.weights === "object" ? (dj.weights as Record<string, unknown>) : null,
+    signalId: dj.signal_id ? String(dj.signal_id) : dj.signal_contract?.signalId ? String(dj.signal_contract.signalId) : null,
+    signalLifecycle: dj.signal_lifecycle ? String(dj.signal_lifecycle) : dj.signal_contract?.lifecycleState ? String(dj.signal_contract.lifecycleState) : null,
+    probabilityUp: numOrNull(dj.signal_contract?.probabilityUp),
+    probabilityDown: numOrNull(dj.signal_contract?.probabilityDown),
+    probabilityNeutral: numOrNull(dj.signal_contract?.probabilityNeutral),
+    uncertainty: numOrNull(dj.signal_contract?.uncertainty),
+    supportingFeatures: stringList(dj.signal_contract?.supportingFeatures),
+    opposingFeatures: stringList(dj.signal_contract?.opposingFeatures),
+    invalidationConditions: stringList(dj.signal_contract?.invalidationConditions),
+    rejectionReasons: stringList(dj.signal_contract?.rejectionReasons),
   };
+}
+
+export function isPrimaryAiStage(stage: NeuralCoreStage | string | null | undefined): boolean {
+  return stage === "AI_GEMINI" || stage === "AI_PRIMARY";
+}
+
+export function isSecondaryAiStage(stage: NeuralCoreStage | string | null | undefined): boolean {
+  return stage === "AI_APPLE" || stage === "AI_SECONDARY";
+}
+
+export function stageMatches(
+  eventStage: NeuralCoreStage | string | null | undefined,
+  targetStage: NeuralCoreStage | string | null | undefined
+): boolean {
+  if (!eventStage || !targetStage) return false;
+  if (eventStage === targetStage) return true;
+  if (isPrimaryAiStage(eventStage) && isPrimaryAiStage(targetStage)) return true;
+  if (isSecondaryAiStage(eventStage) && isSecondaryAiStage(targetStage)) return true;
+  return false;
+}
+
+export function getStageEvent(
+  summary: NeuralCoreDecisionSummary | null | undefined,
+  stage: NeuralCoreStage
+): NeuralCoreEvent | undefined {
+  if (!summary) return undefined;
+  const direct = summary.stages[stage];
+  const alias: NeuralCoreStage | null =
+    stage === "AI_GEMINI"
+      ? "AI_PRIMARY"
+      : stage === "AI_PRIMARY"
+        ? "AI_GEMINI"
+        : stage === "AI_APPLE"
+          ? "AI_SECONDARY"
+          : stage === "AI_SECONDARY"
+            ? "AI_APPLE"
+            : null;
+  const alt = alias ? summary.stages[alias] : undefined;
+  if (direct && alt) {
+    return isNewerStageEvent(direct, alt) ? alt : direct;
+  }
+  return direct || alt;
 }
 
 export function deriveEdgeActive(
@@ -699,8 +769,8 @@ export function deriveEdgeActive(
   toStage: NeuralCoreStage
 ): "idle" | "pulse" | "active" | "blocked" | "inactive" {
   if (!summary) return "idle";
-  const from = summary.stages[fromStage];
-  const to = summary.stages[toStage];
+  const from = getStageEvent(summary, fromStage);
+  const to = getStageEvent(summary, toStage);
   if (!from && !to) return "idle";
   if (from?.status === "not_executed" || from?.status === "unavailable") return "inactive";
   if (to?.status === "not_executed" || to?.status === "unavailable") return "inactive";
@@ -708,9 +778,9 @@ export function deriveEdgeActive(
   if (from?.status === "failed" || from?.status === "blocked" || from?.status === "rejected") return "blocked";
   if (to?.status === "processing") return "pulse";
   if (from?.status === "completed" && !to) {
-    if (fromStage === "FEATURE_ENGINE" && toStage === "AI_APPLE" && summary.stages.AI_GEMINI) return "idle";
-    if (fromStage === "FEATURE_ENGINE" && toStage === "AI_GEMINI" && summary.stages.AI_APPLE) return "idle";
-    if (fromStage === "FEATURE_ENGINE" && (toStage === "AI_GEMINI" || toStage === "AI_APPLE")) return "idle";
+    if (fromStage === "FEATURE_ENGINE" && isSecondaryAiStage(toStage) && getStageEvent(summary, "AI_GEMINI")) return "idle";
+    if (fromStage === "FEATURE_ENGINE" && isPrimaryAiStage(toStage) && getStageEvent(summary, "AI_APPLE")) return "idle";
+    if (fromStage === "FEATURE_ENGINE" && (isPrimaryAiStage(toStage) || isSecondaryAiStage(toStage))) return "idle";
     return "pulse";
   }
   if (to?.status === "completed" || to?.status === "authorized" || to?.status === "caution" || to?.status === "paper_only") {

@@ -8,6 +8,7 @@ import { Settings } from "../server/config.ts";
 import { closeDb } from "../server/db.ts";
 import { Engine } from "../server/engine.ts";
 import { StatePersistence } from "../server/persistence.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 // Keep SQLite isolated inside a temp directory for this test file so .data/ is never modified
 const SUITE_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-p2-db-"));
@@ -65,8 +66,8 @@ function seedFreshMarket(eng: Engine, sym: string, price = 50000, ageSec = 1) {
   return st;
 }
 
-function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000, ts = Date.now() / 1000, extra: any = {}) {
-  return {
+function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000, ts = Date.now() / 1000, extra: any = {}, eng?: Engine) {
+  const dec = {
     id,
     run_id: 1,
     ts,
@@ -93,6 +94,7 @@ function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "
     },
     state_json: { close: price },
   };
+  return eng ? withApprovedTestSignalContract(eng, dec) : dec;
 }
 
 function currentDayMs() {
@@ -259,7 +261,7 @@ test("Phase 2 [1]: Daily loss threshold (via funding/commissions/manual/unrealiz
       },
     } as any;
 
-    const dec = mkDecision(10, "BTCUSDT", "long", 50000);
+    const dec = mkDecision(10, "BTCUSDT", "long", 50000, Date.now() / 1000, {}, eng);
     await (eng as any).executeSignal(dec);
 
     // -10 realized -5 funding -5 commission -15 unrealized = -35 USDT <= -28.95 (-3% of 965)
@@ -400,7 +402,7 @@ test("Phase 2 [8, 9]: Enforces max leverage bracket ceiling, per-symbol exposure
       placeOrder: async () => { placed++; return {}; },
     } as any;
 
-    await (eng as any).executeSignal(mkDecision(1, "ALTUSDT", "long", 100));
+    await (eng as any).executeSignal(mkDecision(1, "ALTUSDT", "long", 100, Date.now() / 1000, {}, eng));
     assert.equal(placed, 0, "must block when configured max_leverage (10x) exceeds exchange bracket (5x)");
     assert.ok(eng.diagnostics.some((d) => d.message.includes("exceeds exchange symbol cap")));
 
@@ -434,7 +436,7 @@ test("Phase 2 [8, 9]: Enforces max leverage bracket ceiling, per-symbol exposure
       placeOrder: async () => { placed++; return {}; },
     } as any;
 
-    await (eng as any).executeSignal(mkDecision(2, "ALTUSDT", "long", 100));
+    await (eng as any).executeSignal(mkDecision(2, "ALTUSDT", "long", 100, Date.now() / 1000, {}, eng));
     assert.equal(placed, 0, "must block when available margin + fee buffer is insufficient");
     assert.ok(eng.diagnostics.some((d) => d.message.includes("insufficient available margin")));
 
@@ -453,7 +455,7 @@ test("Phase 2 [8, 9]: Enforces max leverage bracket ceiling, per-symbol exposure
       placeOrder: async () => { placed++; return {}; },
     } as any;
 
-    await (eng as any).executeSignal(mkDecision(3, "ALTUSDT", "long", 100));
+    await (eng as any).executeSignal(mkDecision(3, "ALTUSDT", "long", 100, Date.now() / 1000, {}, eng));
     assert.equal(placed, 0, "must block when remaining per-symbol exposure room < minNotional");
     assert.ok(eng.diagnostics.some((d) => d.message.includes("symbol exposure cap")));
 
@@ -478,7 +480,7 @@ test("Phase 2 [8, 9]: Enforces max leverage bracket ceiling, per-symbol exposure
       placeProtectiveOrders: async () => ({ slOrder: { order_id: "sl-alt" }, tpOrder: { order_id: "tp-alt" }, verified: true }),
     } as any;
 
-    await (eng as any).executeSignal(mkDecision(4, "ALTUSDT", "long", 100));
+    await (eng as any).executeSignal(mkDecision(4, "ALTUSDT", "long", 100, Date.now() / 1000, {}, eng));
     assert.equal(submittedQty, "2", "quantity must floor cleanly to integer step so notional ($200) never exceeds $250 max_notional_usdt");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -508,24 +510,24 @@ test("Phase 2 [10]: Rejects stale/expired/drifted/wide-spread signals immediatel
 
     // 1. Expired via expires_at
     seedFreshMarket(eng, "BTCUSDT", 50000, 1);
-    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, Date.now() / 1000 - 5, { expires_at: Date.now() / 1000 - 1 }));
+    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, Date.now() / 1000 - 5, { expires_at: Date.now() / 1000 - 1 }, eng));
 
     // 2. Age > signal_max_age_s
-    await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "long", 50000, Date.now() / 1000 - 45));
+    await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "long", 50000, Date.now() / 1000 - 45, {}, eng));
 
     // 3. Stale ticker (> 45s)
     seedFreshMarket(eng, "BTCUSDT", 50000, 60);
-    await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1));
+    await (eng as any).executeSignal(mkDecision(3, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1, {}, eng));
 
     // 4. Price drift > max_signal_drift_bp (50000 -> 50300 = 60bp > 40bp)
     seedFreshMarket(eng, "BTCUSDT", 50300, 1);
-    await (eng as any).executeSignal(mkDecision(4, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1));
+    await (eng as any).executeSignal(mkDecision(4, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1, {}, eng));
 
     // 5. Excessive spread > max_spread_bp (20bp > 10bp)
     const st = seedFreshMarket(eng, "BTCUSDT", 50000, 1);
     st.bids = [[49950, 10]];
     st.asks = [[50050, 10]];
-    await (eng as any).executeSignal(mkDecision(5, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1));
+    await (eng as any).executeSignal(mkDecision(5, "BTCUSDT", "long", 50000, Date.now() / 1000 - 1, {}, eng));
 
     assert.equal(placed, 0, "all 5 stale/drifted/wide-spread signals must be rejected pre-order");
     const staleDiags = eng.diagnostics.filter((d) => d.message.startsWith("Rejected BTCUSDT"));
@@ -653,7 +655,7 @@ test("Phase 2 [12]: Max drawdown & consecutive loss emergency halts trigger and 
       placeOrder: async () => { ordersPlaced++; return {}; },
     } as any;
 
-    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000));
+    await (eng as any).executeSignal(mkDecision(1, "BTCUSDT", "long", 50000, Date.now() / 1000, {}, eng));
     assert.equal(ordersPlaced, 0);
     assert.equal(s.trading_enabled, false);
     assert.equal(eng.riskState.halt_origin, "drawdown");
@@ -693,7 +695,7 @@ test("Phase 2 [12]: Max drawdown & consecutive loss emergency halts trigger and 
         placeOrder: async () => { ordersPlaced2++; return {}; },
       } as any;
 
-      await (eng2 as any).executeSignal(mkDecision(9, "BTCUSDT", "long", 50000));
+      await (eng2 as any).executeSignal(mkDecision(9, "BTCUSDT", "long", 50000, Date.now() / 1000, {}, eng2));
       assert.equal(ordersPlaced2, 0);
       assert.equal(s2.trading_enabled, false);
       assert.equal(eng2.riskState.halt_origin, "consec_losses");

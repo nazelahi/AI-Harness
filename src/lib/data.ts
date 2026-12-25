@@ -69,10 +69,12 @@ export async function loadNews() {
   setState({ news });
 }
 export async function loadNeuralCoreSnapshot(symbol?: string | null) {
-  const sym = symbol ?? getState().symbol;
+  const sym = (symbol ?? getState().symbol ?? "").toUpperCase();
   const qs = sym ? `?symbol=${encodeURIComponent(sym)}` : "";
   const snap = await api<NeuralCoreSnapshot>(`/api/neural-core/snapshot${qs}`);
   if (!snap || typeof snap !== "object" || !Array.isArray(snap.events)) return;
+  const activeSym = (getState().symbol ?? "").toUpperCase();
+  if (sym && activeSym && sym !== activeSym) return;
   setState((s) => ({ neuralCore: applyNeuralCoreSnapshot(s.neuralCore, snap) }));
 }
 

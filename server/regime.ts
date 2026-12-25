@@ -5,6 +5,8 @@ import type { Bar, SymbolState } from "./store.ts";
 export type RegimeTrendState =
   | "trend_up"
   | "trend_down"
+  | "breakout"
+  | "reversal"
   | "range"
   | "squeeze"
   | "chop_turbulent";
@@ -219,12 +221,33 @@ export function detectMarketRegime(
   const diDir = decTrend?.di_plus_minus_di != null ? clamp(decTrend.di_plus_minus_di / 25, -1, 1) : emaScore;
   const rawTrend = clamp(0.65 * emaScore + 0.35 * diDir, -1, 1);
 
-  // Classify trend state
+  // Classify trend state (causal closed-bar metrics only — includes dedicated breakout & reversal)
+  const volExpand = compression >= 1.05 && (decTrend?.volume_vs_20bar_avg ?? 0) >= 1.25;
+  const cleanStructure = decTrend?.structure === "hh_hl" || decTrend?.structure === "lh_ll";
+  const exhaust = Math.max(decTrend?.trend_exhaustion_score ?? 0, h1Trend?.trend_exhaustion_score ?? 0);
+  const macdFlipAgainstHtf =
+    h1Ema20 != null &&
+    Math.abs(h1Ema20) >= 0.45 &&
+    decTrend?.macd_hist != null &&
+    Math.abs(decTrend.macd_hist) > 0 &&
+    Math.sign(decTrend.macd_hist) !== Math.sign(h1Ema20);
+  const rocFlipAgainstHtf =
+    h1Ema20 != null &&
+    decTrend?.roc_10_pct != null &&
+    Math.abs(decTrend.roc_10_pct) >= 0.25 &&
+    Math.sign(decTrend.roc_10_pct) !== Math.sign(h1Ema20);
+
   let trendState: RegimeTrendState = "range";
-  if (volState === "extreme_vol" && er < 0.26) {
+  if (microStress >= 0.72 || (volState === "extreme_vol" && er < 0.14)) {
     trendState = "chop_turbulent";
   } else if (compression < 0.72 && volPercentile < 0.36 && Math.abs(rawTrend) < 0.35) {
     trendState = "squeeze";
+  } else if (exhaust >= 0.55 && macdFlipAgainstHtf && rocFlipAgainstHtf && er >= 0.14 && microStress < 0.65) {
+    trendState = "reversal";
+  } else if (volExpand && cleanStructure && Math.abs(rawTrend) >= 0.42 && er >= 0.32) {
+    trendState = "breakout";
+  } else if (volState === "extreme_vol" && er < 0.26) {
+    trendState = "chop_turbulent";
   } else {
     const directionalStrength = Math.abs(rawTrend) * (0.45 + 0.35 * er + 0.2 * adxBoost);
     const sameSign =
@@ -239,7 +262,7 @@ export function detectMarketRegime(
     }
   }
 
-  // Canonical regime string (`trend_up/normal_vol`, `trend_down/high_vol`, `range/low_vol`, etc.)
+  // Canonical regime string (`trend_up/normal_vol`, `breakout/high_vol`, `reversal/normal_vol`, etc.)
   const regime = `${trendState}/${volState}`;
 
   // Classification confidence based on factor agreement & sample sufficiency
@@ -247,11 +270,15 @@ export function detectMarketRegime(
   const clarity =
     trendState === "trend_up" || trendState === "trend_down"
       ? clamp(0.45 + 0.35 * er + 0.2 * Math.abs(rawTrend), 0.3, 0.98)
-      : trendState === "squeeze"
-        ? clamp(0.55 + (0.75 - compression) * 0.6, 0.4, 0.95)
-        : trendState === "chop_turbulent"
-          ? clamp(0.5 + 0.3 * microStress + 0.2 * (1 - er), 0.4, 0.96)
-          : clamp(0.5 + 0.3 * (1 - Math.abs(rawTrend)) + 0.2 * (1 - er), 0.35, 0.9);
+      : trendState === "breakout"
+        ? clamp(0.55 + 0.25 * er + 0.2 * Math.min(1, (compression - 1) * 1.5), 0.45, 0.96)
+        : trendState === "reversal"
+          ? clamp(0.5 + 0.3 * exhaust + 0.2 * er, 0.4, 0.94)
+          : trendState === "squeeze"
+            ? clamp(0.55 + (0.75 - compression) * 0.6, 0.4, 0.95)
+            : trendState === "chop_turbulent"
+              ? clamp(0.5 + 0.3 * microStress + 0.2 * (1 - er), 0.4, 0.96)
+              : clamp(0.5 + 0.3 * (1 - Math.abs(rawTrend)) + 0.2 * (1 - er), 0.35, 0.9);
   const confidence = round(clamp(clarity * sampleFactor, 0.25, 0.99), 3);
 
   const summaryParts = [

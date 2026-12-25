@@ -15,7 +15,8 @@ import path from "node:path";
 
 import { Settings } from "../server/config.ts";
 import { Engine } from "../server/engine.ts";
-import { closeDb } from "../server/db.ts";
+import { closeDb, initDb } from "../server/db.ts";
+import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
 function tmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -24,6 +25,7 @@ function tmpDir(prefix: string): string {
 function makeEngine(dir: string) {
   closeDb();
   process.env.CALIBRAIN_DATA_DIR = dir;
+  initDb();
   const s = new Settings();
   s.trading_enabled = true;
   s.venue = "binance-testnet";
@@ -68,8 +70,8 @@ function seedMarket(eng: Engine, sym = "BTCUSDT", price = 50000) {
   return st;
 }
 
-function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000) {
-  return {
+function mkDecision(eng: Engine, id: number, symbol = "BTCUSDT", action: "long" | "short" = "long", price = 50000) {
+  return withApprovedTestSignalContract(eng, {
     id,
     run_id: 1,
     ts: Date.now() / 1000,
@@ -89,9 +91,18 @@ function mkDecision(id: number, symbol = "BTCUSDT", action: "long" | "short" = "
     cal_ev_short_r: -0.2,
     reason: "acct-gate-test",
     latency_ms: 5,
-    decision_json: { ev_long_r: action === "long" ? 0.25 : -0.2, ev_short_r: action === "short" ? 0.25 : -0.2 },
+    decision_json: {
+      ev_long_r: action === "long" ? 0.25 : -0.2,
+      ev_short_r: action === "short" ? 0.25 : -0.2,
+      strategy_id: "trend-momentum-v1",
+      strategy_version: "1.0.0",
+      strategy_config_version: "1.0.0",
+      strategy_selection_status: "SELECTED",
+      strategy_selection_ts: Date.now(),
+      strategy_directional_preference: action === "long" ? "LONG" : "SHORT",
+    },
     state_json: { close: price },
-  };
+  });
 }
 
 const COMPLETE_INCOME = async () => ({ rows: [] as any[], complete: true, truncated: false, warning: null as string | null });
@@ -129,7 +140,7 @@ test("accounting gate: COMPLETE income allows entry (control)", async () => {
   seedMarket(eng);
   let placed = 0;
   eng.privateClient = baseClient({ placeOrder: async (o: any) => { placed++; return baseClient().placeOrder(o); } });
-  await (eng as any).executeSignal(mkDecision(1));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
   assert.equal(placed, 1, "complete accounting must permit automatic entry");
   assert.equal(eng.riskState.accounting_state, "COMPLETE");
 });
@@ -143,8 +154,8 @@ test("accounting gate: INCOMPLETE income (complete=false) blocks every automatic
     getIncomeHistory: async () => ({ rows: [], complete: false, truncated: true, warning: "page limit reached" }),
     placeOrder: async () => { placed++; return {}; },
   });
-  await (eng as any).executeSignal(mkDecision(1));
-  await (eng as any).executeSignal(mkDecision(2, "BTCUSDT", "short"));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
+  await (eng as any).executeSignal(mkDecision(eng, 2, "BTCUSDT", "short"));
   assert.equal(placed, 0, "income_complete=false must block ALL new automatic entries");
   assert.equal(eng.riskState.accounting_state, "INCOMPLETE");
   assert.ok(eng.diagnostics.some((d) => d.message.includes("accounting INCOMPLETE")));
@@ -160,7 +171,7 @@ test("accounting gate: income fetch ERROR blocks entries; UNAVAILABLE (no endpoi
     getIncomeHistory: async () => { throw new Error("HTTP 429 rate limited"); },
     placeOrder: async () => { placed++; return {}; },
   });
-  await (eng as any).executeSignal(mkDecision(1));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
   assert.equal(placed, 0);
   assert.equal(eng.riskState.accounting_state, "ERROR");
 
@@ -168,7 +179,7 @@ test("accounting gate: income fetch ERROR blocks entries; UNAVAILABLE (no endpoi
   const noIncome = baseClient({ placeOrder: async () => { placed++; return {}; } });
   delete (noIncome as any).getIncomeHistory;
   eng.privateClient = noIncome;
-  await (eng as any).executeSignal(mkDecision(2));
+  await (eng as any).executeSignal(mkDecision(eng, 2));
   assert.equal(placed, 0);
   assert.equal(eng.riskState.accounting_state, "UNAVAILABLE");
 });
@@ -186,10 +197,10 @@ test("accounting gate: recovery — entries resume after a COMPLETE sync", async
     },
     placeOrder: async (o: any) => { placed++; return baseClient().placeOrder(o); },
   });
-  await (eng as any).executeSignal(mkDecision(1));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
   assert.equal(placed, 0);
   fail = false;
-  await (eng as any).executeSignal(mkDecision(2));
+  await (eng as any).executeSignal(mkDecision(eng, 2));
   assert.equal(placed, 1, "entries must resume once accounting is COMPLETE");
 });
 
@@ -202,7 +213,7 @@ test("open-order gate: failed getOpenOrders blocks entry as UNKNOWN, never treat
     getOpenOrders: async () => { throw new Error("HTTP 503 service unavailable"); },
     placeOrder: async () => { placed++; return {}; },
   });
-  await (eng as any).executeSignal(mkDecision(1));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
   assert.equal(placed, 0, "unknown open-order state must block automatic entry");
   assert.ok(eng.diagnostics.some((d) => d.message.includes("open-order sync ERROR")));
 });
@@ -213,7 +224,7 @@ test("open-order gate: confirmed empty order list allows entry", async () => {
   seedMarket(eng);
   let placed = 0;
   eng.privateClient = baseClient({ placeOrder: async (o: any) => { placed++; return baseClient().placeOrder(o); } });
-  await (eng as any).executeSignal(mkDecision(1));
+  await (eng as any).executeSignal(mkDecision(eng, 1));
   assert.equal(placed, 1);
 });
 

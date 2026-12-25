@@ -525,18 +525,27 @@ export async function secureProviderFetch(url: string, opts: SecureFetchOptions 
       return res;
     }
 
-    const pinned = validation.resolvedIps?.[0];
-    if (!pinned) {
+    const resolvedIps = (validation.resolvedIps || []).filter(Boolean);
+    if (resolvedIps.length === 0) {
       throw new Error("No validated IP address available for outbound connection");
     }
-    return await pinnedHttpRequest(url, pinned, {
-      method: opts.method || "GET",
-      headers: opts.headers || {},
-      body: opts.body,
-      signal: ac.signal,
-      timeoutMs,
-      maxResponseBytes: opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
-    });
+    let lastErr: any = null;
+    for (let i = 0; i < resolvedIps.length; i++) {
+      try {
+        return await pinnedHttpRequest(url, resolvedIps[i], {
+          method: opts.method || "GET",
+          headers: opts.headers || {},
+          body: opts.body,
+          signal: ac.signal,
+          timeoutMs,
+          maxResponseBytes: opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+        });
+      } catch (err: any) {
+        lastErr = err;
+        if (timedOut || ac.signal.aborted || i === resolvedIps.length - 1) throw err;
+      }
+    }
+    throw lastErr;
   } catch (err: any) {
     if (timedOut) {
       throw new Error(`Provider request timed out after ${timeoutMs}ms`);

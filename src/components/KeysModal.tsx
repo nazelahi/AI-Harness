@@ -1,6 +1,6 @@
 "use client";
-import { useEffect, useState } from "react";
-import { api, changePasscode, post } from "@/lib/api";
+import { useEffect, useRef, useState } from "react";
+import { api, changePasscode, post, refreshAuthStatus } from "@/lib/api";
 import {
   fetchProviderCalibration,
   fetchProviders,
@@ -484,6 +484,7 @@ function OperatorPinCard() {
     setMsg(null);
     try {
       const res = await changePasscode(needsCurrent ? cur.trim() : null, cleanNext);
+      await refreshAuthStatus().catch(() => {});
       setCur("");
       setNextPin("");
       setConfirmPin("");
@@ -624,7 +625,7 @@ const MODE_OPTIONS = [
   {
     id: "ADAPTIVE_PROVIDER",
     label: "Adaptive",
-    desc: "Uses two models when available, falls back to one if needed.",
+    desc: "Ranks allowed models by health, calibration, and latency, and promotes standby models automatically on failure.",
     min: 1,
   },
   {
@@ -669,8 +670,11 @@ function UniversalProvidersCard({
   const [msg, setMsg] = useState<KeyResult>(null);
   const [testResults, setTestResults] = useState<Record<string, any>>({});
 
+  const hydratedRef = useRef(false);
+
   useEffect(() => {
-    if (!provSnap) return;
+    if (!provSnap || hydratedRef.current) return;
+    hydratedRef.current = true;
     setPrimaryProvider(provSnap.primaryProvider || "gemini");
     setSecondaryMode(provSnap.secondaryMode || "auto");
     setOperatingMode(provSnap.operatingMode || "SINGLE_PROVIDER");
@@ -706,7 +710,13 @@ function UniversalProvidersCard({
     primaryProvider === "gemini" || (needsSecondProvider && secondaryMode === "gemini");
 
   const toggleApproved = (id: string) => {
-    setApprovedProviders((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setApprovedProviders((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      if (next.length > 0 && minProviders > next.length) {
+        setMinProviders(next.length);
+      }
+      return next;
+    });
   };
 
   const selectMode = (nextMode: string, defaultMin: number) => {
@@ -762,6 +772,7 @@ function UniversalProvidersCard({
       setSecApiKeyInput("");
       setBridgeTokenInput("");
       setConfirmWeaken(false);
+      hydratedRef.current = false;
       setMsg({ ok: true, text: `Saved (${modeLabel(operatingMode)}).` });
       onRefresh();
     } catch (e: any) {
@@ -1127,8 +1138,15 @@ function UniversalProvidersCard({
                     onChange={(e) => setMinProviders(Number(e.target.value))}
                     disabled={locked || !needsSecondProvider}
                   >
-                    <option value={2}>2 models</option>
-                    <option value={1}>1 model</option>
+                    {[1, 2, 3, 4].map((n) => (
+                      <option
+                        key={n}
+                        value={n}
+                        disabled={operatingMode === "ADAPTIVE_PROVIDER" && n > Math.max(1, approvedProviders.length)}
+                      >
+                        {n === 1 ? "1 model" : `${n} models`}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <div className="keys-check-align">
@@ -1223,37 +1241,39 @@ function UniversalProvidersCard({
               {allCalRows.length === 0 ? (
                 <div className="muted" style={{ fontSize: 12 }}>No calibration records yet.</div>
               ) : (
-                <div className="keys-cal-table mono">
-                  <div className="keys-cal-row keys-cal-head">
-                    <span>Provider / Model</span>
-                    <span>Samples</span>
-                    <span>Status</span>
-                    <span>Acc / Brier</span>
-                    <span>ECE</span>
+                <div className="table-scroll">
+                  <div className="keys-cal-table mono">
+                    <div className="keys-cal-row keys-cal-head">
+                      <span>Provider / Model</span>
+                      <span>Samples</span>
+                      <span>Status</span>
+                      <span>Acc / Brier</span>
+                      <span>ECE</span>
+                    </div>
+                    {allCalRows.map((row: any) => {
+                      const st = row.stats || row;
+                      const cal = Boolean(row.calibrated);
+                      const n = Number(row.sampleSize ?? st?.sampleSize ?? 0);
+                      const acc = st?.directionAccuracy != null ? `${Math.round(st.directionAccuracy * 100)}%` : "—";
+                      const brier = st?.brierScore != null ? Number(st.brierScore).toFixed(3) : "—";
+                      const ece = st?.calibrationError != null ? Number(st.calibrationError).toFixed(3) : "—";
+                      return (
+                        <div key={row.calibrationKey} className="keys-cal-row">
+                          <span title={row.calibrationKey}>
+                            {row.providerId} · {row.modelId || "(legacy)"}
+                          </span>
+                          <span>
+                            {n}/{row.minRequired ?? calSnap?.minCalibrationSamples ?? 20}
+                          </span>
+                          <span className={cal ? "up" : "amb"}>{cal ? "ready" : row.status || "collecting"}</span>
+                          <span>
+                            {acc} / {brier}
+                          </span>
+                          <span>{ece}</span>
+                        </div>
+                      );
+                    })}
                   </div>
-                  {allCalRows.map((row: any) => {
-                    const st = row.stats || row;
-                    const cal = Boolean(row.calibrated);
-                    const n = Number(row.sampleSize ?? st?.sampleSize ?? 0);
-                    const acc = st?.directionAccuracy != null ? `${Math.round(st.directionAccuracy * 100)}%` : "—";
-                    const brier = st?.brierScore != null ? Number(st.brierScore).toFixed(3) : "—";
-                    const ece = st?.calibrationError != null ? Number(st.calibrationError).toFixed(3) : "—";
-                    return (
-                      <div key={row.calibrationKey} className="keys-cal-row">
-                        <span title={row.calibrationKey}>
-                          {row.providerId} · {row.modelId || "(legacy)"}
-                        </span>
-                        <span>
-                          {n}/{row.minRequired ?? calSnap?.minCalibrationSamples ?? 20}
-                        </span>
-                        <span className={cal ? "up" : "amb"}>{cal ? "ready" : row.status || "collecting"}</span>
-                        <span>
-                          {acc} / {brier}
-                        </span>
-                        <span>{ece}</span>
-                      </div>
-                    );
-                  })}
                 </div>
               )}
             </div>
@@ -1361,14 +1381,22 @@ export function KeysModal({
               <div className="keys-hmain">
                 {primaryModelName}
               </div>
-              <div className="keys-qrow">
-                <div className="keys-qbar">
-                  <div style={{ width: `${quotaPct}%` }} />
+              {primaryId === "gemini" ? (
+                <div className="keys-qrow">
+                  <div className="keys-qbar">
+                    <div style={{ width: `${quotaPct}%` }} />
+                  </div>
+                  <span className="mono">
+                    {usedReq}/{maxReq} req/h
+                  </span>
                 </div>
-                <span className="mono">
-                  {usedReq}/{maxReq} req/h
-                </span>
-              </div>
+              ) : (
+                <div className="keys-hsub mono">
+                  {primaryEntry?.health?.latencyMs != null
+                    ? `Last latency ${primaryEntry.health.latencyMs} ms`
+                    : "Active primary provider"}
+                </div>
+              )}
             </div>
 
             <div className="keys-hcard">
