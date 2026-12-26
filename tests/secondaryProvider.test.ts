@@ -163,6 +163,7 @@ test("Settings resolution, non-secret views, and Engine dual-AI consensus with o
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
     s.consensus_secondary_provider = "auto";

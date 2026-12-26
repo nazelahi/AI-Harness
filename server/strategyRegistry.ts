@@ -295,6 +295,9 @@ export class StrategyRegistry {
     if (!gate.ok) return { ok: false, reason: gate.reason, record: rec };
 
     const prev = rec.lifecycle_state;
+    if (prev === target) {
+      return { ok: true, reason: `strategy ${strategyId} already in ${target}`, record: rec };
+    }
     rec.lifecycle_state = target;
     rec.suspended_reason = target === "SUSPENDED" || target === "DEGRADED" ? gate.reason : null;
     rec.validation_history.push({ ts: Date.now() / 1000, stage: target, summary: gate.reason });
@@ -325,6 +328,16 @@ export class StrategyRegistry {
         preserveProtectiveExits: true as const,
         reasons: rec.suspended_reason ? [`sticky ${rec.lifecycle_state}: ${rec.suspended_reason}`] : evalRes.reasons,
         persistedState: rec.lifecycle_state,
+      };
+    }
+
+    if (rec.lifecycle_state === "DEGRADED" && evalRes.status === "HEALTHY") {
+      return {
+        status: "DEGRADED" as const,
+        suspendNewEntries: true,
+        preserveProtectiveExits: true as const,
+        reasons: rec.suspended_reason ? [`sticky DEGRADED: ${rec.suspended_reason}`] : evalRes.reasons,
+        persistedState: "DEGRADED" as StrategyLifecycleState,
       };
     }
 

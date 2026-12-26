@@ -152,9 +152,15 @@ export class AuthLockoutError extends Error {
 
 export function validatePasscodeFormat(passcode: string): { ok: true; clean: string; kind: PasscodeKind } | { ok: false; error: string } {
   const clean = (passcode || "").trim();
-  if (/^\d{4}$/.test(clean)) return { ok: true, clean, kind: "pin4" };
+  const requirePassphrase = (process.env.CALIBRAIN_REQUIRE_PASSPHRASE || "").trim() === "1";
+  if (!requirePassphrase && /^\d{4}$/.test(clean)) return { ok: true, clean, kind: "pin4" };
   if (clean.length >= 8) return { ok: true, clean, kind: "passphrase" };
-  return { ok: false, error: "Enter a 4-digit PIN or a passcode of at least 8 characters" };
+  return {
+    ok: false,
+    error: requirePassphrase
+      ? "Enter a passcode of at least 8 characters"
+      : "Enter a 4-digit PIN or a passcode of at least 8 characters",
+  };
 }
 
 export class AuthManager {
@@ -387,13 +393,15 @@ export class AuthManager {
     }
   }
 
-  revokeToken(rawToken: string | undefined | null): void {
+  revokeToken(rawToken: string | undefined | null): boolean {
     const payload = this.verifyToken(rawToken);
     if (payload?.jti && payload.jti !== "env") {
       this.revokedJtis.set(payload.jti, payload.exp);
       this.pruneRevoked();
       this.saveRevoked();
+      return true;
     }
+    return false;
   }
 
   extractBearer(req: { headers?: Record<string, string | string[] | undefined>; url?: string }): string | null {
@@ -621,12 +629,23 @@ export class AuthManager {
     if (!this.claimedRecord) {
       throw new Error("Operator passcode has not been configured yet");
     }
-    const computed = await this.hashPasscodeAsync(clean, this.claimedRecord.salt);
-    if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
+    const expectedGen = this.credentialGeneration;
+    const record = this.claimedRecord;
+    const computed = await this.hashPasscodeAsync(clean, record.salt);
+    if (
+      this.authFileCorrupt ||
+      this.envAccessToken ||
+      !this.claimedRecord ||
+      this.credentialGeneration !== expectedGen ||
+      this.claimedRecord.claimed_at !== record.claimed_at
+    ) {
+      throw new Error("Operator passcode state changed concurrently; please retry");
+    }
+    if (!timingSafeEqualStr(computed, record.hash)) {
       this.recordFailure(clientKey, now, "Invalid passcode");
     }
     this.clearFailures(clientKey);
-    return this.issueSessionToken("operator");
+    return this.issueSessionToken("operator", expectedGen);
   }
 
   async changePasscodeAsync(
@@ -639,12 +658,17 @@ export class AuthManager {
     if (this.envAccessToken) {
       throw new Error("Operator passcode is managed by CALIBRAIN_ACCESS_TOKEN");
     }
+    const expectedGen = this.credentialGeneration;
+    const expectedClaimedAt = this.claimedRecord?.claimed_at ?? null;
     const now = Date.now();
     if (this.claimedRecord && !bypassCurrentCheck) {
       this.assertNotLockedOut(clientKey, now);
       const cur = (currentPasscode || "").trim();
       if (!cur) throw new Error("Current passcode is required");
       const computed = await this.hashPasscodeAsync(cur, this.claimedRecord.salt);
+      if (this.credentialGeneration !== expectedGen || (this.claimedRecord?.claimed_at ?? null) !== expectedClaimedAt) {
+        throw new Error("Operator passcode state changed concurrently; please retry");
+      }
       if (!timingSafeEqualStr(computed, this.claimedRecord.hash)) {
         this.recordFailure(clientKey, now, "Current passcode is incorrect");
       }
@@ -656,6 +680,9 @@ export class AuthManager {
     }
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = await this.hashPasscodeAsync(parsed.clean, salt);
+    if (this.credentialGeneration !== expectedGen || (this.claimedRecord?.claimed_at ?? null) !== expectedClaimedAt) {
+      throw new Error("Operator passcode state changed concurrently; please retry");
+    }
     const generation = (this.credentialGeneration || 0) + 1;
     this.credentialGeneration = generation;
     this.saveClaimed({ version: 1, salt, hash, claimed_at: Date.now() / 1000, kind: parsed.kind, generation });
@@ -688,6 +715,43 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   next();
 }
 
+function getAllowedHostsForRequest(req: { headers?: Record<string, string | string[] | undefined> }): Set<string> {
+  const h = req.headers || {};
+  const rawHost = Array.isArray(h.host) ? h.host[0] : h.host;
+  const hostHeader = String(rawHost || "").split(",")[0].trim().toLowerCase();
+  const trustProxy = process.env.CALIBRAIN_TRUST_PROXY === "1";
+  const rawFwd = trustProxy ? h["x-forwarded-host"] : undefined;
+  const fwdHost = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd || "").split(",")[0].trim().toLowerCase();
+  let appUrlHost = "";
+  if (process.env.APP_URL) {
+    try {
+      appUrlHost = new URL(process.env.APP_URL).host.toLowerCase();
+    } catch {
+      appUrlHost = "";
+    }
+  }
+  return new Set([fwdHost, hostHeader, appUrlHost].filter(Boolean));
+}
+
+export function isOriginAllowedForRequest(
+  originRaw: string | undefined | null,
+  req: { headers?: Record<string, string | string[] | undefined> }
+): { ok: true } | { ok: false; reason: string } {
+  if (!originRaw || !originRaw.trim()) return { ok: true };
+  if (originRaw === "null") return { ok: false, reason: "Origin 'null' is not allowed" };
+  let originHost: string;
+  try {
+    originHost = new URL(originRaw).host.toLowerCase();
+  } catch {
+    return { ok: false, reason: "Invalid Origin header" };
+  }
+  const allowedHosts = getAllowedHostsForRequest(req);
+  if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+    return { ok: false, reason: `CSRF origin mismatch (${redactSecrets(originHost)})` };
+  }
+  return { ok: true };
+}
+
 export function csrfProtectionMiddleware(req: Request, res: Response, next: NextFunction) {
   const m = req.method.toUpperCase();
   if (m === "GET" || m === "HEAD" || m === "OPTIONS") return next();
@@ -697,28 +761,39 @@ export function csrfProtectionMiddleware(req: Request, res: Response, next: Next
     return res.status(403).json({ error: "Cross-site state-changing requests are blocked" });
   }
 
+  const hasCustomHeader = Boolean(req.headers["x-calibrain-request"]);
+  const hasAuthHeader = Boolean(req.headers.authorization || req.headers["x-calibrain-token"]);
+
   const origin = req.headers.origin;
-  if (typeof origin === "string" && origin.trim() && origin !== "null") {
-    try {
-      const originHost = new URL(origin).host.toLowerCase();
-      const hostHeader = String(req.headers.host || "").split(",")[0].trim().toLowerCase();
-      const rawFwd = req.headers["x-forwarded-host"];
-      const fwdHost = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd || "").split(",")[0].trim().toLowerCase();
-      let appUrlHost = "";
-      if (process.env.APP_URL) {
-        try {
-          appUrlHost = new URL(process.env.APP_URL).host.toLowerCase();
-        } catch {
-          appUrlHost = "";
-        }
+  if (typeof origin === "string" && origin.trim()) {
+    if (origin === "null") {
+      if (!hasCustomHeader && !hasAuthHeader) {
+        return res.status(403).json({ error: "Opaque origin state-changing requests require X-Calibrain-Request" });
       }
-      const allowedHosts = new Set([fwdHost, hostHeader, appUrlHost].filter(Boolean));
-      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
-        return res.status(403).json({ error: `CSRF origin mismatch (${redactSecrets(originHost)})` });
+    } else {
+      const check = isOriginAllowedForRequest(origin, req);
+      if (!check.ok) {
+        return res.status(403).json({ error: check.reason });
       }
-    } catch {
-      return res.status(403).json({ error: "Invalid Origin header" });
     }
+  } else {
+    const referer = req.headers.referer;
+    if (typeof referer === "string" && referer.trim()) {
+      const check = isOriginAllowedForRequest(referer, req);
+      if (!check.ok) {
+        return res.status(403).json({ error: check.reason.replace("Origin", "Referer") });
+      }
+    }
+  }
+
+  // Block simple cross-site HTML form/text POSTs lacking custom request intent.
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  const isSimpleFormType =
+    contentType.startsWith("application/x-www-form-urlencoded") ||
+    contentType.startsWith("multipart/form-data") ||
+    contentType.startsWith("text/plain");
+  if (isSimpleFormType && !hasCustomHeader && !hasAuthHeader) {
+    return res.status(403).json({ error: "Form-encoded state-changing requests require X-Calibrain-Request" });
   }
 
   next();

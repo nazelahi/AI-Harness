@@ -344,8 +344,10 @@ export function computePerformanceMetrics(
     (r) =>
       typeof r.predictedPUp === "number" &&
       Number.isFinite(r.predictedPUp) &&
+      r.predictedPUp >= 0 &&
+      r.predictedPUp <= 1 &&
       typeof r.actualUp === "number" &&
-      Number.isFinite(r.actualUp)
+      (r.actualUp === 0 || r.actualUp === 1)
   );
   const preds = probPairs.map((r) => r.predictedPUp);
   const actuals = probPairs.map((r) => r.actualUp);
@@ -491,7 +493,8 @@ export function evaluateEdgeExpiration(
   const maxBrier = opts.maxBrier ?? 0.28;
   const maxEce = opts.maxEce ?? 0.12;
 
-  const metrics = computePerformanceMetrics("OOS", oosRows, { minSamples });
+  const orderedOos = [...oosRows].sort((a, b) => a.ts - b.ts);
+  const metrics = computePerformanceMetrics("OOS", orderedOos, { minSamples });
   if (metrics.status === "INSUFFICIENT_EVIDENCE") {
     return {
       status: "INSUFFICIENT_EVIDENCE",

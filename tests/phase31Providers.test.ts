@@ -737,6 +737,7 @@ test(
   "Phase 3.1E/G: Dynamic Neural Core shows Ollama (not Apple), provider switch invalidates cache, calibration isolated in Engine, & exits preserved when AI down",
   withTempEnv(async (dir) => {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.symbols = ["BTCUSDT"];
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
@@ -890,6 +891,7 @@ test(
     process.env.GEMINI_API_KEY = "AIzaRouteSecretGeminiKeyXYZ123";
 
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.symbols = ["BTCUSDT"];
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
@@ -1052,6 +1054,7 @@ test(
 
     // 3. Engine updateProviderConfiguration allows min_providers=3 with 3 approved providers and rejects > approved count
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     const eng = new Engine(s, { persistenceDir: dir });
     await eng.updateProviderConfiguration({

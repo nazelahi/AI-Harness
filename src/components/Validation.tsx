@@ -165,7 +165,7 @@ export function ValidationView() {
           title="Adaptive Strategy Validation & Lifecycle Health"
           span2
           right={
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <>
               <span className="seg">
                 <button
                   type="button"
@@ -194,7 +194,7 @@ export function ValidationView() {
               <button className="btn sm" type="button" disabled={actionBusy} onClick={handleEvaluateStrategies}>
                 Evaluate All
               </button>
-            </div>
+            </>
           }
           tight
         >

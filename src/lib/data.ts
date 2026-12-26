@@ -1,8 +1,8 @@
 "use client";
 // Loaders (REST, for slow-changing data) and the live socket (/ws, for everything that moves).
-import { api, post, WS_PROTOCOLS, WS_URL } from "./api";
+import { api, post, setAuthToken, WS_PROTOCOLS, WS_URL } from "./api";
 import { getState, pushBar, setState, type Tick } from "./store";
-import { applyNeuralCoreEvent, applyNeuralCoreHistory, applyNeuralCoreSnapshot, type NeuralCoreHistoryResponse, type NeuralCoreSnapshot } from "./neuralCore";
+import { applyNeuralCoreEvent, applyNeuralCoreHistory, applyNeuralCoreSnapshot, INITIAL_NEURAL_CORE_STATE, type NeuralCoreHistoryResponse, type NeuralCoreSnapshot } from "./neuralCore";
 import { clearReadings, loadReadings, onReadingEvent, currentChartType } from "./readings";
 
 const CHART_TFS = new Set(["1", "5", "15", "60", "240"]);
@@ -275,7 +275,24 @@ export function connectSocket() {
       }));
       if (closed) return;
       if (ev.code === 4401) {
-        setState((s) => ({ auth: { ...s.auth, checked: true, requiresAuth: true, authenticated: false } }));
+        setAuthToken(null);
+        setState((s) => ({
+          ov: null,
+          mon: null,
+          mkt: null,
+          decisions: [],
+          latest: {},
+          news: { headlines: [], forecasts: [] },
+          perf: {},
+          neuralCore: INITIAL_NEURAL_CORE_STATE,
+          ticks: {},
+          book: null,
+          auth: { ...s.auth, checked: true, requiresAuth: true, authenticated: false },
+        }));
+        return;
+      }
+      if (ev.code === 4403) {
+        setState({ apiError: "Live stream rejected (4403): origin not allowed." });
         return;
       }
       if (reconnectTimer) clearTimeout(reconnectTimer);

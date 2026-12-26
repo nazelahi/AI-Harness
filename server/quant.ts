@@ -154,9 +154,12 @@ export function adx(highs: number[], lows: number[], closes: number[], period = 
 }
 
 export function rangePosition(highs: number[], lows: number[], price: number, lookback: number): number | null {
-  if (!highs.length || !lows.length) return null;
-  const h = Math.max(...highs.slice(-lookback));
-  const l = Math.min(...lows.slice(-lookback));
+  if (!highs.length || !lows.length || !Number.isFinite(price)) return null;
+  const hs = highs.slice(-lookback).filter((v) => Number.isFinite(v));
+  const ls = lows.slice(-lookback).filter((v) => Number.isFinite(v));
+  if (!hs.length || !ls.length) return null;
+  const h = Math.max(...hs);
+  const l = Math.min(...ls);
   if (h <= l) return 0.5;
   return (price - l) / (h - l);
 }
@@ -197,9 +200,9 @@ export function tfBlock(bars: Bar[]) {
   const r = rsi(closes, 14);
   const a = atr(highs, lows, closes, 14);
   const d = adx(highs, lows, closes, 14);
-  const ret12 = closes.length >= 13 ? (price / closes[closes.length - 13] - 1) * 100 : null;
-  const chg5 = closes.length >= 6 ? (price / closes[closes.length - 6] - 1) * 100 : null;
-  const chg20 = closes.length >= 21 ? (price / closes[closes.length - 21] - 1) * 100 : null;
+  const ret12 = closes.length >= 13 && closes[closes.length - 13] > 0 ? (price / closes[closes.length - 13] - 1) * 100 : null;
+  const chg5 = closes.length >= 6 && closes[closes.length - 6] > 0 ? (price / closes[closes.length - 6] - 1) * 100 : null;
+  const chg20 = closes.length >= 21 && closes[closes.length - 21] > 0 ? (price / closes[closes.length - 21] - 1) * 100 : null;
   const bbWin = closes.slice(-20);
   const bbMean = bbWin.reduce((acc, v) => acc + v, 0) / bbWin.length;
   const bbStd = Math.sqrt(bbWin.reduce((acc, v) => acc + (v - bbMean) ** 2, 0) / bbWin.length);
@@ -254,8 +257,8 @@ export function tfBlock(bars: Bar[]) {
     const h20 = Math.max(prevHigh, recHigh);
     const l20 = Math.min(prevLow, recLow);
     if (price > 0) {
-      distSwingHighPct = Math.round(((h20 / price - 1) * 100) * 1000) / 1000;
-      distSwingLowPct = Math.round(((price / l20 - 1) * 100) * 1000) / 1000;
+      distSwingHighPct = h20 > 0 ? Math.round(((h20 / price - 1) * 100) * 1000) / 1000 : null;
+      distSwingLowPct = l20 > 0 ? Math.round(((price / l20 - 1) * 100) * 1000) / 1000 : null;
     }
   }
 
@@ -310,8 +313,10 @@ export function returnBinEdgesPct(slBp: number): number[] {
 }
 
 export function binMidpointsR(slBp: number, tpBp: number): number[] {
-  const edges = returnBinEdgesPct(slBp).map((e) => e / (slBp / 100));
-  const step = Math.max(0.4, (tpBp / slBp) * 0.5);
+  const safeSl = Number.isFinite(slBp) && slBp > 0 ? slBp : 1;
+  const safeTp = Number.isFinite(tpBp) && tpBp >= 0 ? tpBp : 0;
+  const edges = returnBinEdgesPct(safeSl).map((e) => e / (safeSl / 100));
+  const step = Math.max(0.4, (safeTp / safeSl) * 0.5);
   return [
     edges[0] - step,
     (edges[0] + edges[1]) / 2,
@@ -393,7 +398,7 @@ export function baseRates(bars: Bar[], horizon: number, slBp: number, tpBp: numb
   let windows = 0;
   for (let i = startIdx; i < bars.length - horizon; i++) {
     const entry = bars[i].c;
-    if (!entry) continue;
+    if (!Number.isFinite(entry) || entry <= 0) continue;
     windows++;
     let lOutcome = 2;
     let sOutcome = 2;

@@ -408,6 +408,7 @@ test("Phase 2 Engine integration: dual-AI consensus, SQLite persistence, Neural 
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
     s.consensus_single_provider_fallback_enabled = false;
@@ -976,6 +977,7 @@ test("Phase 2.1 Engine integration: EV/prob disagreement blocks entry, live cali
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
     s.consensus_single_provider_fallback_enabled = false;
@@ -1135,6 +1137,7 @@ test("Full adaptive provider selection: Engine promotes approved standby provide
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     s.consensus_mode = "ADAPTIVE_PROVIDER";
     s.primary_provider = "gemini";

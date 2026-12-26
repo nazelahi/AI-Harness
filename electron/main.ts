@@ -117,8 +117,30 @@ function createWindow(url: string) {
 
   mainWindow.on("enter-full-screen", () => syncFullscreenClass(true));
   mainWindow.on("leave-full-screen", () => syncFullscreenClass(false));
+  let loadRetries = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   mainWindow.webContents.on("did-finish-load", () => {
+    loadRetries = 0;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     syncFullscreenClass(mainWindow?.isFullScreen() ?? false);
+  });
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || !mainWindow || mainWindow.isDestroyed()) return;
+    if (loadRetries < 3) {
+      loadRetries++;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(url);
+      }, 1000 * loadRetries);
+      return;
+    }
+    const safeDesc = String(errorDescription || "Failed to load application").replace(/[<>&"]/g, "");
+    const html = `<!doctype html><html><body style="background:#0b0f14;color:#e5e7eb;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:420px;padding:24px"><h2 style="margin:0 0 8px">Unable to reach local server</h2><p style="color:#9ca3af;margin:0">${safeDesc}</p></div></body></html>`;
+    mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
   });
 
   mainWindow.loadURL(url);
@@ -136,6 +158,10 @@ function createWindow(url: string) {
   });
 
   mainWindow.on("closed", () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     mainWindow = null;
   });
 }

@@ -242,6 +242,7 @@ test("Regression: switchVenueRiskState isolates peak_equity/haltedReason across 
     assert.equal(eng.haltedReason, "Testnet drawdown");
 
     // setStrategy expands approved_providers when enabling ADAPTIVE_PROVIDER and blocks unconfirmed weakening
+    eng.s.gemini_only_mode = false;
     eng.s.consensus_mode = "SINGLE_PROVIDER";
     eng.s.approved_providers = ["gemini"];
     await eng.setStrategy({ consensus_mode: "ADAPTIVE_PROVIDER" });

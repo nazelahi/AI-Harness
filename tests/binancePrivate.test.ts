@@ -881,3 +881,223 @@ test("BinancePrivateStream preserves tradeId, positionSide, and reduceOnly on OR
   stream.stop();
 });
 
+test("BinancePrivateClient tracks rate-limit headers, parses 429 Retry-After, and enforces 418 IP ban cooldown", async () => {
+  let calls = 0;
+  const diags: string[] = [];
+  const mockFetch: typeof fetch = async () => {
+    calls++;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ dualSidePosition: false }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-mbx-used-weight-1m": "2050",
+          "x-mbx-order-count-10s": "3",
+          "x-mbx-order-count-1m": "12",
+        },
+      });
+    }
+    if (calls === 2) {
+      return new Response(JSON.stringify({ code: -1003, msg: "Too many requests" }), {
+        status: 429,
+        headers: { "content-type": "application/json", "retry-after": "7" },
+      });
+    }
+    return new Response(JSON.stringify({ code: -1003, msg: "Way too many requests; IP banned" }), {
+      status: 418,
+      headers: { "content-type": "application/json", "retry-after": "120" },
+    });
+  };
+
+  const client = new BinancePrivateClient(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com" },
+    { fetchImpl: mockFetch, onDiagnostic: (_src, msg) => diags.push(msg) }
+  );
+
+  // 1. Tracks weight and order-count headers on normal responses
+  await client.getDualSidePosition(true);
+  const s1 = client.getRateLimitState();
+  assert.equal(s1.usedWeight1m, 2050);
+  assert.equal(s1.orderCount10s, 3);
+  assert.equal(s1.orderCount1m, 12);
+  assert.ok(diags.some((m) => /weight/i.test(m)));
+
+  // 2. 429 parses Retry-After, remains retryable, and short-circuits follow-up requests during cooldown
+  let err429: any = null;
+  try {
+    await client.getDualSidePosition(true);
+  } catch (e) {
+    err429 = e;
+  }
+  assert.ok(err429);
+  assert.match(String(err429.message), /-1003/);
+  assert.ok(client.getRateLimitState().rateLimitUntilMs > Date.now());
+  const callsAfter429 = calls;
+  let err429Cooldown: any = null;
+  try {
+    await client.getDualSidePosition(true);
+  } catch (e) {
+    err429Cooldown = e;
+  }
+  assert.ok(err429Cooldown);
+  assert.equal(err429Cooldown.httpStatus, 429);
+  assert.equal(err429Cooldown.retryable, true);
+  assert.ok(err429Cooldown.retryAfterMs > 0);
+  assert.equal(calls, callsAfter429, "must not hammer Binance while 429 cooldown is active");
+
+  // 3. 418 triggers non-retryable IP ban cooldown and short-circuits follow-up requests
+  let banCalls = 0;
+  const banClient = new BinancePrivateClient(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com" },
+    {
+      fetchImpl: async () => {
+        banCalls += 1;
+        return new Response(JSON.stringify({ code: -1003, msg: "Way too many requests; IP banned" }), {
+          status: 418,
+          headers: { "content-type": "application/json", "retry-after": "120" },
+        });
+      },
+      onDiagnostic: (_src, msg) => diags.push(msg),
+    }
+  );
+  await assert.rejects(() => banClient.getDualSidePosition(true));
+  const callsAfterBan = banCalls;
+  assert.ok(banClient.getRateLimitState().ipBannedUntilMs > Date.now());
+  await assert.rejects(() => banClient.getDualSidePosition(true));
+  assert.equal(banCalls, callsAfterBan, "must not hammer Binance while IP ban cooldown is active");
+});
+
+test("Regression: placeAlgoOrder preserves definite rejections, placeOrder 429 skips immediate lookup, and ACCOUNT_UPDATE guards NaN", async () => {
+  const filters = {
+    qtyStep: "0.001",
+    minQty: 0.001,
+    maxQty: 100,
+    marketQtyStep: "0.001",
+    marketMinQty: 0.001,
+    marketMaxQty: 100,
+    tickSize: "0.1",
+    minPrice: 0.1,
+    maxPrice: 1_000_000,
+    minNotional: 5,
+    qtyPrecision: 3,
+    pricePrecision: 1,
+  };
+
+  // 1. placeProtectiveOrders -> placeAlgoOrder definite rejection (-2021) must NOT call getOpenOrders or become uncertain
+  const algoPaths: string[] = [];
+  const algoClient = new BinancePrivateClient(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com" },
+    {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        algoPaths.push(u);
+        if (u.includes("/fapi/v1/positionSide/dual")) {
+          return new Response(JSON.stringify({ dualSidePosition: false }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ code: -2021, msg: "Order would immediately trigger." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    }
+  );
+  let algoErr: any = null;
+  try {
+    await algoClient.placeProtectiveOrders({
+      symbol: "BTCUSDT",
+      positionSide: "long",
+      stopLoss: 50000,
+      filters,
+    });
+  } catch (e) {
+    algoErr = e;
+  }
+  assert.ok(algoErr instanceof BinanceError);
+  assert.equal(algoErr.code, -2021);
+  assert.equal(algoErr.uncertain, false);
+  assert.equal(algoPaths.some((p) => p.includes("openOrders") || p.includes("openAlgoOrders")), false);
+
+  // 2. placeOrder on HTTP 429 must NOT immediately call getOrder into our own active cooldown
+  let orderCalls = 0;
+  const rlClient = new BinancePrivateClient(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com" },
+    {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes("/fapi/v1/positionSide/dual")) {
+          return new Response(JSON.stringify({ dualSidePosition: false }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        orderCalls += 1;
+        return new Response(JSON.stringify({ code: -1003, msg: "Too many requests" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "15" },
+        });
+      },
+    }
+  );
+  let rlErr: any = null;
+  try {
+    await rlClient.placeOrder(
+      { symbol: "BTCUSDT", side: "Buy", orderType: "Market", qty: "0.01" },
+      filters
+    );
+  } catch (e) {
+    rlErr = e;
+  }
+  assert.ok(rlErr instanceof BinanceError);
+  assert.equal(rlErr.httpStatus, 429);
+  assert.equal(rlErr.uncertain, true);
+  assert.equal(rlErr.retryable, false);
+  assert.ok(typeof rlErr.retryAfterMs === "number" && rlErr.retryAfterMs > 0);
+  assert.equal(orderCalls, 1, "must not immediately issue getOrder while 429 cooldown is active");
+
+  // 3. ACCOUNT_UPDATE ignores NaN unrealized PnL so totalEquity stays finite
+  let lastWallet: any = null;
+  let fakeWs: any = null;
+  const stream = new BinancePrivateStream(
+    "k_test_1234",
+    "s_test_1234",
+    { private_rest: "https://testnet.binancefuture.com", private_ws: "wss://stream.binancefuture.com/ws" },
+    {
+      onWallet: (w) => { lastWallet = w; },
+      onExecution: () => {},
+      onStatus: () => {},
+    },
+    {
+      fetchImpl: async () => new Response(JSON.stringify({ listenKey: "lk_test" }), { status: 200, headers: { "content-type": "application/json" } }),
+      wsFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        fakeWs = ws;
+        return ws as any;
+      },
+    }
+  );
+  await stream.start();
+  fakeWs.emit("open");
+  fakeWs.emit(
+    "message",
+    Buffer.from(
+      JSON.stringify({
+        e: "ACCOUNT_UPDATE",
+        a: {
+          B: [{ a: "USDT", wb: "1000", cw: "900" }],
+          P: [{ s: "BTCUSDT", ps: "BOTH", pa: "0.1", ep: "50000", up: "not-a-number" }],
+        },
+      })
+    )
+  );
+  stream.stop();
+  assert.ok(lastWallet);
+  assert.equal(Number.isFinite(lastWallet[0].totalEquity), true);
+  assert.equal(lastWallet[0].totalEquity, 1000);
+});
+
+

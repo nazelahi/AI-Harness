@@ -168,6 +168,13 @@ export class SymbolState {
       for (const k of this.flowBuckets.keys()) {
         if (k < expireSec) this.flowBuckets.delete(k);
       }
+      if (this.flowBuckets.size > 4500) {
+        const sortedKeys = Array.from(this.flowBuckets.keys()).sort((a, b) => a - b);
+        const dropCount = this.flowBuckets.size - 4200;
+        for (let i = 0; i < dropCount; i++) {
+          this.flowBuckets.delete(sortedKeys[i]);
+        }
+      }
       let minBucketSec: number | null = null;
       for (const k of this.flowBuckets.keys()) {
         if (minBucketSec === null || k < minBucketSec) minBucketSec = k;

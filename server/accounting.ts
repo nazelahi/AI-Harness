@@ -432,7 +432,21 @@ export function computeAccountingLedger(
     symRow.open_unrealized_pnl_usdt = roundUsd(symRow.open_unrealized_pnl_usdt + upnl, 4);
   }
 
-  const minTimeSec = opts.runStartedTs != null ? opts.runStartedTs - 5 : -Infinity;
+  let derivedRunStartSec: number | null = null;
+  if (scope === "run" && opts.runStartedTs == null) {
+    for (const t of trades) {
+      const ts = Number(t.opened_ts);
+      if (Number.isFinite(ts) && ts > 0) {
+        if (derivedRunStartSec === null || ts < derivedRunStartSec) derivedRunStartSec = ts;
+      }
+    }
+  }
+  const minTimeSec =
+    opts.runStartedTs != null
+      ? opts.runStartedTs - 5
+      : derivedRunStartSec != null
+        ? derivedRunStartSec - 5
+        : -Infinity;
   const maxTimeSec = opts.runEndedTs != null ? opts.runEndedTs + 5 : Infinity;
   let exGross = 0;
   let exComm = 0;
@@ -442,7 +456,9 @@ export function computeAccountingLedger(
   let tradingLedgerCount = 0;
 
   for (const row of incomeLedger || []) {
-    const timeSec = Number(row.time) > 1e12 ? Number(row.time) / 1000 : Number(row.time);
+    const rawTime = Number(row.time);
+    if (!Number.isFinite(rawTime)) continue;
+    const timeSec = rawTime > 1e12 ? rawTime / 1000 : rawTime;
     if (Number.isFinite(minTimeSec) && timeSec < minTimeSec) continue;
     if (Number.isFinite(maxTimeSec) && timeSec > maxTimeSec) continue;
     ledgerCount++;

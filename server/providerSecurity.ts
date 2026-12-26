@@ -72,37 +72,52 @@ function parseIpv4Int(ip: string): number | null {
   return num >>> 0;
 }
 
-function extractMappedIpv4FromIpv6(ipRaw: string): string | null {
+function ipv4FromWords(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function expandIpv6Words(ipRaw: string): number[] | null {
   const low = ipRaw.toLowerCase();
-  if (low.startsWith("::ffff:")) {
-    const tail = low.slice(7);
-    if (net.isIPv4(tail)) return tail;
-    const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1], 16);
-      const lo = parseInt(hexMatch[2], 16);
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  if (!low.includes(":")) return null;
+  const halves = low.split("::");
+  if (halves.length > 2) return null;
+
+  const expandHalf = (part: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes(".")) {
+        if (!allowIpv4Tail || i !== tokens.length - 1) return null;
+        const v4 = parseIpv4Int(tok);
+        if (v4 == null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
     }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const words = expandHalf(halves[0], true);
+    return words && words.length === 8 ? words : null;
   }
-  if (low.startsWith("0:0:0:0:0:ffff:")) {
-    const tail = low.slice("0:0:0:0:0:ffff:".length);
-    if (net.isIPv4(tail)) return tail;
-    const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1], 16);
-      const lo = parseInt(hexMatch[2], 16);
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
-  }
-  return null;
+
+  const left = expandHalf(halves[0], false);
+  const right = expandHalf(halves[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
 export function classifyIpAddress(ipRaw: string): IpClass {
   const clean = String(ipRaw || "").trim().replace(/^\[|\]$/g, "").split("%")[0];
   if (!clean) return "invalid";
-
-  const mappedV4 = extractMappedIpv4FromIpv6(clean);
-  if (mappedV4) return classifyIpAddress(mappedV4);
 
   const kind = net.isIP(clean);
   if (kind === 4) {
@@ -126,20 +141,43 @@ export function classifyIpAddress(ipRaw: string): IpClass {
   }
 
   if (kind === 6) {
-    const low = clean.toLowerCase();
-    if (low === "::" || low === "0:0:0:0:0:0:0:0") return "unspecified_or_reserved";
-    if (low === "::1" || low === "0:0:0:0:0:0:0:1") return "loopback";
-    if (low.startsWith("fd00:ec2:")) return "metadata";
-    // Expand first hex group safely
-    const firstPart = low.split(":")[0] || "0";
-    const firstWord = parseInt(firstPart || "0", 16);
-    if (!Number.isFinite(firstWord)) return "invalid";
+    const w = expandIpv6Words(clean);
+    if (!w) return "invalid";
+    const isZeroPrefix5 = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
+    const isZeroPrefix6 = isZeroPrefix5 && w[5] === 0;
+
+    // Unspecified ::
+    if (isZeroPrefix6 && w[6] === 0 && w[7] === 0) return "unspecified_or_reserved";
+    // Loopback ::1
+    if (isZeroPrefix6 && w[6] === 0 && w[7] === 1) return "loopback";
+    // IPv4-mapped ::ffff:a.b.c.d (including fully expanded leading-zero forms)
+    if (isZeroPrefix5 && w[5] === 0xffff) {
+      return classifyIpAddress(ipv4FromWords(w[6], w[7]));
+    }
+    // Deprecated IPv4-compatible ::a.b.c.d
+    if (isZeroPrefix6 && (w[6] !== 0 || w[7] !== 0)) {
+      return classifyIpAddress(ipv4FromWords(w[6], w[7]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+      return classifyIpAddress(ipv4FromWords(w[6], w[7]));
+    }
+    // 6to4 2002::/16 embeds IPv4 in words 1..2
+    if (w[0] === 0x2002) {
+      return classifyIpAddress(ipv4FromWords(w[1], w[2]));
+    }
+    // Teredo 2001:0000::/32 embeds bitwise-inverted client IPv4 in words 6..7
+    if (w[0] === 0x2001 && w[1] === 0x0000) {
+      return classifyIpAddress(ipv4FromWords((~w[6]) & 0xffff, (~w[7]) & 0xffff));
+    }
+    // AWS EC2 IPv6 metadata fd00:ec2::/32
+    if (w[0] === 0xfd00 && w[1] === 0x0ec2) return "metadata";
     // Link-local fe80::/10
-    if ((firstWord & 0xffc0) === 0xfe80) return "metadata";
+    if ((w[0] & 0xffc0) === 0xfe80) return "metadata";
     // Multicast ff00::/8
-    if ((firstWord & 0xff00) === 0xff00) return "unspecified_or_reserved";
+    if ((w[0] & 0xff00) === 0xff00) return "unspecified_or_reserved";
     // Unique local fc00::/7
-    if ((firstWord & 0xfe00) === 0xfc00) return "private";
+    if ((w[0] & 0xfe00) === 0xfc00) return "private";
     return "public";
   }
 
@@ -380,7 +418,7 @@ function pinnedHttpRequest(
       },
       (res) => {
         const status = res.statusCode || 500;
-        if (status >= 300 && status < 400) {
+        if (status >= 300 && status < 400 && status !== 304) {
           res.resume();
           if (!settled) {
             settled = true;
@@ -417,7 +455,8 @@ function pinnedHttpRequest(
               hdrs.set(k, String(v));
             }
           }
-          resolve(new Response(buf, { status, statusText: res.statusMessage || "", headers: hdrs }));
+          const responseBody = status === 204 || status === 205 || status === 304 ? null : buf;
+          resolve(new Response(responseBody, { status, statusText: res.statusMessage || "", headers: hdrs }));
         });
         res.on("error", (err) => {
           if (!settled) {

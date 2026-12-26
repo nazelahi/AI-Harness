@@ -90,6 +90,7 @@ export class ContextFeed {
   private macroTimer: ReturnType<typeof setInterval> | null = null;
   private macroBusy = false;
   private newsBusy = false;
+  private stopped = false;
   onNews: ((item: any) => void | Promise<void>)[] = [];
   onUpdate: ((kind: "news" | "context") => void) | null = null;
 
@@ -102,6 +103,7 @@ export class ContextFeed {
       const r = await fetch("https://api.alternative.me/fng/?limit=8", { headers: UA, signal: AbortSignal.timeout(15_000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data: any = await r.json();
+      if (this.stopped) return;
       const rows = data?.data || [];
       if (rows.length) {
         const next = {
@@ -143,6 +145,7 @@ export class ContextFeed {
         }
       })
     );
+    if (this.stopped) return;
     if (Object.keys(out).length) {
       const prev = this.store.context.macro || {};
       const merged = { ...prev, ...out };
@@ -160,8 +163,9 @@ export class ContextFeed {
       Object.entries(RSS_FEEDS).map(async ([source, url]) => {
         try {
           const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
-          const xml = await r.text();
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const xml = await r.text();
+          if (this.stopped) return;
           okSources++;
           const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
           for (const rawItem of items.slice(0, 35)) {
@@ -170,7 +174,8 @@ export class ContextFeed {
             const summary = stripHtml(extractTag(rawItem, "description")).slice(0, 600);
             const pub = stripHtml(extractTag(rawItem, "pubDate"));
             const parsedMs = pub ? Date.parse(pub) : NaN;
-            const publishedTs = Number.isFinite(parsedMs) ? parsedMs / 1000 : null;
+            const nowSec = Date.now() / 1000;
+            const publishedTs = Number.isFinite(parsedMs) ? Math.min(nowSec + 300, parsedMs / 1000) : null;
             const nid = crypto.createHash("sha1").update(`${source}|${link || title}`).digest("hex").slice(0, 16);
             if (!title) continue;
             activeThisPass.add(nid);
@@ -195,6 +200,7 @@ export class ContextFeed {
         }
       })
     );
+    if (this.stopped) return;
     if (this.seen.size > 2500) {
       const keep = new Set<string>(activeThisPass);
       for (const n of this.store.context.news) {
@@ -223,7 +229,9 @@ export class ContextFeed {
   }
 
   async start(): Promise<void> {
+    this.stopped = false;
     await Promise.all([this.fearGreed(), this.macro(), this.news(false)]);
+    if (this.stopped) return;
     this.timer = setInterval(() => {
       if (this.newsBusy) return;
       this.newsBusy = true;
@@ -241,6 +249,7 @@ export class ContextFeed {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     if (this.macroTimer) clearInterval(this.macroTimer);
     this.timer = null;

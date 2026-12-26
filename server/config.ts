@@ -27,11 +27,15 @@ export type ConsensusModeSetting =
   | "SINGLE_PROVIDER_FALLBACK"
   | "CONSENSUS_DISABLED";
 
+export const ACTIVE_PROVIDER_MODE = "SINGLE_PROVIDER" as const;
+export const ACTIVE_PRIMARY_PROVIDER = "gemini" as const;
+export const REQUIRED_PROVIDER_COUNT = 1 as const;
+
 export function normalizeOperatingMode(raw: string | null | undefined): CanonicalOperatingMode {
   const clean = String(raw || "").trim().toUpperCase();
   if (clean === "ADAPTIVE_PROVIDER" || clean === "SINGLE_PROVIDER_FALLBACK") return "ADAPTIVE_PROVIDER";
-  if (clean === "SINGLE_PROVIDER" || clean === "CONSENSUS_DISABLED") return "SINGLE_PROVIDER";
-  return "DUAL_PROVIDER_REQUIRED";
+  if (clean === "DUAL_PROVIDER_REQUIRED") return "DUAL_PROVIDER_REQUIRED";
+  return "SINGLE_PROVIDER";
 }
 
 export function normalizeProviderId(raw: string | null | undefined): AIProviderId | null {
@@ -379,37 +383,42 @@ export function saveEnv(updates: Record<string, string>): void {
     lastErr = err;
     console.warn("settings_env db write failed:", String(err?.message || err));
   }
-  const envPath = path.resolve(process.cwd(), ".env");
-  const tmpPath = `${envPath}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    let lines: string[] = [];
-    if (fs.existsSync(envPath)) {
-      lines = fs.readFileSync(envPath, "utf-8").split(/\r?\n/);
-    }
-    const seen = new Set<string>();
-    const out = lines.map((line) => {
-      const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
-      if (m && m[1] in plainUpdates) {
-        seen.add(m[1]);
-        return `${m[1]}=${plainUpdates[m[1]]}`;
-      }
-      return line;
-    });
-    for (const [k, v] of Object.entries(plainUpdates)) {
-      if (!seen.has(k)) out.push(`${k}=${v}`);
-    }
-    const content = out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n";
-    fs.writeFileSync(tmpPath, content, { mode: 0o600 });
-    fs.renameSync(tmpPath, envPath);
-    fileOk = true;
-  } catch (err: any) {
-    lastErr = err;
+  const disableEnvFileWrite =
+    (process.env.CALIBRAIN_DISABLE_ENV_FILE_WRITE || "").trim() === "1" ||
+    Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.K_CONFIGURATION);
+  if (!(dbOk && disableEnvFileWrite)) {
+    const envPath = path.resolve(process.cwd(), ".env");
+    const tmpPath = `${envPath}.tmp.${process.pid}.${Date.now()}`;
     try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
+      let lines: string[] = [];
+      if (fs.existsSync(envPath)) {
+        lines = fs.readFileSync(envPath, "utf-8").split(/\r?\n/);
+      }
+      const seen = new Set<string>();
+      const out = lines.map((line) => {
+        const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
+        if (m && m[1] in plainUpdates) {
+          seen.add(m[1]);
+          return `${m[1]}=${plainUpdates[m[1]]}`;
+        }
+        return line;
+      });
+      for (const [k, v] of Object.entries(plainUpdates)) {
+        if (!seen.has(k)) out.push(`${k}=${v}`);
+      }
+      const content = out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n";
+      fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+      fs.renameSync(tmpPath, envPath);
+      fileOk = true;
+    } catch (err: any) {
+      lastErr = err;
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      console.warn("env file write failed:", String(err?.message || err));
     }
-    console.warn("env file write failed:", String(err?.message || err));
   }
   if (!dbOk && !fileOk) {
     throw new Error(`Failed to persist settings: ${String((lastErr as any)?.message || lastErr || "unknown error")}`);
@@ -528,13 +537,15 @@ export class Settings {
   strategy_selection_enabled: boolean;
   /** Explicit opt-in policy required before DEGRADED strategies may open new positions. */
   allow_degraded_strategy_entries: boolean;
+  /** Single-provider Gemini-only lock (disables secondary providers, Apple Intelligence, and dual consensus in active path). */
+  gemini_only_mode: boolean;
   /** Phase 3.1 Universal AI provider operating mode (defaults to SINGLE_PROVIDER). */
   consensus_mode: ConsensusModeSetting;
   /** Primary AI provider ID. */
   primary_provider: AIProviderId;
   /** Explicitly approved providers permitted in ADAPTIVE_PROVIDER mode. */
   approved_providers: AIProviderId[];
-  /** Minimum healthy providers required (enforced in ADAPTIVE_PROVIDER / DUAL_PROVIDER_REQUIRED). */
+  /** Minimum healthy providers required (1 in Gemini-only SINGLE_PROVIDER mode). */
   min_providers: number;
   /** Explicit opt-in required to permit single-provider fallback entries. */
   consensus_single_provider_fallback_enabled: boolean;
@@ -543,9 +554,9 @@ export class Settings {
   consensus_max_prob_disagreement: number;
   consensus_max_ev_disagreement_r: number;
   consensus_min_calibration_samples: number;
-  /** Phase 2.1: Block live dual-AI consensus entries when provider calibration is insufficient (defaults to true). */
+  /** Phase 2.1: Block live entries when provider calibration is insufficient (defaults to true). */
   consensus_require_calibration_for_live: boolean;
-  /** Pluggable secondary provider for non-Apple platforms ("auto" | "apple" | "openai_compatible" | "apple_bridge"). */
+  /** Inactive extensibility setting for secondary provider ("disabled" in Gemini-only mode). */
   consensus_secondary_provider: SecondaryProviderMode;
   secondary_ai_base_url: string;
   secondary_ai_model: string;
@@ -594,9 +605,14 @@ export class Settings {
     this.decision_tf = src.CTB_DECISION_TF || "5";
     this.horizon_bars = envInt("CTB_HORIZON_BARS", 24, src);
     this.atr_tf = src.CTB_ATR_TF || "15";
+    this.gemini_only_mode = true;
     const requestedProvider = (src.CTB_MODEL_PROVIDER || "gemini").trim().toLowerCase();
-    this.model_provider = Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
-    const requestedPrimary = normalizeProviderId(src.CTB_PRIMARY_PROVIDER) ?? normalizeProviderId(this.model_provider) ?? "gemini";
+    this.model_provider = this.gemini_only_mode
+      ? ACTIVE_PRIMARY_PROVIDER
+      : Object.hasOwn(MODELS, requestedProvider) ? requestedProvider : "gemini";
+    const requestedPrimary = this.gemini_only_mode
+      ? ACTIVE_PRIMARY_PROVIDER
+      : normalizeProviderId(src.CTB_PRIMARY_PROVIDER) ?? normalizeProviderId(this.model_provider) ?? "gemini";
     this.primary_provider = requestedPrimary;
     this.model_provider = requestedPrimary;
     this.kairos_timeout_s = envNum("CTB_KAIROS_TIMEOUT_S", 120, src);
@@ -701,9 +717,10 @@ export class Settings {
     this.pinned_strategy_id = (src.CTB_PINNED_STRATEGY_ID || "").trim();
     this.strategy_selection_enabled = envBool("CTB_STRATEGY_SELECTION_ENABLED", true, src);
     this.allow_degraded_strategy_entries = envBool("CTB_ALLOW_DEGRADED_STRATEGY_ENTRIES", false, src);
-    const rawConsensusMode = (src.CTB_CONSENSUS_MODE || "SINGLE_PROVIDER").trim().toUpperCase();
-    this.consensus_mode =
-      rawConsensusMode === "ADAPTIVE_PROVIDER"
+    const rawConsensusMode = (src.CTB_CONSENSUS_MODE || ACTIVE_PROVIDER_MODE).trim().toUpperCase();
+    this.consensus_mode = this.gemini_only_mode
+      ? ACTIVE_PROVIDER_MODE
+      : rawConsensusMode === "ADAPTIVE_PROVIDER"
         ? "ADAPTIVE_PROVIDER"
         : rawConsensusMode === "DUAL_PROVIDER_REQUIRED"
           ? "DUAL_PROVIDER_REQUIRED"
@@ -712,15 +729,16 @@ export class Settings {
             : rawConsensusMode === "CONSENSUS_DISABLED"
               ? "CONSENSUS_DISABLED"
               : "SINGLE_PROVIDER";
-    this.consensus_single_provider_fallback_enabled = envBool("CTB_CONSENSUS_SINGLE_PROVIDER_FALLBACK", true, src);
+    this.consensus_single_provider_fallback_enabled = false;
     this.consensus_live_single_confirmed = envBool("CTB_CONSENSUS_SINGLE_LIVE_CONFIRMED", true, src);
     this.consensus_max_prob_disagreement = envNum("CTB_CONSENSUS_MAX_PROB_DISAGREEMENT", 0.2, src);
     this.consensus_max_ev_disagreement_r = envNum("CTB_CONSENSUS_MAX_EV_DISAGREEMENT_R", 0.4, src);
     this.consensus_min_calibration_samples = envInt("CTB_CONSENSUS_MIN_CALIBRATION_SAMPLES", 20, src);
     this.consensus_require_calibration_for_live = envBool("CTB_CONSENSUS_REQUIRE_CALIBRATION_FOR_LIVE", true, src);
-    const rawSecMode = (src.CTB_CONSENSUS_SECONDARY_PROVIDER || "auto").trim().toLowerCase();
-    this.consensus_secondary_provider =
-      rawSecMode === "gemini"
+    const rawSecMode = (src.CTB_CONSENSUS_SECONDARY_PROVIDER || "disabled").trim().toLowerCase();
+    this.consensus_secondary_provider = this.gemini_only_mode
+      ? "disabled"
+      : rawSecMode === "gemini"
         ? "gemini"
         : rawSecMode === "apple"
           ? "apple"
@@ -728,7 +746,9 @@ export class Settings {
             ? "openai_compatible"
             : rawSecMode === "apple_bridge"
               ? "apple_bridge"
-              : "auto";
+              : rawSecMode === "disabled"
+                ? "disabled"
+                : "auto";
     this.secondary_ai_base_url = (src.CTB_SECONDARY_AI_BASE_URL || "").trim();
     this.secondary_ai_model = (src.CTB_SECONDARY_AI_MODEL || "").trim();
     this.secondary_ai_allow_local = envBool("CTB_SECONDARY_AI_ALLOW_LOCAL", false, src);
@@ -738,8 +758,12 @@ export class Settings {
     this._apple_bridge_token_init = (process.env.CTB_APPLE_BRIDGE_TOKEN || src.CTB_APPLE_BRIDGE_TOKEN || "").trim();
     this.consensus_timeout_s = envNum("CTB_CONSENSUS_TIMEOUT_S", 20, src);
     this.health_ttl_s = Math.max(5, envInt("CTB_PROVIDER_HEALTH_TTL_S", 300, src));
-    this.min_providers = Math.max(1, Math.min(4, envInt("CTB_MIN_PROVIDERS", 1, src)));
-    if (src.CTB_APPROVED_PROVIDERS !== undefined) {
+    this.min_providers = this.gemini_only_mode
+      ? REQUIRED_PROVIDER_COUNT
+      : Math.max(1, Math.min(4, envInt("CTB_MIN_PROVIDERS", 1, src)));
+    if (this.gemini_only_mode) {
+      this.approved_providers = [ACTIVE_PRIMARY_PROVIDER];
+    } else if (src.CTB_APPROVED_PROVIDERS !== undefined) {
       const parsedApproved = src.CTB_APPROVED_PROVIDERS.split(",")
         .map((p) => normalizeProviderId(p))
         .filter((p): p is AIProviderId => p !== null);
@@ -824,6 +848,18 @@ export class Settings {
     reason: string | null;
   } {
     const provider = this.resolveSecondaryProvider();
+    if (this.consensus_secondary_provider === "disabled" || (this.gemini_only_mode && this.operating_mode === "SINGLE_PROVIDER")) {
+      return {
+        provider,
+        mode: "disabled",
+        configured: false,
+        available: false,
+        state: "UNAVAILABLE",
+        label: "Disabled (Gemini-only mode)",
+        model: null,
+        reason: "Secondary provider is disabled in Gemini-only SINGLE_PROVIDER mode",
+      };
+    }
     if (provider === "gemini") {
       const hasKey = Boolean(this.getModelApiKey("gemini"));
       return {
@@ -1157,6 +1193,13 @@ export class Settings {
       pinned_strategy_id: this.pinned_strategy_id,
       strategy_selection_enabled: this.strategy_selection_enabled,
       allow_degraded_strategy_entries: this.allow_degraded_strategy_entries,
+      gemini_only_mode: this.gemini_only_mode,
+      provider_mode: this.operating_mode,
+      active_provider: this.primary_provider,
+      required_provider_count: this.operating_mode === "SINGLE_PROVIDER" ? 1 : this.min_providers,
+      secondary_provider_enabled: !this.gemini_only_mode && this.operating_mode !== "SINGLE_PROVIDER" && this.consensus_secondary_provider !== "disabled",
+      apple_intelligence_enabled: !this.gemini_only_mode && (this.primary_provider === "apple" || this.resolveSecondaryProvider() === "apple"),
+      consensus_enabled: !this.gemini_only_mode && this.operating_mode !== "SINGLE_PROVIDER",
       consensus_mode: this.consensus_mode,
       operating_mode: this.operating_mode,
       primary_provider: this.primary_provider,
@@ -1169,7 +1212,7 @@ export class Settings {
       consensus_min_calibration_samples: this.consensus_min_calibration_samples,
       consensus_require_calibration_for_live: this.consensus_require_calibration_for_live,
       consensus_secondary_provider: this.consensus_secondary_provider,
-      consensus_secondary_resolved: this.resolveSecondaryProvider(),
+      consensus_secondary_resolved: this.consensus_secondary_provider === "disabled" ? "disabled" : this.resolveSecondaryProvider(),
       secondary_ai_base_url: this.secondary_ai_base_url ? validateProviderHttpUrl(this.secondary_ai_base_url, { allowLocalEndpoint: true }).ok ? this.secondary_ai_base_url : "[invalid_url]" : "",
       secondary_ai_model: this.secondary_ai_model,
       secondary_ai_allow_local: this.secondary_ai_allow_local,
@@ -1211,6 +1254,13 @@ export class Settings {
       pinned_strategy_id: this.pinned_strategy_id,
       strategy_selection_enabled: this.strategy_selection_enabled,
       allow_degraded_strategy_entries: this.allow_degraded_strategy_entries,
+      gemini_only_mode: this.gemini_only_mode,
+      provider_mode: this.operating_mode,
+      active_provider: this.primary_provider,
+      required_provider_count: this.operating_mode === "SINGLE_PROVIDER" ? 1 : this.min_providers,
+      secondary_provider_enabled: !this.gemini_only_mode && this.operating_mode !== "SINGLE_PROVIDER" && this.consensus_secondary_provider !== "disabled",
+      apple_intelligence_enabled: !this.gemini_only_mode && (this.primary_provider === "apple" || this.resolveSecondaryProvider() === "apple"),
+      consensus_enabled: !this.gemini_only_mode && this.operating_mode !== "SINGLE_PROVIDER",
       consensus_mode: this.consensus_mode,
       operating_mode: this.operating_mode,
       primary_provider: this.primary_provider,
@@ -1223,7 +1273,7 @@ export class Settings {
       consensus_min_calibration_samples: this.consensus_min_calibration_samples,
       consensus_require_calibration_for_live: this.consensus_require_calibration_for_live,
       consensus_secondary_provider: this.consensus_secondary_provider,
-      consensus_secondary_resolved: this.resolveSecondaryProvider(),
+      consensus_secondary_resolved: this.consensus_secondary_provider === "disabled" ? "disabled" : this.resolveSecondaryProvider(),
       secondary_ai_model: this.secondary_ai_model,
       consensus_timeout_s: this.consensus_timeout_s,
     };
@@ -1259,6 +1309,15 @@ export class Settings {
         v = n;
       }
       if (v !== (this as any)[k]) out[k] = v;
+    }
+    const nextMinSl = "min_sl_bp" in out ? out.min_sl_bp : this.min_sl_bp;
+    const nextMinSlVol = "min_sl_bp_vol" in out ? out.min_sl_bp_vol : this.min_sl_bp_vol;
+    const nextMaxSl = "max_sl_bp" in out ? out.max_sl_bp : this.max_sl_bp;
+    if (nextMinSl > nextMaxSl) {
+      throw new Error(`Min SL (bp) (${nextMinSl}) cannot exceed Max SL (bp) (${nextMaxSl})`);
+    }
+    if (nextMinSlVol > nextMaxSl) {
+      throw new Error(`Min volatility SL (bp) (${nextMinSlVol}) cannot exceed Max SL (bp) (${nextMaxSl})`);
     }
     return out;
   }

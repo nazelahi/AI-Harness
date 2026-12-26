@@ -1,17 +1,21 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { refreshAuthStatus } from "@/lib/api";
 import { connectSocket, loadDecisions, loadMarket, loadMonitor, loadNeuralCoreSnapshot, loadNews, loadOverview, loadPerf } from "@/lib/data";
 import { getState, setState, useStore } from "@/lib/store";
 import { Alerts, AppHeader, ControlBar, StatusLine } from "./TopBar";
 import { AuthGate } from "./AuthGate";
 import { MonitorView } from "./Monitor";
-import { EvalView, LogView, NewsView, TradesView } from "./Views";
 import { Modals } from "./Modals";
-import { ValidationView } from "./Validation";
 import { Tip } from "./Tip";
 import { setExpanded } from "./ui";
 import { MacOSToastContainer } from "./MacOSToasts";
+
+const EvalView = lazy(() => import("./Views").then((m) => ({ default: m.EvalView })));
+const TradesView = lazy(() => import("./Views").then((m) => ({ default: m.TradesView })));
+const NewsView = lazy(() => import("./Views").then((m) => ({ default: m.NewsView })));
+const LogView = lazy(() => import("./Views").then((m) => ({ default: m.LogView })));
+const ValidationView = lazy(() => import("./Validation").then((m) => ({ default: m.ValidationView })));
 
 /** Polls only what has no push channel or falls back when /ws is disconnected. */
 function every(
@@ -153,11 +157,13 @@ export default function Terminal() {
       ) : ready ? (
         <>
           <MonitorView hidden={view !== "mon"} />
-          {view === "eval" && <EvalView />}
-          {view === "valid" && <ValidationView />}
-          {view === "trades" && <TradesView />}
-          {view === "news" && <NewsView />}
-          {view === "log" && <LogView />}
+          <Suspense fallback={<div className="empty">Loading view…</div>}>
+            {view === "eval" && <EvalView />}
+            {view === "valid" && <ValidationView />}
+            {view === "trades" && <TradesView />}
+            {view === "news" && <NewsView />}
+            {view === "log" && <LogView />}
+          </Suspense>
         </>
       ) : apiError ? (
         <div className="empty">

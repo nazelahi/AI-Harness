@@ -140,7 +140,8 @@ export function parseSystemOneResponse(raw: any, questions: Record<string, any>,
       let score = toFiniteStrict(rawScore);
       if (!Number.isFinite(score) && Array.isArray(a.probs)) {
         const nums = a.probs.map((v: unknown) => toFiniteStrict(v));
-        if (nums.length > 0 && nums.every((n: number) => Number.isFinite(n))) {
+        const sum = nums.reduce((acc: number, v: number) => acc + v, 0);
+        if (nums.length > 0 && nums.every((n: number) => Number.isFinite(n) && n >= 0) && Math.abs(sum - 1) <= 0.05) {
           score = nums.reduce((acc: number, v: number, idx: number) => acc + v * idx, 0);
         }
       }
@@ -769,6 +770,9 @@ export class ModelClient {
     opts?: { onAttempt?: (attempt: number) => void; noFallback?: boolean; signal?: AbortSignal },
   ): Promise<SystemOneResult> {
     const requestedProvider = providerOverride || this.provider;
+    if (this.settings.gemini_only_mode && requestedProvider !== "gemini") {
+      throw new Error(`Provider "${requestedProvider}" is disabled in Gemini-only SINGLE_PROVIDER mode`);
+    }
     if (requestedProvider === "apple") {
       const canFallback = !opts?.noFallback && Boolean(this.getApiKey("gemini"));
       if (!this.appleAvailableFn()) {
@@ -835,6 +839,7 @@ export class ModelClient {
       let missingIds: string[] = [];
       let lastInvalidText: string | null = null;
       let attempts = 0;
+      let fallbackAttempted = false;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
           if (opts?.signal?.aborted) throw new Error("Request aborted");
@@ -887,6 +892,7 @@ export class ModelClient {
         }
         if (issues.length > 0) {
           if (canFallback) {
+            fallbackAttempted = true;
             const fb = await this.systemOne(state, questions, "gemini", opts);
             return {
               ...fb,
@@ -914,7 +920,8 @@ export class ModelClient {
         };
       } catch (err: any) {
         const errMsg = String(err?.message || err);
-        if (canFallback && !opts?.signal?.aborted && !/hourly model budget/i.test(errMsg)) {
+        if (canFallback && !fallbackAttempted && !opts?.signal?.aborted && !/hourly model budget/i.test(errMsg)) {
+          fallbackAttempted = true;
           const fb = await this.systemOne(state, questions, "gemini", opts);
           return {
             ...fb,
@@ -1046,6 +1053,9 @@ export class ModelClient {
     };
 
     const targetProvider = providerOverride || this.provider;
+    if (this.settings.gemini_only_mode && targetProvider !== "gemini") {
+      throw new Error(`Provider "${targetProvider}" is disabled in Gemini-only SINGLE_PROVIDER mode`);
+    }
     const geminiKey = this.getApiKey("gemini");
     let raw: any = null;
 
@@ -1061,7 +1071,8 @@ export class ModelClient {
       if (!urlCheck?.ok || !model) {
         throw new Error(this.settings.modelNotConfiguredMessage("openai_compatible"));
       }
-      const endpoint = /\/chat\/completions$/i.test(urlCheck.url) ? urlCheck.url : `${urlCheck.url}/chat/completions`;
+      const cleanBase = urlCheck.url.replace(/\/+$/, "");
+      const endpoint = /\/chat\/completions$/i.test(cleanBase) ? cleanBase : `${cleanBase}/chat/completions`;
       const key = String(this.settings.secondary_ai_api_key || "").trim();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (key) headers.Authorization = `Bearer ${key}`;
@@ -1088,7 +1099,11 @@ export class ModelClient {
       }
       const data: any = await res.json();
       const content = data?.choices?.[0]?.message?.content;
-      const text = typeof content === "string" ? content : "";
+      const text = Array.isArray(content)
+        ? content.map((part: any) => (typeof part === "string" ? part : part?.text || "")).join("")
+        : typeof content === "string"
+          ? content
+          : String(content ?? "");
       const parsed = extractFirstJsonObject(text);
       if (!parsed || !Array.isArray(parsed.forecasts)) {
         throw new Error("OpenAI-compatible provider returned invalid news forecasts");
@@ -1100,7 +1115,8 @@ export class ModelClient {
       if (!urlCheck?.ok) {
         throw new Error(this.settings.modelNotConfiguredMessage("apple_bridge"));
       }
-      const endpoint = /\/forecast$/i.test(urlCheck.url) ? urlCheck.url.replace(/\/forecast$/i, "/news") : `${urlCheck.url}/news`;
+      const cleanBase = urlCheck.url.replace(/\/+$/, "");
+      const endpoint = /\/forecast$/i.test(cleanBase) ? cleanBase.replace(/\/forecast$/i, "/news") : `${cleanBase}/news`;
       const token = String(this.settings.apple_bridge_token || "").trim();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -1120,6 +1136,8 @@ export class ModelClient {
       const parsed = Array.isArray(data?.forecasts) ? data : data?.raw && Array.isArray(data.raw.forecasts) ? data.raw : null;
       if (!parsed) throw new Error("Apple bridge returned invalid news forecasts");
       raw = parsed;
+    } else if (targetProvider !== "gemini") {
+      throw new Error(`Unsupported model provider: ${targetProvider}`);
     }
 
     if (!raw) {

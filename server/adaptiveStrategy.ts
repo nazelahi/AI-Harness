@@ -404,14 +404,18 @@ export class AdaptiveStrategyManager {
         else if (def.lifecycle_state === "APPROVED") score += 0.25;
         else if (def.lifecycle_state === "DEGRADED") score -= 0.75;
 
-        const nTrades = Number(def.performance_summary?.total_trades ?? 0);
-        const expR = Number(def.performance_summary?.expectancy_r ?? 0);
-        const sharpe = Number(def.performance_summary?.sharpe ?? 0);
+        const rawTrades = Number(def.performance_summary?.total_trades ?? 0);
+        const nTrades = Number.isFinite(rawTrades) ? rawTrades : 0;
+        const rawExpR = Number(def.performance_summary?.expectancy_r ?? 0);
+        const rawSharpe = Number(def.performance_summary?.sharpe ?? 0);
+        const expR = Number.isFinite(rawExpR) ? rawExpR : 0;
+        const sharpe = Number.isFinite(rawSharpe) ? rawSharpe : 0;
         if (nTrades >= 5) {
           score += Math.max(-1.0, Math.min(1.5, expR * 2.0));
           score += Math.max(-0.8, Math.min(1.0, sharpe * 0.3));
         }
       }
+      if (!Number.isFinite(score)) score = 0;
 
       const healthScale = def.lifecycle_state === "DEGRADED" ? 0.5 : 1.0;
       const riskScale = Math.round(Math.max(0.1, Number(p.risk_scale ?? 1.0) * healthScale) * 1000) / 1000;
@@ -587,8 +591,13 @@ export class AdaptiveStrategyManager {
         opts.equityUsdt != null && Number.isFinite(opts.equityUsdt) && opts.equityUsdt > 0
           ? opts.equityUsdt
           : null;
-      const startEquity = baseEquity != null ? Math.max(0, baseEquity - cum) : 0;
-      const peakEquity = startEquity + peak;
+      const rawStart = baseEquity != null ? baseEquity - cum : 0;
+      const peakEquity =
+        baseEquity != null
+          ? rawStart > 0
+            ? rawStart + peak
+            : Math.max(baseEquity, peak)
+          : 0;
       const maxDdPct: number | null =
         chronoTrades.length > 0 && baseEquity != null && peakEquity > 0
           ? Math.round(Math.min(100, (maxDdAbs / peakEquity) * 100) * 100) / 100
@@ -604,8 +613,8 @@ export class AdaptiveStrategyManager {
       const scored = stratDecs.filter((d) => d.label_json?.direction != null && (d.decision_json?.p_up != null || d.parsed_json?.direction?.p != null));
       for (const d of scored) {
         const p = Number(d.decision_json?.p_up ?? d.parsed_json?.direction?.p);
-        if (Number.isFinite(p)) {
-          probPairs.push({ p: Math.max(0, Math.min(1, p)), y: d.label_json.direction ? 1 : 0 });
+        if (Number.isFinite(p) && p >= 0 && p <= 1) {
+          probPairs.push({ p, y: d.label_json.direction ? 1 : 0 });
         }
       }
       if (probPairs.length >= 5) {

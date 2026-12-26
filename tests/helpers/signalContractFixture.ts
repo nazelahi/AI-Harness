@@ -16,7 +16,7 @@ export function withApprovedTestSignalContract<T extends Record<string, any>>(
   dec: T,
   overrides: Partial<SignalContract> = {}
 ): T {
-  const dj = dec.decision_json || (dec.decision_json = {});
+  const dj: Record<string, any> = (dec as any).decision_json || ((dec as any).decision_json = {});
   const tsSec = Number.isFinite(dec.ts) && dec.ts > 0 ? Number(dec.ts) : Date.now() / 1000;
   const forecastMs = Math.round(tsSec * 1000);
   const expiresMs =
@@ -53,7 +53,6 @@ export function withApprovedTestSignalContract<T extends Record<string, any>>(
     expiresAt: expiresMs,
     strategyId: overrides.strategyId ?? dj.strategy_id ?? "trend-momentum-v1",
     strategyVersion: overrides.strategyVersion !== undefined ? overrides.strategyVersion : "1.0.0",
-    strategyConfigVersion: overrides.strategyConfigVersion !== undefined ? overrides.strategyConfigVersion : "1.0.0",
     providerIdentities: overrides.providerIdentities ?? ["gemini"],
     modelIdentities: overrides.modelIdentities ?? ["gemini-mock"],
     forecastHorizon: Number(dec.horizon_min || 30),

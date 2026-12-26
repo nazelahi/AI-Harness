@@ -223,6 +223,18 @@ export class StatePersistence {
       const corruptPath = `${this.filePath}.corrupt.${Date.now()}`;
       fs.copyFileSync(this.filePath, corruptPath);
       this.diagnostics.corrupt_backup_path = corruptPath;
+      const base = path.basename(this.filePath) + ".corrupt.";
+      const corruptFiles = fs
+        .readdirSync(this.dir)
+        .filter((f) => f.startsWith(base))
+        .sort();
+      for (const old of corruptFiles.slice(0, Math.max(0, corruptFiles.length - 5))) {
+        try {
+          fs.unlinkSync(path.join(this.dir, old));
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     } catch {
       // ignore forensic copy failure
     }
@@ -276,7 +288,11 @@ export class StatePersistence {
         if (curValid) {
           const bakTmp = `${this.backupPath}.tmp.${process.pid}`;
           fs.copyFileSync(this.filePath, bakTmp);
-          fs.chmodSync(bakTmp, 0o600);
+          try {
+            fs.chmodSync(bakTmp, 0o600);
+          } catch {
+            // Best-effort permissions on filesystems that disallow chmod
+          }
           fs.renameSync(bakTmp, this.backupPath);
         }
       }

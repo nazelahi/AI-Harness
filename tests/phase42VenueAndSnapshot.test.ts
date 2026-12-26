@@ -6,10 +6,24 @@ import test from "node:test";
 import { Settings } from "../server/config.ts";
 import { closeDb, initDb, readSignalByIdDb } from "../server/db.ts";
 import { Engine } from "../server/engine.ts";
+import type { SignalContract } from "../server/signalContract.ts";
 import { withApprovedTestSignalContract } from "./helpers/signalContractFixture.ts";
 
-function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-p42-"));
+function setupDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calibrain-p42-"));
+  const prevDir = process.env.CALIBRAIN_DATA_DIR;
+  process.env.CALIBRAIN_DATA_DIR = dir;
+  closeDb();
+  initDb();
+  return {
+    dir,
+    cleanup() {
+      closeDb();
+      if (prevDir === undefined) delete process.env.CALIBRAIN_DATA_DIR;
+      else process.env.CALIBRAIN_DATA_DIR = prevDir;
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
 }
 
 function makeEng(dir: string, overrides: Partial<Settings> = {}) {
@@ -64,7 +78,7 @@ function mockClient(overrides: Record<string, any> = {}) {
       verified: true,
     }),
     ...overrides,
-  };
+  } as any;
 }
 
 function makeDec(
@@ -102,9 +116,7 @@ function makeDec(
 }
 
 test("Phase 4.2 Test 1: Binance Live rejects AUTHORIZED_TESTNET", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { venue: "binance" });
     let placeCalls = 0;
@@ -115,19 +127,16 @@ test("Phase 4.2 Test 1: Binance Live rejects AUTHORIZED_TESTNET", async () => {
 
     await (eng as any).executeSignal(dec);
     assert.equal(placeCalls, 0, "Binance Live must reject AUTHORIZED_TESTNET signal");
-    const sig = readSignalByIdDb(dec.decision_json.signal_id);
+    const sig = readSignalByIdDb((dec.decision_json as any).signal_id);
     assert.equal(sig?.lifecycle_state, "REJECTED");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 2: Binance Live rejects AUTHORIZED_PAPER", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { venue: "binance" });
     let placeCalls = 0;
@@ -140,15 +149,12 @@ test("Phase 4.2 Test 2: Binance Live rejects AUTHORIZED_PAPER", async () => {
     assert.equal(placeCalls, 0, "Binance Live must reject AUTHORIZED_PAPER signal");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 3: Binance Live executes AUTHORIZED_LIVE", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { venue: "binance" });
     let placeCalls = 0;
@@ -161,15 +167,12 @@ test("Phase 4.2 Test 3: Binance Live executes AUTHORIZED_LIVE", async () => {
     assert.equal(placeCalls, 1, "Binance Live must execute AUTHORIZED_LIVE");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 4: Binance Testnet rejects AUTHORIZED_LIVE", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { venue: "binance-testnet" });
     let placeCalls = 0;
@@ -182,15 +185,12 @@ test("Phase 4.2 Test 4: Binance Testnet rejects AUTHORIZED_LIVE", async () => {
     assert.equal(placeCalls, 0, "Binance Testnet must reject AUTHORIZED_LIVE");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 5: Binance Testnet executes AUTHORIZED_TESTNET", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { venue: "binance-testnet" });
     let placeCalls = 0;
@@ -203,17 +203,14 @@ test("Phase 4.2 Test 5: Binance Testnet executes AUTHORIZED_TESTNET", async () =
     assert.equal(placeCalls, 1, "Binance Testnet must execute AUTHORIZED_TESTNET");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 6: AUTHORIZED_PAPER never submits a private exchange order", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
-    const eng = makeEng(dir, { venue: "paper" });
+    const eng = makeEng(dir, { venue: "paper" as any });
     let placeCalls = 0;
     eng.privateClient = mockClient({
       placeOrder: async () => { placeCalls++; return {}; },
@@ -224,17 +221,14 @@ test("Phase 4.2 Test 6: AUTHORIZED_PAPER never submits a private exchange order"
     assert.equal(placeCalls, 0, "AUTHORIZED_PAPER must never invoke private exchange order submission");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 7: Unknown or missing venue fails closed", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
-    const eng = makeEng(dir, { venue: "unknown-exchange" });
+    const eng = makeEng(dir, { venue: "unknown-exchange" as any });
     let placeCalls = 0;
     eng.privateClient = mockClient({
       placeOrder: async () => { placeCalls++; return {}; },
@@ -245,15 +239,12 @@ test("Phase 4.2 Test 7: Unknown or missing venue fails closed", async () => {
     assert.equal(placeCalls, 0, "Unknown venue must fail closed");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 8: Missing SignalContract blocks new entry", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let placeCalls = 0;
@@ -274,15 +265,12 @@ test("Phase 4.2 Test 8: Missing SignalContract blocks new entry", async () => {
     assert.equal(placeCalls, 0, "Missing SignalContract must block execution");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 9: Corrupted or failed hard quality gates block execution", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let placeCalls = 0;
@@ -299,15 +287,12 @@ test("Phase 4.2 Test 9: Corrupted or failed hard quality gates block execution",
     assert.equal(placeCalls, 0, "Failed hard quality gate must block execution");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 10: Snapshot change / invalidation blocks execution and records INVALIDATED", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let placeCalls = 0;
@@ -321,19 +306,16 @@ test("Phase 4.2 Test 10: Snapshot change / invalidation blocks execution and rec
 
     await (eng as any).executeSignal(dec);
     assert.equal(placeCalls, 0, "Mismatched snapshot must invalidate signal and block execution");
-    const sig = readSignalByIdDb(dec.decision_json.signal_id);
+    const sig = readSignalByIdDb((dec.decision_json as any).signal_id);
     assert.equal(sig?.lifecycle_state, "INVALIDATED");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 11: Stale snapshot age blocks execution even if ticker is polled fresh", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir, { signal_max_age_s: 10 });
     let placeCalls = 0;
@@ -348,15 +330,12 @@ test("Phase 4.2 Test 11: Stale snapshot age blocks execution even if ticker is p
     assert.equal(placeCalls, 0, "Stale snapshot age must block execution");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 12: Strategy version or config version mismatch blocks execution", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let placeCalls = 0;
@@ -369,15 +348,12 @@ test("Phase 4.2 Test 12: Strategy version or config version mismatch blocks exec
     assert.equal(placeCalls, 0, "Strategy version mismatch must block execution");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 13: Symmetric BUY & SELL execution succeed on Testnet", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     const placedOrders: any[] = [];
@@ -399,15 +375,12 @@ test("Phase 4.2 Test 13: Symmetric BUY & SELL execution succeed on Testnet", asy
     assert.equal(placedOrders[1].side, "Sell");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 14: Protective exits succeed when new entry authorization is blocked", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let closeCalled = false;
@@ -423,15 +396,12 @@ test("Phase 4.2 Test 14: Protective exits succeed when new entry authorization i
     assert.equal(closeCalled, true, "Protective exits must bypass entry authorization halts");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
 test("Phase 4.2 Test 15: Concurrent duplicate signal execution is serialized and executes at most once", async () => {
-  const dir = tmpDir();
-  closeDb();
-  initDb();
+  const { dir, cleanup } = setupDb();
   try {
     const eng = makeEng(dir);
     let placeCalls = 0;
@@ -453,7 +423,6 @@ test("Phase 4.2 Test 15: Concurrent duplicate signal execution is serialized and
     assert.equal(placeCalls, 1, "Concurrent duplicate signal submission must execute exactly once");
     eng.stop();
   } finally {
-    closeDb();
-    fs.rmSync(dir, { recursive: true, force: true });
+    cleanup();
   }
 });

@@ -6,7 +6,7 @@ import {
   type DnsLookupFn,
 } from "./providerSecurity.ts";
 
-export type SecondaryProviderMode = "auto" | "gemini" | "apple" | "openai_compatible" | "apple_bridge";
+export type SecondaryProviderMode = "disabled" | "auto" | "gemini" | "apple" | "openai_compatible" | "apple_bridge";
 export type SecondaryProviderKind = "gemini" | "apple" | "openai_compatible" | "apple_bridge";
 
 export interface SecondaryForecastResponse {

@@ -117,12 +117,15 @@ function computeAlignedReturns(
   }
 
   const returnsBySymbol = new Map<string, number[]>();
+  const expectedStepMs = Math.max(60_000, (Number(chosenTf) || 5) * 60_000);
+  const maxStepMs = expectedStepMs * 1.5;
   if (alignedTs.length >= 3) {
     for (const sym of uniq) {
       const m = mapsBySym.get(sym);
       if (!m) continue;
       const rets: number[] = [];
       for (let i = 1; i < alignedTs.length; i++) {
+        if (alignedTs[i] - alignedTs[i - 1] > maxStepMs) continue;
         const c0 = m.get(alignedTs[i - 1])!;
         const c1 = m.get(alignedTs[i])!;
         if (c0 > 0 && c1 > 0) rets.push(Math.log(c1 / c0));
@@ -343,11 +346,11 @@ export function evaluatePortfolioRisk(
     if (!p || !(p.size > 0)) continue;
     const k = `${p.symbol.toUpperCase()}:${p.side}`;
     const px = Number(p.mark_price || p.entry_price || 0);
-    const liveNotional = Math.max(0, p.size * px);
+    const liveNotional = Number.isFinite(px) && px > 0 && Number.isFinite(p.size) ? Math.max(0, p.size * px) : 0;
     const slPx = Number(p.stop_loss || 0);
     const minFrac = Math.max(10, s.min_sl_bp || 40) / 10000;
     const riskFrac =
-      slPx > 0 && px > 0
+      Number.isFinite(slPx) && slPx > 0 && Number.isFinite(px) && px > 0
         ? Math.max(minFrac, Math.min(0.5, Math.abs(px - slPx) / px))
         : Math.max(10, s.max_sl_bp || s.min_sl_bp || 100) / 10000;
     const existing = activeMap.get(k);

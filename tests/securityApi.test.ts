@@ -535,3 +535,132 @@ test("Session tokens are rejected in URL query strings and unknown /api routes r
     await srv.close();
   }
 });
+
+test("Hardening: WS origin validation, /api/health readiness, CSRF Referer/form/null-origin, logout audit, and strict passphrase mode", async () => {
+  const prevReqPass = process.env.CALIBRAIN_REQUIRE_PASSPHRASE;
+  const srv = await startTestServer();
+  try {
+    const fwdHeaders = { "x-forwarded-for": "198.51.100.95", "x-forwarded-host": "hard.example.test", host: "hard.example.test" };
+
+    // 1. /api/health reports readiness fields without exposing secrets
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`, { headers: fwdHeaders });
+    assert.equal(healthRes.status, 200);
+    const healthJson: any = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(typeof healthJson.ready, "boolean");
+    assert.equal(typeof healthJson.db_available, "boolean");
+    assert.equal(typeof healthJson.halted, "boolean");
+    assert.equal(typeof healthJson.reconciliation_pending, "boolean");
+
+    // 2. Strict passphrase mode rejects 4-digit PINs when enabled
+    process.env.CALIBRAIN_REQUIRE_PASSPHRASE = "1";
+    const weakPin = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "1234" }),
+    });
+    assert.equal(weakPin.status, 400);
+    delete process.env.CALIBRAIN_REQUIRE_PASSPHRASE;
+
+    // 3. Claim passphrase, logout revokes and records security audit event
+    const claimRes = await fetch(`${srv.baseUrl}/api/auth/claim`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "strong-operator-pass" }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson: any = await claimRes.json();
+    assert.equal(srv.auth.revokeToken("invalid-token"), false);
+
+    const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { ...fwdHeaders, Authorization: `Bearer ${claimJson.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok(srv.eng.diagnostics.some((d) => d.category === "security" && /signed out/i.test(d.message)));
+
+    // 4. CSRF blocks mismatched Referer, Origin: null, and form-encoded POSTs lacking custom intent
+    const badReferer = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, referer: "https://attacker.example/form", "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "strong-operator-pass" }),
+    });
+    assert.equal(badReferer.status, 403);
+
+    const nullOrigin = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, origin: "null", "content-type": "application/json" },
+      body: JSON.stringify({ passcode: "strong-operator-pass" }),
+    });
+    assert.equal(nullOrigin.status, 403);
+
+    const formPost = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/x-www-form-urlencoded" },
+      body: "passcode=strong-operator-pass",
+    });
+    assert.equal(formPost.status, 403);
+
+    // 5. WebSocket rejects mismatched Origin with close code 4403
+    const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { ...fwdHeaders, "content-type": "application/json", "x-calibrain-request": "1" },
+      body: JSON.stringify({ passcode: "strong-operator-pass" }),
+    });
+    const loginJson: any = await loginRes.json();
+    const wsBadOriginCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, {
+        headers: { ...fwdHeaders, origin: "https://evil.example", Authorization: `Bearer ${loginJson.token}` },
+      });
+      ws.on("close", (code) => resolve(code));
+    });
+    assert.equal(wsBadOriginCode, 4403);
+
+    // 6. /api/strategies/performance is not shadowed by /api/strategies/:id
+    const perfRes = await fetch(`${srv.baseUrl}/api/strategies/performance`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(perfRes.status, 200);
+
+    // 7. /api/market/:symbol rejects invalid / prototype keys
+    const protoRes = await fetch(`${srv.baseUrl}/api/market/__proto__`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(protoRes.status, 404);
+
+    // 8. Oversized WS payload triggers ws error handler without crashing the server
+    const wsOversizeClosed = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, {
+        headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}` },
+      });
+      ws.on("open", () => {
+        ws.send("x".repeat(70 * 1024));
+      });
+      ws.on("close", () => resolve(true));
+      ws.on("error", () => resolve(true));
+    });
+    assert.equal(wsOversizeClosed, true);
+    const stillAlive = await fetch(`${srv.baseUrl}/api/health`, { headers: fwdHeaders });
+    assert.equal(stillAlive.status, 200);
+
+    // 9. Numeric validation on /api/metrics?hours and /api/strategies/:id/promote
+    const badHours = await fetch(`${srv.baseUrl}/api/metrics?hours=abc`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(badHours.status, 400);
+    const negHours = await fetch(`${srv.baseUrl}/api/metrics?hours=-5`, {
+      headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}` },
+    });
+    assert.equal(negHours.status, 400);
+    const badPromote = await fetch(`${srv.baseUrl}/api/strategies/test/promote`, {
+      method: "POST",
+      headers: { ...fwdHeaders, Authorization: `Bearer ${loginJson.token}`, "content-type": "application/json", "x-calibrain-request": "1" },
+      body: JSON.stringify({ target: "APPROVED", expectancy_r: "NaN" }),
+    });
+    assert.equal(badPromote.status, 400);
+  } finally {
+    if (prevReqPass !== undefined) process.env.CALIBRAIN_REQUIRE_PASSPHRASE = prevReqPass;
+    else delete process.env.CALIBRAIN_REQUIRE_PASSPHRASE;
+    await srv.close();
+  }
+});

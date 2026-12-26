@@ -33,6 +33,36 @@ export default defineConfig(() => {
         '@': path.resolve(import.meta.dirname, 'src'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-three',
+                test: /node_modules[\\/]three/,
+                priority: 20,
+              },
+              {
+                name: 'vendor-charts',
+                test: /node_modules[\\/]lightweight-charts/,
+                priority: 15,
+              },
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 12,
+              },
+              {
+                name: 'vendor-ui',
+                test: /node_modules[\\/](lucide-react|motion|framer-motion)[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       host: process.env.BIND_HOST?.trim() || '0.0.0.0',
       port: 3000,

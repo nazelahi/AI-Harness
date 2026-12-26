@@ -1,16 +1,17 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api, post } from "@/lib/api";
 import { loadMarket, loadMonitor, loadOverview, loadPerf, selectTf } from "@/lib/data";
 import { setState, useStore, useVenue } from "@/lib/store";
 import { age, dt, fx, hrs, sg, short, ud, usd } from "@/lib/format";
 import { buildInspectorFromDecision } from "@/lib/neuralCore";
 import { PhIcon, Sym } from "./ui";
-import { StrategyModal } from "./StrategyModal";
-import { ConfigModal } from "./ConfigModal";
-import { KeysModal } from "./KeysModal";
-import { InfoModal } from "./InfoModal";
 import { X } from "lucide-react";
+
+const StrategyModal = lazy(() => import("./StrategyModal").then((m) => ({ default: m.StrategyModal })));
+const ConfigModal = lazy(() => import("./ConfigModal").then((m) => ({ default: m.ConfigModal })));
+const KeysModal = lazy(() => import("./KeysModal").then((m) => ({ default: m.KeysModal })));
+const InfoModal = lazy(() => import("./InfoModal").then((m) => ({ default: m.InfoModal })));
 
 function Dialog({ className, children }: { className?: string; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -33,20 +34,29 @@ const J = ({ x }: { x: unknown }) => <pre className="code">{JSON.stringify(x, nu
 
 export function Modals() {
   const modal = useStore((s) => s.modal);
+  useEffect(() => {
+    if (modal?.kind !== "keys") cancelRestartWait();
+    return () => {
+      cancelRestartWait();
+    };
+  }, [modal?.kind]);
   if (!modal) return null;
-  if (modal.kind === "decision") return <DecisionModal d={modal.data} />;
-  if (modal.kind === "state") return <StateModal data={modal.data} />;
-  if (modal.kind === "keys") return <KeysModal Dialog={Dialog} PhIcon={PhIcon} refreshAllViews={refreshAllViews} waitForRestart={waitForRestart} />;
-  if (modal.kind === "help") return <HelpModal />;
-  if (modal.kind === "info") return <InfoModal Dialog={Dialog} PhIcon={PhIcon} />;
-  if (modal.kind === "tf") return <TfModal tf={modal.data} />;
-  if (modal.kind === "universe") return <UniverseModal />;
-  if (modal.kind === "strategy") return <StrategyModal Dialog={Dialog} PhIcon={PhIcon} />;
-  if (modal.kind === "config") return <ConfigModal Dialog={Dialog} PhIcon={PhIcon} refreshAllViews={refreshAllViews} />;
-  if (modal.kind === "confirm") return <ConfirmModal d={modal.data} />;
-  if (modal.kind === "prompt") return <PromptModal d={modal.data} />;
-  if (modal.kind === "notice") return <NoticeModal d={modal.data} />;
-  return null;
+  return (
+    <Suspense fallback={null}>
+      {modal.kind === "decision" && <DecisionModal d={modal.data} />}
+      {modal.kind === "state" && <StateModal data={modal.data} />}
+      {modal.kind === "keys" && <KeysModal Dialog={Dialog} PhIcon={PhIcon} refreshAllViews={refreshAllViews} waitForRestart={waitForRestart} />}
+      {modal.kind === "help" && <HelpModal />}
+      {modal.kind === "info" && <InfoModal Dialog={Dialog} PhIcon={PhIcon} />}
+      {modal.kind === "tf" && <TfModal tf={modal.data} />}
+      {modal.kind === "universe" && <UniverseModal />}
+      {modal.kind === "strategy" && <StrategyModal Dialog={Dialog} PhIcon={PhIcon} />}
+      {modal.kind === "config" && <ConfigModal Dialog={Dialog} PhIcon={PhIcon} refreshAllViews={refreshAllViews} />}
+      {modal.kind === "confirm" && <ConfirmModal d={modal.data} />}
+      {modal.kind === "prompt" && <PromptModal d={modal.data} />}
+      {modal.kind === "notice" && <NoticeModal d={modal.data} />}
+    </Suspense>
+  );
 }
 
 function ConfirmModal({ d }: { d: { title: string; message: string; confirmLabel?: string; danger?: boolean; requirePhrase?: string; onConfirm: () => void | Promise<void> } }) {
@@ -68,7 +78,7 @@ function ConfirmModal({ d }: { d: { title: string; message: string; confirmLabel
   };
   return (
     <Dialog className="keys">
-      <div className="ph"><PhIcon code="CONF" />{d.title}</div>
+      <div className="ph"><PhIcon code="CONF" /><span className="ph-title">{d.title}</span></div>
       <div style={{ margin: "10px 18px" }}>
         <p style={{ whiteSpace: "pre-line", margin: "0 0 8px" }}>{d.message}</p>
         {d.requirePhrase && (
@@ -115,7 +125,7 @@ function PromptModal({ d }: { d: { title: string; message: string; initialValue?
   };
   return (
     <Dialog className="keys">
-      <div className="ph"><PhIcon code="SET" />{d.title}</div>
+      <div className="ph"><PhIcon code="SET" /><span className="ph-title">{d.title}</span></div>
       <form onSubmit={submit} style={{ margin: "10px 18px" }}>
         <p style={{ whiteSpace: "pre-line", margin: "0 0 10px" }}>{d.message}</p>
         <div className="prompt-row" style={{ margin: "0 0 8px" }}>
@@ -142,7 +152,7 @@ function PromptModal({ d }: { d: { title: string; message: string; initialValue?
 function NoticeModal({ d }: { d: { title: string; message: string; tone?: "ok" | "bad" | "warn" } }) {
   return (
     <Dialog className="keys">
-      <div className="ph"><PhIcon code="INFO" />{d.title}</div>
+      <div className="ph"><PhIcon code="INFO" /><span className="ph-title">{d.title}</span></div>
       <div style={{ margin: "10px 18px" }}>
         <p className={d.tone === "bad" ? "dn" : undefined} style={{ whiteSpace: "pre-line", margin: "0 0 10px" }}>{d.message}</p>
         <div className="keyactions">
@@ -157,7 +167,7 @@ function DecisionModal({ d }: { d: any }) {
   const v = buildInspectorFromDecision(d);
   return (
     <Dialog>
-      <div className="ph"><PhIcon code="DEC" />Signal Detail Inspector · #{v.decisionId} · {v.symbol} · {dt(v.ts)}</div>
+      <div className="ph"><PhIcon code="DEC" /><span className="ph-title">Signal Detail Inspector · #{v.decisionId} · {v.symbol} · {dt(v.ts)}</span></div>
       <div className="nc-insp-grid">
         <div className="nc-insp-col">
           <h4>Decision &amp; Provider</h4>
@@ -239,7 +249,7 @@ function StateModal({ data }: { data: any }) {
   const p = data.preview, n = JSON.stringify(p.state).length;
   return (
     <Dialog>
-      <div className="ph"><PhIcon code="STATE" />Exact state sent to the model · {data.symbol}</div>
+      <div className="ph"><PhIcon code="STATE" /><span className="ph-title">Exact state sent to the model · {data.symbol}</span></div>
       <p>{n} chars ≈ {Math.round(n / 3.6)} tokens. Built {age(Date.now() / 1000 - p.ts)} ago.</p>
       <div><J x={p.state} /></div>
     </Dialog>
@@ -250,7 +260,7 @@ function HelpModal() {
   const rows: [string, string][] = [
     ["BTC · ETH · SOL …", "Load a symbol into chart, model signal, book and stats"], ["ASK", "Ask the active model now for the loaded symbol (1 request)"],
     ["PRB", "Ask + repeat & mirror consistency probes (4 requests)"], ["1M 5M 15M 1H 4H", "Chart timeframe (view only)"],
-    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Open API keys & AI provider settings (Gemini, OpenAI-compatible, Apple Intelligence)"],
+    ["POS 10", "Max open positions (1–50); new entries only"], ["TF 1M · TF 5M · TF 15M · TF 1H", "Trading timeframe: how often the model decides and trades"], ["MODEL", "Open API keys & Google Gemini AI provider settings"],
     ["UNIV", "Choose the symbols the bot watches and trades"], ["STRAT", "Strategy: brackets, entries, mirror averaging, triggers, filters, sizing"],
     ["CONFIG · VENUE", "Every other setting: venue (Binance Futures / Testnet), costs, risk, gates, execution, model budget"],
     ["THEME · DARK · LIGHT · CYAN", "Cycle or switch between Dark, Light, and Deep Cyan themes"],
@@ -258,7 +268,7 @@ function HelpModal() {
   ];
   return (
     <Dialog className="keys">
-      <div className="ph"><PhIcon code="HELP" />Commands</div>
+      <div className="ph"><PhIcon code="HELP" /><span className="ph-title">Commands</span></div>
       <div className="table-scroll"><table className="t" style={{ marginTop: 6 }}><tbody>{rows.map(([k, v]) => <tr key={k}><td><span className="kbd">{k}</span></td><td className="wrap">{v}</td></tr>)}</tbody></table></div>
     </Dialog>
   );
@@ -294,7 +304,7 @@ function TfModal({ tf }: { tf: string }) {
   };
   return (
     <Dialog className="keys">
-      <div className="ph"><PhIcon code="TF" />Switch trading timeframe</div>
+      <div className="ph"><PhIcon code="TF" /><span className="ph-title">Switch trading timeframe</span></div>
       <div style={{ margin: "8px 10px" }}>
         <div className="table-scroll">
           <div className="tfgrid">
@@ -326,24 +336,35 @@ function TfModal({ tf }: { tf: string }) {
 
 type Msg = { ok: boolean; text: string } | null;
 let restartWaitTimer: ReturnType<typeof setTimeout> | null = null;
-/** If the engine actually restarted externally, wait for /api/overview before reloading. */
-function waitForRestart(onFail: (m: string) => void) {
+let restartWaitToken = 0;
+function cancelRestartWait() {
+  restartWaitToken += 1;
   if (restartWaitTimer) {
     clearTimeout(restartWaitTimer);
     restartWaitTimer = null;
   }
+}
+/** If the engine actually restarted externally, wait for /api/overview before reloading. */
+function waitForRestart(onFail: (m: string) => void): () => void {
+  cancelRestartWait();
+  const token = restartWaitToken;
   const t0 = Date.now();
   const wait = async () => {
     restartWaitTimer = null;
+    if (token !== restartWaitToken) return;
     try {
       await api("/api/overview");
-      location.reload();
+      if (token === restartWaitToken) location.reload();
     } catch {
+      if (token !== restartWaitToken) return;
       if (Date.now() - t0 < 90_000) restartWaitTimer = setTimeout(wait, 1500);
       else onFail("service did not come back within 90 s");
     }
   };
   restartWaitTimer = setTimeout(wait, 4000);
+  return () => {
+    if (token === restartWaitToken) cancelRestartWait();
+  };
 }
 
 async function refreshAllViews() {
@@ -384,7 +405,7 @@ function UniverseModal() {
   };
   return (
     <Dialog>
-      <div className="ph"><PhIcon code="UNIV" />Markets to trade<span className="ph-r">market data &amp; orders on Binance {venue.isLive ? "Futures" : "Testnet"}</span></div>
+      <div className="ph"><PhIcon code="UNIV" /><span className="ph-title">Markets to trade</span><span className="ph-r">market data &amp; orders on Binance {venue.isLive ? "Futures" : "Testnet"}</span></div>
       <p>Pick the perps the bot watches and trades. Each needs ~{u ? fx(u.rph_per_symbol, 1) : "—"} model requests/hour at the current {u?.decision_tf}m trading timeframe (one per bar close, plus consistency probes). Only perps listed on both mainnet and {venue.name} can be chosen. Entries take only {venue.isLive ? "mainnet" : "testnet"} liquidity within {u?.max_entry_slip_bp}bp of the best price, so a thin book means small or unfilled orders.</p>
       <div className="unibar">
         <input type="text" placeholder="filter or type a symbol" value={q} onChange={(e) => setQ(e.target.value)} />

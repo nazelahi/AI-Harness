@@ -685,20 +685,20 @@ abstract class BaseProviderAdapter implements AIProviderAdapter {
         schemaIssues.push(...integrityReasons);
         const schemaMsg = `Strict test-inference schema validation failed: ${schemaIssues.join("; ")}`;
         const failedAt = this.nowFn();
-        // Roll back optimistic success if generateForecast had accepted it
+        // Roll back optimistic success only if no newer success replaced it
         if (this.healthState.lastSuccessfulInferenceAt === forecast.timestamp) {
           this.healthState.totalSuccesses = Math.max(0, this.healthState.totalSuccesses - 1);
           this.healthState.totalFailures += 1;
           this.healthState.consecutiveFailures += 1;
+          this.healthState.lastCheckedAt = failedAt;
+          this.healthState.lastFailureAt = failedAt;
+          this.healthState.lastSuccessfulInferenceAt = null;
+          this.healthState.verifiedAt = null;
+          this.healthState.expiresAt = null;
+          this.healthState.lastError = schemaMsg;
+          this.healthState.failureReason = schemaMsg;
+          this.healthState.state = "ERROR";
         }
-        this.healthState.lastCheckedAt = failedAt;
-        this.healthState.lastFailureAt = failedAt;
-        this.healthState.lastSuccessfulInferenceAt = null;
-        this.healthState.verifiedAt = null;
-        this.healthState.expiresAt = null;
-        this.healthState.lastError = schemaMsg;
-        this.healthState.failureReason = schemaMsg;
-        this.healthState.state = "ERROR";
         throw new Error(schemaMsg);
       }
       return {
@@ -1452,7 +1452,10 @@ export class ProviderRegistry {
       if (!ad) continue;
       const curModel = ad.getIdentity().modelId;
       // Do not carry over verification status across model changes (keep only counters reset-free on matching model)
-      const sameModel = !r.modelId || !curModel || r.modelId.trim().toLowerCase() === curModel.trim().toLowerCase();
+      const sameModel =
+        Boolean(r.modelId) &&
+        Boolean(curModel) &&
+        String(r.modelId).trim().toLowerCase() === String(curModel).trim().toLowerCase();
       if (sameModel) {
         ad.hydrateHealth(r);
       } else {

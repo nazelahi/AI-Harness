@@ -72,6 +72,7 @@ test("Phase 3 [1, 6]: Fallback from Apple to Gemini reports correct fallback att
   const dir = makeTempDir();
   try {
     const settings = new Settings();
+    settings.gemini_only_mode = false;
     settings.model_provider = "apple";
     settings.getModelApiKey = (p) => (p === "gemini" ? "mock-gemini-key" : "");
 
@@ -187,6 +188,7 @@ test("AI Signal Generator: rejects incomplete model output, prefilters stale qui
   const dir = makeTempDir();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.symbols = ["BTCUSDT"];
     s.decision_tf = "5";
     s.trade_trigger = "every_bar";

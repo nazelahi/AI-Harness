@@ -491,7 +491,8 @@ function computeCandidateScore(
     canonicalRegime !== "UNKNOWN" && def.supportedRegimes.includes(canonicalRegime) ? 1.0 : 0.0;
   const setupQ = evalRes.setupQuality != null ? clamp01(evalRes.setupQuality) : 0.5;
 
-  const nTrades = Number(rec.performance_summary?.total_trades ?? 0);
+  const rawTrades = Number(rec.performance_summary?.total_trades ?? 0);
+  const nTrades = Number.isFinite(rawTrades) && rawTrades > 0 ? rawTrades : 0;
   const rawExpR = rec.performance_summary?.expectancy_r;
   const hasRealExp = nTrades >= MIN_RELIABLE_SAMPLES && typeof rawExpR === "number" && Number.isFinite(rawExpR);
   // Neutral 0.5 when sample size is insufficient so unvalidated backtests or zero-trade records never masquerade as proven edge
@@ -618,7 +619,8 @@ export class StrategySelector {
       const def = defs.get(rec.strategy_id);
       const reasons: string[] = [];
       const hStatus = healthStatusOf(rec);
-      const nTrades = Number(rec.performance_summary?.total_trades ?? 0);
+      const rawTrades = Number(rec.performance_summary?.total_trades ?? 0);
+      const nTrades = Number.isFinite(rawTrades) && rawTrades > 0 ? rawTrades : 0;
       const oosExpR =
         nTrades > 0 && typeof rec.performance_summary?.expectancy_r === "number" && Number.isFinite(rec.performance_summary.expectancy_r)
           ? Number(rec.performance_summary.expectancy_r)
@@ -801,7 +803,7 @@ export class StrategySelector {
     const winner = scoredEligible[0];
     const winnerScore = winner.candidate.score ?? 0;
 
-    if (winnerScore < minSelectionScore) {
+    if (!Number.isFinite(winnerScore) || winnerScore < minSelectionScore) {
       return {
         selectedStrategyId: null,
         selectedStrategyVersion: null,

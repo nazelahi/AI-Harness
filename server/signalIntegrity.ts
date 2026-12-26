@@ -307,6 +307,9 @@ export function classifyIntegrityState(
   // INVALID: hard rejection — never authorize any entry (live or experimental)
   if (!validation.ok) {
     if (validation.missingCore.length) reasons.push(`missing core forecast dimensions: ${validation.missingCore.join(", ")}`);
+    if (cfg.requireAllSevenDimensions && validation.missingOptional.length) {
+      reasons.push(`incomplete 7-question forecast (${validation.missingOptional.join(", ")})`);
+    }
     if (validation.invalidValues.length) reasons.push(`invalid probability values: ${validation.invalidValues.join(", ")}`);
     if (validation.sumErrors.length) reasons.push(`probability sum errors: ${validation.sumErrors.join(", ")}`);
     return {
@@ -433,7 +436,14 @@ export function authorizeExploration(input: ExplorationAuthInput): ExplorationAu
       reason: "exploration cannot override INVALID forecast integrity state",
     };
   }
-  if (input.evLong == null || input.evShort == null || Math.abs(input.evLong - input.evShort) < input.minLeanR) {
+  if (
+    input.evLong == null ||
+    input.evShort == null ||
+    !Number.isFinite(input.evLong) ||
+    !Number.isFinite(input.evShort) ||
+    !Number.isFinite(input.minLeanR) ||
+    Math.abs(input.evLong - input.evShort) < input.minLeanR
+  ) {
     return {
       authorized: false,
       mode: "none",
@@ -443,7 +453,15 @@ export function authorizeExploration(input: ExplorationAuthInput): ExplorationAu
   }
 
   const lean = Math.abs(input.evLong - input.evShort);
-  const expRisk = Math.max(0.01, Math.min(input.exploreRiskPct, input.normalRiskPct));
+  if (!Number.isFinite(input.exploreRiskPct) || !Number.isFinite(input.normalRiskPct) || input.normalRiskPct <= 0 || input.exploreRiskPct <= 0) {
+    return {
+      authorized: false,
+      mode: "none",
+      riskPct: 0,
+      reason: "invalid exploration or normal risk percentage",
+    };
+  }
+  const expRisk = Math.min(input.normalRiskPct, Math.max(0.01, Math.min(input.exploreRiskPct, input.normalRiskPct)));
 
   // On live venues, enforce strict positive EV, explicit live experimental opt-in, and non-RESTRICTED integrity
   if (input.isLiveVenue) {
@@ -463,12 +481,12 @@ export function authorizeExploration(input: ExplorationAuthInput): ExplorationAu
         reason: "live exploration blocked on RESTRICTED forecast integrity state",
       };
     }
-    if (input.bestEv == null || input.bestEv <= 0) {
+    if (input.bestEv == null || !Number.isFinite(input.bestEv) || input.bestEv <= 0) {
       return {
         authorized: false,
         mode: "none",
         riskPct: 0,
-        reason: `negative/zero net EV (${input.bestEv?.toFixed(3) ?? "null"}R) cannot authorize live exploration`,
+        reason: `negative/zero net EV (${input.bestEv != null && Number.isFinite(input.bestEv) ? input.bestEv.toFixed(3) : String(input.bestEv ?? "null")}R) cannot authorize live exploration`,
       };
     }
     return {

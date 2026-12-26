@@ -263,6 +263,7 @@ test("Engine prevents duplicate bar decisions, skips stale ticker execution, hal
   closeDb();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.symbols = ["BTCUSDT"];
     s.decision_tf = "5";
     s.trade_trigger = "every_bar";

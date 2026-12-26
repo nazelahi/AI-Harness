@@ -329,6 +329,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 type="button"
                 className="pin-link"
                 onClick={() => {
+                  clearClaimTimer();
                   setUsePin4(false);
                   if (cooldown <= 0) setErr(null);
                   setPin("");

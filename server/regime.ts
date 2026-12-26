@@ -168,8 +168,10 @@ export function detectMarketRegime(
   if (spreadBp == null && Array.isArray(st.bids) && st.bids.length && Array.isArray(st.asks) && st.asks.length) {
     const bb = Number(st.bids[0][0]);
     const ba = Number(st.asks[0][0]);
-    const mid = (bb + ba) / 2;
-    if (mid > 0) spreadBp = ((ba - bb) / mid) * 10000;
+    if (Number.isFinite(bb) && Number.isFinite(ba) && bb > 0 && ba > 0 && ba >= bb) {
+      const mid = (bb + ba) / 2;
+      if (mid > 0) spreadBp = ((ba - bb) / mid) * 10000;
+    }
   }
   const spreadStress = spreadBp != null && s.max_spread_bp > 0 ? clamp(spreadBp / (s.max_spread_bp * 1.5), 0, 1) : 0;
 
@@ -186,13 +188,16 @@ export function detectMarketRegime(
   }
   const oiStress = oi1hPct != null ? clamp(Math.abs(oi1hPct) / 12, 0, 1) : 0;
 
-  const cutoff60Ms = Date.now() - 3_600_000;
+  const nowMs = Date.now();
+  const cutoff60Ms = nowMs - 3_600_000;
   let liq60 = 0;
   const liqs = Array.isArray(st.liquidations) ? st.liquidations : [];
   for (const l of liqs) {
     const tsMs = Number(l[0]);
     const notional = Number(l[2] || 0);
-    if (tsMs >= cutoff60Ms && Number.isFinite(notional)) liq60 += notional;
+    if (Number.isFinite(tsMs) && tsMs >= cutoff60Ms && tsMs <= nowMs + 120_000 && Number.isFinite(notional) && notional > 0) {
+      liq60 += notional;
+    }
   }
   const turn24 = Number(st.ticker?.turnover24h || 0);
   const liqStress = turn24 > 0 ? clamp((liq60 / turn24) * 200, 0, 1) : clamp(liq60 / 5_000_000, 0, 1);
@@ -210,12 +215,25 @@ export function detectMarketRegime(
   }
 
   // Signed composite trend score [-1..+1] across available timeframes
-  const emaTerms: number[] = [];
-  if (decEma20 != null) emaTerms.push(clamp(decEma20 / 0.8, -1, 1));
-  if (h1Ema20 != null) emaTerms.push(clamp(h1Ema20 / 1.2, -1, 1) * 1.2);
-  if (h1Ema50 != null) emaTerms.push(clamp(h1Ema50 / 2.0, -1, 1) * 0.9);
-  if (h4Ema20 != null) emaTerms.push(clamp(h4Ema20 / 2.5, -1, 1) * 0.8);
-  const emaScore = emaTerms.length > 0 ? emaTerms.reduce((a, b) => a + b, 0) / emaTerms.length : 0;
+  let emaWeightedSum = 0;
+  let emaWeightTotal = 0;
+  if (decEma20 != null) {
+    emaWeightedSum += clamp(decEma20 / 0.8, -1, 1) * 1.0;
+    emaWeightTotal += 1.0;
+  }
+  if (h1Ema20 != null) {
+    emaWeightedSum += clamp(h1Ema20 / 1.2, -1, 1) * 1.2;
+    emaWeightTotal += 1.2;
+  }
+  if (h1Ema50 != null) {
+    emaWeightedSum += clamp(h1Ema50 / 2.0, -1, 1) * 0.9;
+    emaWeightTotal += 0.9;
+  }
+  if (h4Ema20 != null) {
+    emaWeightedSum += clamp(h4Ema20 / 2.5, -1, 1) * 0.8;
+    emaWeightTotal += 0.8;
+  }
+  const emaScore = emaWeightTotal > 0 ? emaWeightedSum / emaWeightTotal : 0;
 
   const adxBoost = h1Adx != null ? clamp((h1Adx - 16) / 20, 0, 1) : decAdx != null ? clamp((decAdx - 16) / 20, 0, 1) : 0.3;
   const diDir = decTrend?.di_plus_minus_di != null ? clamp(decTrend.di_plus_minus_di / 25, -1, 1) : emaScore;

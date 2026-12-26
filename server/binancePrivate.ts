@@ -25,6 +25,7 @@ export class BinanceError extends Error {
   code: number;
   httpStatus?: number;
   retryable: boolean;
+  retryAfterMs?: number;
   path?: string;
   uncertain: boolean;
   lookupError?: string;
@@ -32,13 +33,14 @@ export class BinanceError extends Error {
   constructor(
     code: number,
     message: string,
-    opts: { httpStatus?: number; retryable?: boolean; path?: string; uncertain?: boolean; lookupError?: string } = {}
+    opts: { httpStatus?: number; retryable?: boolean; retryAfterMs?: number; path?: string; uncertain?: boolean; lookupError?: string } = {}
   ) {
     super(`Binance Error ${code}: ${redactSecrets(message)}`);
     this.name = "BinanceError";
     this.code = code;
     this.httpStatus = opts.httpStatus;
     this.retryable = Boolean(opts.retryable);
+    this.retryAfterMs = opts.retryAfterMs;
     this.path = opts.path;
     this.uncertain = Boolean(opts.uncertain);
     this.lookupError = opts.lookupError;
@@ -728,6 +730,12 @@ export class BinancePrivateClient {
   private dualSidePosition: boolean | null = null;
   private bracketCache = new Map<string, { fetchedAt: number; tiers: LeverageBracketTier[] }>();
   private filtersCache = new Map<string, { filters: InstrumentFilters | null; ts: number }>();
+  private usedWeight1m: number | null = null;
+  private orderCount10s: number | null = null;
+  private orderCount1m: number | null = null;
+  private rateLimitUntilMs = 0;
+  private ipBannedUntilMs = 0;
+  private lastWeightWarnAtMs = 0;
   private apiKey: string;
   private apiSecret: string;
   private venueSpec: { private_rest: string; name?: string };
@@ -754,6 +762,58 @@ export class BinancePrivateClient {
     return crypto.createHmac("sha256", this.apiSecret).update(queryStr).digest("hex");
   }
 
+  getRateLimitState(): {
+    usedWeight1m: number | null;
+    orderCount10s: number | null;
+    orderCount1m: number | null;
+    rateLimitUntilMs: number;
+    ipBannedUntilMs: number;
+  } {
+    return {
+      usedWeight1m: this.usedWeight1m,
+      orderCount10s: this.orderCount10s,
+      orderCount1m: this.orderCount1m,
+      rateLimitUntilMs: this.rateLimitUntilMs,
+      ipBannedUntilMs: this.ipBannedUntilMs,
+    };
+  }
+
+  private parseRetryAfterMs(headers: Headers | undefined, fallbackMs: number): number {
+    const raw = headers?.get?.("retry-after");
+    if (!raw) return fallbackMs;
+    const secs = Number(raw.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(secs * 1000, 60 * 60 * 1000);
+    }
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) {
+      return Math.max(0, Math.min(dateMs - Date.now(), 60 * 60 * 1000));
+    }
+    return fallbackMs;
+  }
+
+  private recordRateLimitHeaders(headers: Headers | undefined): void {
+    if (!headers || typeof headers.get !== "function") return;
+    const readInt = (name: string): number | null => {
+      const v = headers.get(name);
+      if (!v) return null;
+      const n = Number(v.trim());
+      return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+    };
+    const w1m = readInt("x-mbx-used-weight-1m");
+    const oc10s = readInt("x-mbx-order-count-10s");
+    const oc1m = readInt("x-mbx-order-count-1m");
+    if (w1m != null) {
+      this.usedWeight1m = w1m;
+      if (w1m >= 2000 && Date.now() - this.lastWeightWarnAtMs > 30_000) {
+        this.lastWeightWarnAtMs = Date.now();
+        this.onDiagnostic?.("binance_rate_limit", `High Binance 1m request weight: ${w1m}`, "warn");
+      }
+    }
+    if (oc10s != null) this.orderCount10s = oc10s;
+    if (oc1m != null) this.orderCount1m = oc1m;
+  }
+
   async syncServerTime(): Promise<number> {
     try {
       const res = await this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/time`, {
@@ -770,7 +830,26 @@ export class BinancePrivateClient {
   }
 
   private async request(method: string, path: string, params: Record<string, any> = {}, allowTimeRetry = true): Promise<any> {
-    const ts = Date.now() + this.timeOffsetMs;
+    const now = Date.now();
+    if (now < this.ipBannedUntilMs) {
+      const waitMs = this.ipBannedUntilMs - now;
+      throw new BinanceError(418, `IP temporarily banned by Binance; retry in ${Math.ceil(waitMs / 1000)}s`, {
+        httpStatus: 418,
+        retryable: false,
+        retryAfterMs: waitMs,
+        path,
+      });
+    }
+    if (now < this.rateLimitUntilMs) {
+      const waitMs = this.rateLimitUntilMs - now;
+      throw new BinanceError(429, `Rate limited by Binance; retry in ${Math.ceil(waitMs / 1000)}s`, {
+        httpStatus: 429,
+        retryable: true,
+        retryAfterMs: waitMs,
+        path,
+      });
+    }
+    const ts = now + this.timeOffsetMs;
     const queryObj: Record<string, any> = { recvWindow: 5000, ...params, timestamp: ts };
     const queryStr = Object.entries(queryObj)
       .filter(([, v]) => v !== undefined && v !== null && v !== "")
@@ -797,6 +876,8 @@ export class BinancePrivateClient {
       throw new BinanceError(isTimeout ? -1007 : -1, msg, { retryable: isTimeout, path });
     }
 
+    this.recordRateLimitHeaders(res.headers);
+
     let data: any = null;
     try {
       data = await res.json();
@@ -811,8 +892,28 @@ export class BinancePrivateClient {
         await this.syncServerTime();
         return this.request(method, path, params, false);
       }
+      if (res.status === 418) {
+        const retryAfterMs = this.parseRetryAfterMs(res.headers, 2 * 60_000);
+        this.ipBannedUntilMs = Date.now() + retryAfterMs;
+        this.onDiagnostic?.(
+          "binance_rate_limit",
+          `Binance IP ban (HTTP 418) detected; pausing private requests for ${Math.ceil(retryAfterMs / 1000)}s`,
+          "error"
+        );
+        throw new BinanceError(code, msg, { httpStatus: 418, retryable: false, retryAfterMs, path });
+      }
+      let retryAfterMs: number | undefined;
+      if (res.status === 429 || code === -1003) {
+        retryAfterMs = this.parseRetryAfterMs(res.headers, 5_000);
+        this.rateLimitUntilMs = Math.max(this.rateLimitUntilMs, Date.now() + retryAfterMs);
+        this.onDiagnostic?.(
+          "binance_rate_limit",
+          `Binance rate limit hit (${res.status}/${code}); backoff ${Math.ceil(retryAfterMs / 1000)}s`,
+          "warn"
+        );
+      }
       const retryable = res.status >= 500 || res.status === 429 || code === -1001 || code === -1003 || code === -1007;
-      throw new BinanceError(code, msg, { httpStatus: res.status, retryable, path });
+      throw new BinanceError(code, msg, { httpStatus: res.status, retryable, retryAfterMs, path });
     }
     return data;
   }
@@ -833,8 +934,10 @@ export class BinancePrivateClient {
       // by safety gates) must FAIL CLOSED: a stale cache is not proof of mode.
       if (!forceRefresh && this.dualSidePosition !== null) return this.dualSidePosition;
       throw new BinanceError(-1, `position mode lookup failed: ${redactSecrets(String(err?.message || err))}`, {
+        httpStatus: err instanceof BinanceError ? err.httpStatus : undefined,
+        retryAfterMs: err instanceof BinanceError ? err.retryAfterMs : undefined,
         path: "/fapi/v1/positionSide/dual",
-        retryable: true,
+        retryable: err instanceof BinanceError ? err.retryable : true,
       });
     }
   }
@@ -869,12 +972,16 @@ export class BinancePrivateClient {
     };
   }
 
-  async getPositions(includeOrders = true): Promise<NormalizedPosition[]> {
+  async getPositions(includeOrders = true, preloadedOpenOrders?: NormalizedOrder[]): Promise<NormalizedPosition[]> {
     const [positions, openOrders] = await Promise.all([
       this.request("GET", "/fapi/v2/positionRisk"),
       // Open-order failure must propagate: returning [] here would make every
       // position look unprotected and could trigger duplicate SL/TP placement.
-      includeOrders ? this.getOpenOrders() : Promise.resolve([]),
+      preloadedOpenOrders
+        ? Promise.resolve(preloadedOpenOrders)
+        : includeOrders
+          ? this.getOpenOrders()
+          : Promise.resolve([]),
     ]);
     return normalizePositionRisk(positions || [], openOrders);
   }
@@ -1128,6 +1235,18 @@ export class BinancePrivateClient {
         });
       }
 
+      // Rate limited (HTTP 429): do not immediately fire getOrder into our own active cooldown.
+      if (err instanceof BinanceError && err.httpStatus === 429) {
+        this.onDiagnostic?.("binance_order_uncertain", `Rate limited on ${params.symbol} (${clientOrderId}); reconcile after cooldown before retry`, "warn");
+        throw new BinanceError(err.code, `${err.message} (rate limited; reconcile before retry)`, {
+          httpStatus: 429,
+          retryable: false,
+          retryAfterMs: err.retryAfterMs,
+          path: err.path,
+          uncertain: true,
+        });
+      }
+
       // Idempotent recovery: if request timed out or returned 5xx, check exchange by clientOrderId BEFORE retrying.
       // Never interpret an unavailable order lookup as proof the order does not exist.
       if (err instanceof BinanceError && err.retryable) {
@@ -1286,9 +1405,21 @@ export class BinancePrivateClient {
         );
       }
       this.onDiagnostic?.("binance_algo_order_error", `${symbol} ${params.side} ${algoType} failed: ${err?.message || err}`, "error");
-      // Idempotent reconciliation: a timed-out or ambiguous failure may have
-      // created the order. Return the existing order instead of forcing a retry
-      // that could duplicate protective SL/TP orders.
+      // Only perform open-order reconciliation on ambiguous/retryable failures.
+      // Definite rejections (-4130, -2021, -1111, etc.) must pass through directly
+      // without risking conversion to uncertain: true if the extra lookup fails.
+      if (!(err instanceof BinanceError) || !(err.retryable || err.code === -4116 || err.code === -1007)) {
+        throw err;
+      }
+      if (err.httpStatus === 429) {
+        throw new BinanceError(err.code, `${err.message} (rate limited; reconcile before retry)`, {
+          httpStatus: 429,
+          retryable: false,
+          retryAfterMs: err.retryAfterMs,
+          path: err.path || "/fapi/v1/algoOrder",
+          uncertain: true,
+        });
+      }
       let lookupFailed: any = null;
       try {
         const open = await this.getOpenOrders(symbol);
@@ -1299,16 +1430,16 @@ export class BinancePrivateClient {
       } catch (lookupErr: any) {
         lookupFailed = lookupErr;
       }
-      if (err instanceof BinanceError && (err.retryable || err.code === -4116 || err.code === -1007 || lookupFailed)) {
-        const detail = lookupFailed ? ` (open-order verification unavailable: ${redactSecrets(String(lookupFailed?.message || lookupFailed))})` : " (algo order state unconfirmed)";
-        throw new BinanceError(err.code, `${err.message}${detail}`, {
-          httpStatus: err.httpStatus,
-          retryable: false,
-          path: err.path || "/fapi/v1/algoOrder",
-          uncertain: true,
-        });
-      }
-      throw err;
+      const detail = lookupFailed
+        ? ` (open-order verification unavailable: ${redactSecrets(String(lookupFailed?.message || lookupFailed))})`
+        : " (algo order state unconfirmed)";
+      throw new BinanceError(err.code, `${err.message}${detail}`, {
+        httpStatus: err.httpStatus,
+        retryable: false,
+        retryAfterMs: err.retryAfterMs,
+        path: err.path || "/fapi/v1/algoOrder",
+        uncertain: true,
+      });
     }
   }
 
@@ -1758,6 +1889,7 @@ export class BinancePrivateStream {
   private maxBackoffMs: number;
   private wsPositionsMap = new Map<string, number>();
   private positionsSeeded = false;
+  private staleAfterReconnect = false;
 
   constructor(
     apiKey: string,
@@ -1813,6 +1945,7 @@ export class BinancePrivateStream {
       this.wsPositionsMap.set(pKey, Number(p.unrealised_pnl || 0));
     }
     this.positionsSeeded = true;
+    this.staleAfterReconnect = false;
   }
 
   private clearTimers() {
@@ -1924,11 +2057,21 @@ export class BinancePrivateStream {
         const msg = redactSecrets(String(data?.msg || `HTTP ${res.status} obtaining listenKey`));
         throw new Error(msg);
       }
-      if (this.stopped || gen !== this.generation) return;
+      if (this.stopped || gen !== this.generation) {
+        void this.fetchImpl(`${this.venueSpec.private_rest}/fapi/v1/listenKey`, {
+          method: "DELETE",
+          headers: { "X-MBX-APIKEY": this.apiKey },
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => {});
+        return;
+      }
 
       const isReconnect = this.lastRenewTs != null && this.lastRenewTs > 0;
       this.listenKey = String(data.listenKey);
       if (isReconnect) {
+        if (this.positionsSeeded || this.wsPositionsMap.size > 0) {
+          this.staleAfterReconnect = true;
+        }
         this.wsPositionsMap.clear();
         this.positionsSeeded = false;
       }
@@ -1990,37 +2133,52 @@ export class BinancePrivateStream {
 
           if (msg.e === "ACCOUNT_UPDATE") {
             const balances: any[] = msg.a?.B || [];
-            const usdt = balances.find((b) => String(b.a || "").toUpperCase() === "USDT") || balances[0];
+            const usdt = balances.find((b) => String(b.a || "").toUpperCase() === "USDT");
             const posList: any[] = msg.a?.P || [];
             for (const p of posList) {
               const pKey = `${String(p.s || "").toUpperCase()}:${p.ps || "BOTH"}`;
               const pa = Number(p.pa || 0);
-              if (pa === 0) this.wsPositionsMap.delete(pKey);
-              else this.wsPositionsMap.set(pKey, Number(p.up || 0));
+              const up = Number(p.up || 0);
+              if (!Number.isFinite(pa) || pa === 0) this.wsPositionsMap.delete(pKey);
+              else if (Number.isFinite(up)) this.wsPositionsMap.set(pKey, up);
             }
-            const totalUpnl = Array.from(this.wsPositionsMap.values()).reduce((acc, v) => acc + v, 0);
+            const totalUpnl = Array.from(this.wsPositionsMap.values()).reduce((acc, v) => (Number.isFinite(v) ? acc + v : acc), 0);
             if (usdt) {
-              const wb = Number(usdt.wb || 0);
-              const cw = Number(usdt.cw ?? wb);
-              this.cb.onWallet([
-                {
-                  totalEquity: wb + totalUpnl,
-                  totalAvailableBalance: cw,
-                  totalPerpUPL: totalUpnl,
-                  coin: [{ coin: String(usdt.a || "USDT"), equity: wb + totalUpnl, availableToWithdraw: cw, unrealisedPnl: totalUpnl }],
-                },
-              ]);
+              const wbRaw = Number(usdt.wb || 0);
+              const wb = Number.isFinite(wbRaw) ? wbRaw : 0;
+              const cwRaw = Number(usdt.cw ?? wb);
+              const cw = Number.isFinite(cwRaw) ? cwRaw : wb;
+              if (this.staleAfterReconnect) {
+                this.cb.onWallet([
+                  {
+                    totalAvailableBalance: cw,
+                    coin: [{ coin: String(usdt.a || "USDT"), availableToWithdraw: cw }],
+                  },
+                ]);
+              } else {
+                this.cb.onWallet([
+                  {
+                    totalEquity: wb + totalUpnl,
+                    totalAvailableBalance: cw,
+                    totalPerpUPL: totalUpnl,
+                    coin: [{ coin: String(usdt.a || "USDT"), equity: wb + totalUpnl, availableToWithdraw: cw, unrealisedPnl: totalUpnl }],
+                  },
+                ]);
+              }
             }
             if (posList.length && this.cb.onPosition) {
               this.cb.onPosition(
                 posList.map((p) => {
-                  const pa = Number(p.pa || 0);
+                  const paRaw = Number(p.pa || 0);
+                  const pa = Number.isFinite(paRaw) ? paRaw : 0;
+                  const epRaw = Number(p.ep || 0);
+                  const upRaw = Number(p.up || 0);
                   return {
                     symbol: String(p.s || ""),
                     side: pa > 0 ? "long" : pa < 0 ? "short" : "flat",
                     size: Math.abs(pa),
-                    entry_price: Number(p.ep || 0),
-                    unrealised_pnl: Number(p.up || 0),
+                    entry_price: Number.isFinite(epRaw) ? epRaw : 0,
+                    unrealised_pnl: Number.isFinite(upRaw) ? upRaw : 0,
                     positionSide: p.ps || "BOTH",
                   };
                 })

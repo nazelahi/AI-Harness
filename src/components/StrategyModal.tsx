@@ -429,7 +429,7 @@ export function StrategyModal({
   if (!cur) {
     return (
       <Dialog className="keys strat-sheet">
-        <div className="ph"><PhIcon code="STRAT" />Strategy</div>
+        <div className="ph"><PhIcon code="STRAT" /><span className="ph-title">Strategy</span></div>
         <p style={{ padding: "16px 0" }}>{msg?.text || "Loading strategy parameters…"}</p>
       </Dialog>
     );

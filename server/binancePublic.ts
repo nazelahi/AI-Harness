@@ -90,21 +90,31 @@ export async function venueDepth(symbol: string, thinUsd = THIN_DEPTH_USD, venue
       out = { ok: false, reason: "empty book" };
     } else {
       const mid = (bids[0][0] + asks[0][0]) / 2;
-      const lim = mid * 0.002;
-      const b = bids.reduce((acc, [p, q]) => (mid - p <= lim ? acc + p * q : acc), 0);
-      const a = asks.reduce((acc, [p, q]) => (p - mid <= lim ? acc + p * q : acc), 0);
-      out = {
-        ok: true,
-        bid_usd_20bp: Math.round(b),
-        ask_usd_20bp: Math.round(a),
-        spread_bp: Math.round(((asks[0][0] - bids[0][0]) / mid) * 1e4 * 100) / 100,
-        thin: Math.min(a, b) < thinUsd,
-      };
+      if (!Number.isFinite(mid) || mid <= 0) {
+        out = { ok: false, reason: "invalid mid price" };
+      } else {
+        const lim = mid * 0.002;
+        const b = bids.reduce((acc, [p, q]) => (mid - p <= lim ? acc + p * q : acc), 0);
+        const a = asks.reduce((acc, [p, q]) => (p - mid <= lim ? acc + p * q : acc), 0);
+        out = {
+          ok: true,
+          bid_usd_20bp: Math.round(b),
+          ask_usd_20bp: Math.round(a),
+          spread_bp: Math.round(((asks[0][0] - bids[0][0]) / mid) * 1e4 * 100) / 100,
+          thin: Math.min(a, b) < thinUsd,
+        };
+      }
     }
   } catch (err: any) {
     out = { ok: false, reason: String(err?.message || err).slice(0, 140) };
   }
-  depthCache.set(key, { ts: Date.now(), data: out });
+  const nowMs = Date.now();
+  if (depthCache.size > 200) {
+    for (const [k, v] of depthCache.entries()) {
+      if (nowMs - v.ts >= 120_000) depthCache.delete(k);
+    }
+  }
+  depthCache.set(key, { ts: nowMs, data: out });
   return out;
 }
 
@@ -115,13 +125,19 @@ export async function universeCandidates(universe: any[], selected: string[], th
   ]);
   const bySym = new Map<string, any>(universe.map((u) => [u.symbol, u]));
   const syms = Array.from(new Set([...selected, ...bySym.keys()]));
-  // Check depth for the first 60 symbols, and key the results by symbol so the
+  // Check depth for the first 60 symbols in small batches, keyed by symbol so the
   // returned rows never pick up another symbol's book.
   const checked = syms.slice(0, 60);
-  const depths = await Promise.all(
-    checked.map((s) => (s in test || !Object.keys(test).length ? venueDepth(s, thinUsd, venueRest) : Promise.resolve(null)))
-  );
-  const depthBySym = new Map<string, any>(checked.map((sym, i) => [sym, depths[i]]));
+  const depthBySym = new Map<string, any>();
+  const hasVenueList = Object.keys(test).length > 0;
+  const DEPTH_BATCH = 6;
+  for (let i = 0; i < checked.length; i += DEPTH_BATCH) {
+    const slice = checked.slice(i, i + DEPTH_BATCH);
+    const batchResults = await Promise.all(
+      slice.map((s) => (s in test || !hasVenueList ? venueDepth(s, thinUsd, venueRest) : Promise.resolve(null)))
+    );
+    slice.forEach((sym, idx) => depthBySym.set(sym, batchResults[idx]));
+  }
   return syms.map((sym) => {
     const u = bySym.get(sym) || {};
     const book = depthBySym.get(sym) || { ok: false, reason: "not checked" };
@@ -198,11 +214,12 @@ export class BinancePublicFeed {
   onDiagnostic?: (source: string, msg: string, level?: "info" | "warn" | "error") => void;
   private stopped = false;
   private sockets = new Set<WebSocket>();
-  private socketMeta = new Map<WebSocket, { batch: string[]; lastMsgSec: number }>();
+  private socketMeta = new Map<WebSocket, { batch: string[]; lastMsgSec: number; createdAtSec: number }>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
+  private batchAttempts = new Map<string, number>();
   private wsFactory: (url: string) => WebSocket;
   private generation = 0;
   /** Last time a price-bearing WS event (kline/aggTrade/24hrTicker) arrived. Depth-only traffic must not mask dead price streams. */
@@ -366,7 +383,9 @@ export class BinancePublicFeed {
           bid1Price: bid || undefined,
           ask1Price: ask || undefined,
         };
-        st.testnet_ticker_ts = Date.now() / 1000;
+        if (bid > 0 || ask > 0) {
+          st.testnet_ticker_ts = Date.now() / 1000;
+        }
       }
     } catch (err) {
       this.reportError(`binance_venue_ticker:${symbol}`, err);
@@ -399,7 +418,9 @@ export class BinancePublicFeed {
             bid1Price: bid || undefined,
             ask1Price: ask || undefined,
           };
-          st.testnet_ticker_ts = Date.now() / 1000;
+          if (bid > 0 || ask > 0) {
+            st.testnet_ticker_ts = Date.now() / 1000;
+          }
         }
       }
     } catch (err) {
@@ -502,7 +523,7 @@ export class BinancePublicFeed {
     ];
 
     await Promise.allSettled(tasks);
-    if (okCount === tasks.length) {
+    if (okCount > 0) {
       st.derivs_ts = Date.now() / 1000;
     }
   }
@@ -617,7 +638,6 @@ export class BinancePublicFeed {
             if (Number.isFinite(turnover)) patch.turnover24h = turnover;
             if (Object.keys(patch).length) {
               st.ticker = { ...st.ticker, ...patch };
-              st.ticker_ts = ts;
               st.last_update = ts;
             }
           }
@@ -854,11 +874,14 @@ export class BinancePublicFeed {
       const px = Number(data.p);
       const qty = Number(data.q);
       const side: "Buy" | "Sell" = data.m ? "Sell" : "Buy"; // m=true => buyer was maker => taker SELL
-      st.addTrade(ts, side, qty, px, 25_000);
-      if (Number.isFinite(px) && px > 0 && ts <= Date.now() + 120_000) {
-        this.lastPriceMsgSec = this.store.ws_last_msg;
-        st.ticker = { ...st.ticker, lastPrice: px };
-        st.ticker_ts = Date.now() / 1000;
+      if (ts <= Date.now() + 120_000) {
+        st.addTrade(ts, side, qty, px, 25_000);
+        if (Number.isFinite(px) && px > 0) {
+          this.lastPriceMsgSec = this.store.ws_last_msg;
+          st.ticker = { ...st.ticker, lastPrice: px };
+          st.ticker_ts = Date.now() / 1000;
+          st.last_update = st.ticker_ts;
+        }
       }
     } else if (data.e === "forceOrder" && data.o) {
       const o = data.o;
@@ -899,6 +922,7 @@ export class BinancePublicFeed {
         this.lastPriceMsgSec = this.store.ws_last_msg;
         st.ticker = { ...st.ticker, lastPrice: bar.c };
         st.ticker_ts = Date.now() / 1000;
+        st.last_update = st.ticker_ts;
       }
       if (res.gapDetected) {
         this.onDiagnostic?.("market_data_gap", `${sym} ${k.i} candle gap detected`, "warn");
@@ -930,7 +954,8 @@ export class BinancePublicFeed {
     if (this.stopped || gen !== this.generation) return;
     const wsUrl = `${MAINNET_WS}?streams=${batch.join("/")}`;
     const ws = this.wsFactory(wsUrl);
-    const meta = { batch, lastMsgSec: 0 };
+    const batchKey = batch.join("/");
+    const meta = { batch, lastMsgSec: 0, createdAtSec: Date.now() / 1000 };
     this.sockets.add(ws);
     this.socketMeta.set(ws, meta);
 
@@ -944,6 +969,7 @@ export class BinancePublicFeed {
       this.store.ws_connected = true;
       this.store.ws_last_msg = nowSec;
       this.reconnectAttempts = 0;
+      this.batchAttempts.delete(batchKey);
     });
 
     ws.on("message", (buf: WebSocket.RawData) => {
@@ -968,7 +994,9 @@ export class BinancePublicFeed {
       if (!this.stopped && gen === this.generation && this.sockets.size === 0) {
         this.scheduleReconnect(gen);
       } else if (!this.stopped && gen === this.generation) {
-        const exp = Math.min(30_000, 1500 * 2 ** Math.min(4, this.reconnectAttempts++));
+        const attempts = this.batchAttempts.get(batchKey) ?? 0;
+        this.batchAttempts.set(batchKey, attempts + 1);
+        const exp = Math.min(30_000, 1500 * 2 ** Math.min(4, attempts));
         const jitter = Math.floor(Math.random() * 500);
         const timer = setTimeout(() => {
           this.batchTimers.delete(timer);
@@ -1022,7 +1050,8 @@ export class BinancePublicFeed {
       if (this.stopped || gen !== this.generation) return;
       const nowSec = Date.now() / 1000;
       for (const [ws, meta] of Array.from(this.socketMeta.entries())) {
-        if (meta.lastMsgSec > 0 && nowSec - meta.lastMsgSec > 45) {
+        const activitySec = meta.lastMsgSec > 0 ? meta.lastMsgSec : meta.createdAtSec;
+        if (activitySec > 0 && nowSec - activitySec > 45) {
           this.reportError("binance_public_ws", new Error("Public market WebSocket silent >45s; reconnecting socket"));
           this.sockets.delete(ws);
           this.socketMeta.delete(ws);

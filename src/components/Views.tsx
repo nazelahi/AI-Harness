@@ -481,7 +481,7 @@ export function TradesView() {
   return (
     <main className="view on">
       <section className="pnl mb-2_5" style={{ overflow: "visible" }}>
-        <div className="ph"><PhIcon code="RUNS" />Test run<span className="ph-r">Net PnL after commissions &amp; attributed funding · signals and skill from market labels</span></div>
+        <div className="ph"><PhIcon code="RUNS" /><span className="ph-title">Test run</span><span className="ph-r">Net PnL after commissions &amp; attributed funding · signals and skill from market labels</span></div>
         {runs ? <RunPicker runs={runs.runs} overall={runs.overall} sel={run} onSel={setRun} /> : <div className="empty">Loading runs…</div>}
       </section>
       {((ts && filtered.length > 0) || ledger) && <TradesSummaryStrip trades={filtered} posBySym={posBySym} ledger={ledger} />}
@@ -489,7 +489,7 @@ export function TradesView() {
         <div className="ph">
           <PhIcon code="TRD" />
           <span className="ph-title">Bot trades · {runTitle} · {venue.label}</span>
-          <span className="ph-r" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span className="ph-r">
             <select className="mini-select" value={statusF} onChange={(e) => setStatusF(e.target.value)} aria-label="Filter by status">
               <option value="">All statuses</option>
               <option value="open">Open</option>
@@ -645,7 +645,7 @@ export function NewsView() {
         <span className="grow" />
         <button className="btn" type="button" onClick={() => loadNews().catch(() => {})}><RefreshCw size={14} strokeWidth={1.7} aria-hidden="true" />Refresh</button>
         <button className="btn primary" type="button" disabled={busy || !configured} onClick={analyze}
-          data-tip={configured ? `Analyze latest headlines with ${modelLabel} and inject high/medium catalysts into symbol forecasts` : "Configure GEMINI_API_KEY in Keys or enable Apple Intelligence on macOS 26+"}>
+          data-tip={configured ? `Analyze latest headlines with ${modelLabel} and inject high/medium catalysts into symbol forecasts` : "Configure your Gemini API key in Keys"}>
           <Sparkles size={14} strokeWidth={1.7} aria-hidden="true" />{busy ? "Analyzing…" : "Analyze headlines"}
         </button>
       </div>
@@ -685,7 +685,7 @@ export function NewsView() {
 
       <div className="grid-eval">
         <section className="pnl cat-panel" style={{ height: 540, display: "flex", flexDirection: "column" }}>
-          <div className="ph" style={{ flex: "none" }}>
+          <div className="ph">
             <PhIcon code="CAT" />
             <span className="ph-title">{modelLabel} event catalysts</span>
             <span className="ph-r">
@@ -845,7 +845,7 @@ export function NewsView() {
           </div>
         </section>
         <section className="pnl cat-panel" style={{ height: 540, display: "flex", flexDirection: "column" }}>
-          <div className="ph" style={{ flex: "none" }}>
+          <div className="ph">
             <PhIcon code="TOP" />
             <span className="ph-title">Headlines</span>
             <span className="ph-r">
@@ -1129,7 +1129,7 @@ export function LogView() {
       <div className="grid-eval">
         {tab !== "events" && (
           <section className="pnl" style={{ height: 480, display: "flex", flexDirection: "column" }}>
-            <div className="ph" style={{ flex: "none" }}><PhIcon code="DIAG" /><span className="ph-title">Structured diagnostics</span><span className="ph-r">{diags.length}{diags.length !== allDiags.length ? ` of ${allDiags.length}` : ""} entries<ExpandBtn /></span></div>
+            <div className="ph"><PhIcon code="DIAG" /><span className="ph-title">Structured diagnostics</span><span className="ph-r">{diags.length}{diags.length !== allDiags.length ? ` of ${allDiags.length}` : ""} entries<ExpandBtn /></span></div>
             <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
               {diags.length ? (
                 <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>
@@ -1154,7 +1154,7 @@ export function LogView() {
         )}
         {tab !== "diag" && (
           <section className="pnl" style={{ height: 480, display: "flex", flexDirection: "column" }}>
-            <div className="ph" style={{ flex: "none" }}><PhIcon code="LOG" /><span className="ph-title">System events</span><span className="ph-r">{filteredEv.length}{filteredEv.length !== ev.length ? ` of ${ev.length}` : ""} · live<ExpandBtn /></span></div>
+            <div className="ph"><PhIcon code="LOG" /><span className="ph-title">System events</span><span className="ph-r">{filteredEv.length}{filteredEv.length !== ev.length ? ` of ${ev.length}` : ""} · live<ExpandBtn /></span></div>
             <div className="pb tight" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
               {filteredEv.length ? (
                 <div className="table-scroll" style={{ flex: 1, height: "100%", overflow: "auto" }}>

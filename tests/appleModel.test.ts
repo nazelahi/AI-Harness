@@ -31,6 +31,7 @@ const MULTI_QUESTIONS = {
 
 function makeSettings(geminiKey: boolean) {
   const settings = new Settings();
+  settings.gemini_only_mode = false;
   settings.model_provider = "apple";
   const orig = settings.getModelApiKey.bind(settings);
   settings.getModelApiKey = (p: string) => (p === "gemini" ? (geminiKey ? "test-key" : "") : orig(p));
@@ -280,6 +281,7 @@ test("/api/apple-intelligence endpoints enforce remote auth and prompt validatio
   closeDb();
 
   const settings = new Settings();
+  settings.gemini_only_mode = false;
   settings.symbols = ["BTCUSDT"];
   const eng = new Engine(settings, { persistenceDir: dir });
   const auth = new AuthManager({ authFilePath: path.join(dir, "auth.json"), signingSecret: "apple-test-secret" });

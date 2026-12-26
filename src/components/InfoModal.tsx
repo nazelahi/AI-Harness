@@ -152,7 +152,7 @@ const CONTROL_DETAILS: Record<ControlKey, { title: string; badge: string; desc: 
   keys: {
     title: "API Keys & AI Model",
     badge: "Provider Credentials",
-    desc: "Connects your AI provider (Gemini, OpenAI-compatible, Apple Bridge, or on-device Apple Intelligence) and your Binance Testnet or Live Futures API keys.",
+    desc: "Connects your Google Gemini AI provider and API key along with your Binance Testnet or Live Futures API keys.",
     tip: "Keys are stored encrypted on the server.",
   },
   stop: {

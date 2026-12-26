@@ -18,6 +18,10 @@ interface SqliteDb {
 let db: SqliteDb | null = null;
 let dbLastError: string | null = null;
 let dbPathResolved: string | null = null;
+let signalWrites = 0;
+let signalOutcomeWrites = 0;
+let consensusWrites = 0;
+let providerHealthWrites = 0;
 
 export function resolveDataDir(): string {
   const envDir = process.env.CALIBRAIN_DATA_DIR?.trim();
@@ -737,14 +741,21 @@ export function recordSignalDb(row: Omit<PersistedSignalRow, "updated_at">): boo
         JSON.stringify(row.payload ?? {}),
         Date.now()
       );
-    // Keep table bounded to latest 10,000 signals
-    conn
-      .prepare(
-        `DELETE FROM signals WHERE signal_id IN (
-          SELECT signal_id FROM signals ORDER BY forecast_ts DESC LIMIT -1 OFFSET 10000
-        )`
-      )
-      .run();
+    signalWrites++;
+    if (signalWrites % 100 === 0) {
+      try {
+        // Keep table bounded to latest 10,000 signals
+        conn
+          .prepare(
+            `DELETE FROM signals WHERE signal_id IN (
+              SELECT signal_id FROM signals ORDER BY forecast_ts DESC LIMIT -1 OFFSET 10000
+            )`
+          )
+          .run();
+      } catch {
+        // trimming is best-effort; never block the insert path
+      }
+    }
     return true;
   } catch {
     return false;
@@ -925,6 +936,20 @@ export function recordSignalOutcomeDb(row: SignalOutcomeRow): boolean {
         row.eval_ts,
         JSON.stringify(row.payload ?? {})
       );
+    signalOutcomeWrites++;
+    if (signalOutcomeWrites % 100 === 0) {
+      try {
+        conn
+          .prepare(
+            `DELETE FROM signal_outcomes WHERE id IN (
+              SELECT id FROM signal_outcomes ORDER BY eval_ts DESC, id DESC LIMIT -1 OFFSET 20000
+            )`
+          )
+          .run();
+      } catch {
+        // trimming is best-effort; never block the insert path
+      }
+    }
     return true;
   } catch {
     return false;
@@ -1305,6 +1330,20 @@ export function recordConsensusDb(row: ConsensusRecordDbRow): boolean {
         row.calibrated ? 1 : 0,
         JSON.stringify(row.payload ?? {})
       );
+    consensusWrites++;
+    if (consensusWrites % 100 === 0) {
+      try {
+        conn
+          .prepare(
+            `DELETE FROM consensus_records WHERE consensus_id IN (
+              SELECT consensus_id FROM consensus_records ORDER BY ts DESC LIMIT -1 OFFSET 10000
+            )`
+          )
+          .run();
+      } catch {
+        // trimming is best-effort; never block the insert path
+      }
+    }
     return true;
   } catch {
     return false;
@@ -1485,19 +1524,26 @@ export function recordProviderHealthDb(input: {
         Math.max(0, Math.trunc(input.consecutive_failures || 0)),
         input.last_successful_inference_at ?? null
       );
-    // Keep history bounded at 1000 rows per provider
-    conn
-      .prepare(
-        `DELETE FROM provider_health_history
-         WHERE provider_id = ?
-           AND id NOT IN (
-             SELECT id FROM provider_health_history
+    providerHealthWrites++;
+    if (providerHealthWrites % 100 === 0) {
+      try {
+        // Keep history bounded at 1000 rows per provider
+        conn
+          .prepare(
+            `DELETE FROM provider_health_history
              WHERE provider_id = ?
-             ORDER BY ts DESC, id DESC
-             LIMIT 1000
-           )`
-      )
-      .run(providerId, providerId);
+               AND id NOT IN (
+                 SELECT id FROM provider_health_history
+                 WHERE provider_id = ?
+                 ORDER BY ts DESC, id DESC
+                 LIMIT 1000
+               )`
+          )
+          .run(providerId, providerId);
+      } catch {
+        // trimming is best-effort; never block the insert path
+      }
+    }
     return true;
   } catch {
     return false;
@@ -1603,6 +1649,12 @@ export function checkDatabaseIntegrity(): string {
 
 export function closeDb(): void {
   resetSyncCaches();
+  dbPathResolved = null;
+  neuralEventWrites = 0;
+  signalWrites = 0;
+  signalOutcomeWrites = 0;
+  consensusWrites = 0;
+  providerHealthWrites = 0;
   if (!db) return;
   try {
     db.close();

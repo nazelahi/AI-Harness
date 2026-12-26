@@ -87,6 +87,9 @@ export interface ProviderOutcomeObservation {
   ts?: number; // unix ms or sec; sorted chronologically when present
   marketRegime?: string | null;
   horizonMin?: number | null;
+  symbol?: string | null;
+  marketType?: string | null;
+  strategyId?: string | null;
 }
 
 export interface ProviderRegimeReliability {
@@ -121,6 +124,10 @@ export interface ProviderReliabilityStats {
   calibrationVersion: string;
   regimeStats: Record<string, ProviderRegimeReliability>;
   horizonStats?: Record<string, ProviderRegimeReliability>;
+  symbolStats?: Record<string, ProviderRegimeReliability>;
+  marketTypeStats?: Record<string, ProviderRegimeReliability>;
+  strategyStats?: Record<string, ProviderRegimeReliability>;
+  segmentStats?: Record<string, ProviderRegimeReliability>;
   weight: number;
 }
 
@@ -442,6 +449,25 @@ export function makeCalibrationKey(provider: string, modelId?: string | null): s
   return mod ? `${prov}::${mod}` : prov;
 }
 
+export function makeCalibrationSegmentKey(parts: {
+  provider: string;
+  modelId?: string | null;
+  symbol?: string | null;
+  marketType?: string | null;
+  horizonMin?: number | null;
+  marketRegime?: string | null;
+  strategyId?: string | null;
+}): string {
+  const prov = String(parts.provider || "unknown").trim().toLowerCase() || "unknown";
+  const mod = typeof parts.modelId === "string" && parts.modelId.trim() ? parts.modelId.trim().toLowerCase() : "default";
+  const sym = typeof parts.symbol === "string" && parts.symbol.trim() ? parts.symbol.trim().toUpperCase() : "ALL";
+  const mkt = typeof parts.marketType === "string" && parts.marketType.trim() ? parts.marketType.trim().toLowerCase() : "futures";
+  const hz = parts.horizonMin != null && Number.isFinite(parts.horizonMin) ? `${Math.round(parts.horizonMin)}m` : "unknown";
+  const reg = typeof parts.marketRegime === "string" && parts.marketRegime.trim() ? parts.marketRegime.trim().toUpperCase() : "UNKNOWN";
+  const strat = typeof parts.strategyId === "string" && parts.strategyId.trim() ? parts.strategyId.trim().toLowerCase() : "unassigned";
+  return `${prov}|${mod}|${sym}|${mkt}|${hz}|${reg}|${strat}`;
+}
+
 /**
  * Look up empirical reliability strictly isolated by (providerId, modelId).
  * Never transfers calibration from one model update or provider to another.
@@ -529,12 +555,13 @@ export function computeProviderReliability(
         const rp = rRows.map((x) => Math.max(0, Math.min(1, x.predictedPUp)));
         const ra = rRows.map((x) => x.actualUp);
         const rBrier = rp.reduce((acc, p, i) => acc + Math.pow(p - ra[i], 2), 0) / rRows.length;
-        const rDir = rRows.filter((x) => (x.predictedPUp >= 0.5 ? 1 : 0) === x.actualUp).length;
+        const rNonTie = rRows.filter((x) => Math.abs(x.predictedPUp - 0.5) >= 1e-6);
+        const rDir = rNonTie.filter((x) => (x.predictedPUp > 0.5 ? 1 : 0) === x.actualUp).length;
         regimeStats[reg] = {
           sampleSize: rRows.length,
           brierScore: r4(rBrier),
           logLoss: computeLogLoss(rp, ra),
-          directionAccuracy: r4(rDir / rRows.length),
+          directionAccuracy: rNonTie.length > 0 ? r4(rDir / rNonTie.length) : null,
         };
       }
     }
@@ -567,6 +594,50 @@ export function computeProviderReliability(
       }
     }
 
+    const buildBreakdown = (keyFn: (r: ProviderOutcomeObservation) => string | null): Record<string, ProviderRegimeReliability> => {
+      const groups = new Map<string, ProviderOutcomeObservation[]>();
+      for (const r of respondedRows) {
+        const k = keyFn(r);
+        if (!k) continue;
+        const arr = groups.get(k) || [];
+        arr.push(r);
+        groups.set(k, arr);
+      }
+      const res: Record<string, ProviderRegimeReliability> = {};
+      for (const [k, gRows] of groups.entries()) {
+        if (gRows.length < regimeMin) {
+          res[k] = { sampleSize: gRows.length, brierScore: null, logLoss: null, directionAccuracy: null };
+        } else {
+          const gp = gRows.map((x) => Math.max(0, Math.min(1, x.predictedPUp)));
+          const ga = gRows.map((x) => x.actualUp);
+          const gBrier = gp.reduce((acc, p, i) => acc + Math.pow(p - ga[i], 2), 0) / gRows.length;
+          const gNonTie = gRows.filter((x) => Math.abs(x.predictedPUp - 0.5) >= 1e-6);
+          const gDir = gNonTie.filter((x) => (x.predictedPUp > 0.5 ? 1 : 0) === x.actualUp).length;
+          res[k] = {
+            sampleSize: gRows.length,
+            brierScore: r4(gBrier),
+            logLoss: computeLogLoss(gp, ga),
+            directionAccuracy: gNonTie.length ? r4(gDir / gNonTie.length) : null,
+          };
+        }
+      }
+      return res;
+    };
+    const symbolStats = buildBreakdown((r) => (r.symbol ? String(r.symbol).toUpperCase() : null));
+    const marketTypeStats = buildBreakdown((r) => (r.marketType ? String(r.marketType).toLowerCase() : null));
+    const strategyStats = buildBreakdown((r) => (r.strategyId ? String(r.strategyId) : null));
+    const segmentStats = buildBreakdown((r) =>
+      makeCalibrationSegmentKey({
+        provider: providerId,
+        modelId,
+        symbol: r.symbol,
+        marketType: r.marketType,
+        horizonMin: r.horizonMin,
+        marketRegime: r.marketRegime,
+        strategyId: r.strategyId,
+      })
+    );
+
     if (sampleSize < minSampleSize) {
       out[calKey] = {
         provider: calKey,
@@ -593,6 +664,10 @@ export function computeProviderReliability(
         calibrationVersion: "uncalibrated",
         regimeStats,
         horizonStats,
+        symbolStats,
+        marketTypeStats,
+        strategyStats,
+        segmentStats,
         weight: 1.0,
       };
       continue;
@@ -644,6 +719,10 @@ export function computeProviderReliability(
       calibrationVersion: modelId ? `emp-brier-v1-${modelId}-n${sampleSize}` : `emp-brier-v1-n${sampleSize}`,
       regimeStats,
       horizonStats,
+      symbolStats,
+      marketTypeStats,
+      strategyStats,
+      segmentStats,
       weight,
     };
   }
@@ -1034,6 +1113,13 @@ export function evaluateConsensus(
       const vals = usableCandidates
         .map(getter)
         .filter((v): v is string | number => v !== undefined && v !== null && String(v).trim() !== "");
+      if (vals.length > 0 && vals.length < usableCandidates.length) {
+        for (const e of usableCandidates) {
+          e.usable = false;
+          e.rejectionReasons.push(`cross-provider ${label} missing on one or more forecasts`);
+        }
+        return;
+      }
       const unique = new Set(vals.map((v) => String(v).toLowerCase()));
       if (unique.size > 1) {
         for (const e of usableCandidates) {
@@ -1198,7 +1284,7 @@ export function evaluateConsensus(
     if (canonicalMode === "SINGLE_PROVIDER") {
       fallbackTriggered = false;
       reasons.push(`SINGLE_PROVIDER execution using ${only.provider}${only.model ? ` (${only.model})` : ""}; no dual consensus performed`);
-      if (policy.isLiveVenue && policy.allowSingleProviderLive === false) {
+      if (policy.isLiveVenue && !policy.allowSingleProviderLive) {
         authorized = false;
         allowPaperOnly = true;
         integrityImpact = "restricted";
@@ -1653,8 +1739,10 @@ export async function runIndependentConsensusForecast(
         opts?.onProviderStart?.(p.provider, p.model, forecastId);
 
         try {
+          const forecastPromise = p.forecast(isolated, controller.signal);
+          forecastPromise.catch(() => {});
           const parsed = await Promise.race([
-            p.forecast(isolated, controller.signal),
+            forecastPromise,
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => {
                 timedOut = true;

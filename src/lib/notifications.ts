@@ -303,12 +303,14 @@ export function notifyTrade(tr: any, opts?: { force?: boolean }) {
   const rawPnl = tr.net_pnl_usdt ?? tr.pnl_usdt;
   if (isClosed && rawPnl != null) {
     const pnl = Number(rawPnl);
-    const absPnl = Math.abs(pnl);
-    details.push({
-      label: "PnL",
-      value: `${pnl >= 0 ? "+$" : "−$"}${absPnl < 1000 ? fx(absPnl, 2) : usd(absPnl)}`,
-      tone: pnl >= 0 ? "up" : "dn",
-    });
+    if (Number.isFinite(pnl)) {
+      const absPnl = Math.abs(pnl);
+      details.push({
+        label: "PnL",
+        value: `${pnl >= 0 ? "+$" : "−$"}${absPnl < 1000 ? fx(absPnl, 2) : usd(absPnl)}`,
+        tone: pnl >= 0 ? "up" : "dn",
+      });
+    }
   }
   if (!isClosed && (tr.sl_price || tr.sl)) {
     details.push({ label: "Stop", value: px(tr.sl_price || tr.sl), tone: "dn" });

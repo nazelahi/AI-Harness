@@ -416,6 +416,7 @@ test("Phase 4.1 [decide() enforcement]: failed calibration, consensus disagreeme
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
     s.consensus_require_calibration_for_live = true;
@@ -537,6 +538,7 @@ test("Phase 4.1 [execution authorization & lifecycle]: blocks expired, invalidat
   const { dir, cleanup } = makeTempEnv();
   try {
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.venue = "binance-testnet";
     s.consensus_mode = "DUAL_PROVIDER_REQUIRED";
     s.consensus_require_calibration_for_live = false;

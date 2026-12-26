@@ -235,7 +235,7 @@ export function ConfigModal({
   if (!meta) {
     return (
       <Dialog className="keys strat-sheet">
-        <div className="ph"><PhIcon code="CONFIG" />Settings</div>
+        <div className="ph"><PhIcon code="CONFIG" /><span className="ph-title">Settings</span></div>
         <p style={{ padding: "16px 0" }}>{msg?.text || "Loading settings…"}</p>
       </Dialog>
     );

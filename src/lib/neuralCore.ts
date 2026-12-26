@@ -6,6 +6,8 @@ export type NeuralCoreStage =
   | "AI_GEMINI"
   | "AI_APPLE"
   | "AI_CONSENSUS"
+  | "FORECAST_VALIDATION"
+  | "CALIBRATION"
   | "FORECAST_INTEGRITY"
   | "QUANT_ANALYSIS"
   | "STRATEGY_SELECTION"
@@ -380,6 +382,8 @@ export function applyNeuralCoreEvent(
       normalized.stage === "AI_PRIMARY" ||
       normalized.stage === "AI_SECONDARY" ||
       normalized.stage === "AI_CONSENSUS" ||
+      normalized.stage === "FORECAST_VALIDATION" ||
+      normalized.stage === "CALIBRATION" ||
       normalized.stage === "FORECAST_INTEGRITY" ||
       normalized.stage === "RISK_AUTHORIZATION" ||
       normalized.stage === "EXECUTION" ||
@@ -517,6 +521,8 @@ export function summarizeNeuralEvents(events: NeuralCoreEvent[] = []): NeuralCor
         ev.stage === "AI_PRIMARY" ||
         ev.stage === "AI_SECONDARY" ||
         ev.stage === "AI_CONSENSUS" ||
+        ev.stage === "FORECAST_VALIDATION" ||
+        ev.stage === "CALIBRATION" ||
         ev.stage === "FORECAST_INTEGRITY" ||
         ev.stage === "RISK_AUTHORIZATION" ||
         ev.stage === "EXECUTION" ||
@@ -806,6 +812,8 @@ export function formatStageShortLabel(
       }
       return providers?.secondary?.label || providers?.apple?.label || "Secondary AI";
     case "AI_CONSENSUS": return "Consensus";
+    case "FORECAST_VALIDATION": return "Forecast Val";
+    case "CALIBRATION": return "Calibration";
     case "FORECAST_INTEGRITY": return "Integrity";
     case "QUANT_ANALYSIS": return "Quant EV";
     case "STRATEGY_SELECTION": return "Strategy";

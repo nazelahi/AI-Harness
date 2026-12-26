@@ -104,24 +104,30 @@ const zOf = (m: Model, p: number) => D / 2 - (D * (p - m.pMin)) / (m.pMax - m.pM
 
 /** The chart's bars with the forming one following the live price (throttled, so the sheet is not rebuilt every tick). */
 function useLiveBars(): Bar[] | null {
+  const symbol = useStore((s) => s.symbol);
   const mkt = useStore((s) => s.mkt);
   const last = useStore((s) => (s.symbol ? s.ticks[s.symbol]?.last : undefined));
-  const [px, setPx] = useState<number | null>(null);
+  const [px, setPx] = useState<{ symbol: string; price: number } | null>(null);
   const lastSet = useRef(0);
   useEffect(() => {
+    lastSet.current = 0;
+    setPx(null);
+  }, [symbol, mkt?.symbol]);
+  useEffect(() => {
+    if (!symbol) return;
     const n = Number(last);
     if (!Number.isFinite(n) || n <= 0) return;
     const now = Date.now();
     if (now - lastSet.current < 2500) return;
     lastSet.current = now;
-    setPx(n);
-  }, [last]);
+    setPx({ symbol, price: n });
+  }, [symbol, last]);
   return useMemo(() => {
     const b: Bar[] | undefined = mkt?.bars;
     if (!b?.length) return null;
-    if (px === null) return b;
+    if (!px || px.symbol !== mkt?.symbol) return b;
     const l = b[b.length - 1];
-    return [...b.slice(0, -1), { ...l, close: px, high: Math.max(l.high, px), low: Math.min(l.low, px) }];
+    return [...b.slice(0, -1), { ...l, close: px.price, high: Math.max(l.high, px.price), low: Math.min(l.low, px.price) }];
   }, [mkt, px]);
 }
 

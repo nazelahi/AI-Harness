@@ -48,57 +48,60 @@ type NodePos = {
   stage: NeuralCoreStage;
   x: number;
   y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
   label: string;
-  r: number;
+  hero?: boolean;
 };
 
-const SVG_W = 1164;
-const SVG_H = 148;
-const CORE_X = 372;
-const CORE_Y = 66;
+const SVG_W = 1220;
+const SVG_H = 172;
+const PIPE_Y = 74;
 
 const PHASE_GROUPS = [
-  { label: "INGEST", x: 107 },
-  { label: "INTELLIGENCE", x: 372 },
-  { label: "VALIDATION", x: 676 },
-  { label: "EXECUTION", x: 1004 },
+  { label: "INGEST", x1: 86, x2: 244, cx: 165 },
+  { label: "GEMINI AI", x1: 274, x2: 354, cx: 314 },
+  { label: "VALIDATION", x1: 386, x2: 834, cx: 610 },
+  { label: "EXECUTION", x1: 866, x2: 1122, cx: 994 },
 ] as const;
 
-const PHASE_DIVIDERS = [228, 504, 842] as const;
-
 const NODES: NodePos[] = [
-  { stage: "MARKET_DATA", x: 52, y: 66, label: "Market Data", r: 15.5 },
-  { stage: "FEATURE_ENGINE", x: 162, y: 66, label: "Features", r: 15.5 },
-  { stage: "AI_GEMINI", x: 300, y: 32, label: "Gemini AI", r: 14 },
-  { stage: "AI_APPLE", x: 300, y: 100, label: "Apple Intel", r: 14 },
-  { stage: "AI_CONSENSUS", x: 444, y: 66, label: "Consensus", r: 15 },
-  { stage: "FORECAST_INTEGRITY", x: 564, y: 66, label: "Integrity", r: 15.5 },
-  { stage: "QUANT_ANALYSIS", x: 676, y: 66, label: "Quant EV", r: 15.5 },
-  { stage: "STRATEGY_SELECTION", x: 786, y: 66, label: "Strategy", r: 15.5 },
-  { stage: "RISK_AUTHORIZATION", x: 896, y: 66, label: "Risk Gate", r: 15.5 },
-  { stage: "FINAL_DECISION", x: 1004, y: 66, label: "Decision", r: 17.5 },
-  { stage: "EXECUTION", x: 1112, y: 66, label: "Execution", r: 15.5 },
+  { stage: "MARKET_DATA", x: 74, y: 24, w: 88, h: 132, cx: 118, cy: PIPE_Y, label: "Market Data" },
+  { stage: "FEATURE_ENGINE", x: 168, y: 24, w: 88, h: 132, cx: 212, cy: PIPE_Y, label: "Feature Engine" },
+  { stage: "AI_GEMINI", x: 266, y: 20, w: 96, h: 138, cx: 314, cy: PIPE_Y, label: "Gemini AI", hero: true },
+  { stage: "FORECAST_VALIDATION", x: 374, y: 24, w: 88, h: 132, cx: 418, cy: PIPE_Y, label: "Forecast Val" },
+  { stage: "CALIBRATION", x: 470, y: 24, w: 88, h: 132, cx: 514, cy: PIPE_Y, label: "Calibration" },
+  { stage: "STRATEGY_SELECTION", x: 566, y: 24, w: 88, h: 132, cx: 610, cy: PIPE_Y, label: "Strategy" },
+  { stage: "QUANT_ANALYSIS", x: 662, y: 24, w: 88, h: 132, cx: 706, cy: PIPE_Y, label: "Quant EV" },
+  { stage: "FORECAST_INTEGRITY", x: 758, y: 24, w: 88, h: 132, cx: 802, cy: PIPE_Y, label: "Integrity" },
+  { stage: "RISK_AUTHORIZATION", x: 856, y: 24, w: 88, h: 132, cx: 900, cy: PIPE_Y, label: "Risk Gate" },
+  { stage: "FINAL_DECISION", x: 950, y: 24, w: 88, h: 132, cx: 994, cy: PIPE_Y, label: "Decision" },
+  { stage: "EXECUTION", x: 1042, y: 24, w: 88, h: 132, cx: 1086, cy: PIPE_Y, label: "Execution" },
 ];
 
 type EdgeDef = {
   id: string;
   from: NeuralCoreStage;
   to: NeuralCoreStage;
+  x1: number;
+  x2: number;
   d: string;
+  grad: string;
 };
 
 const EDGES: EdgeDef[] = [
-  { id: "md-fe", from: "MARKET_DATA", to: "FEATURE_ENGINE", d: "M 67.5 66 C 98 66, 116 66, 146.5 66" },
-  { id: "fe-gem", from: "FEATURE_ENGINE", to: "AI_GEMINI", d: "M 177.5 61 C 218 52, 246 32, 286 32" },
-  { id: "fe-app", from: "FEATURE_ENGINE", to: "AI_APPLE", d: "M 177.5 71 C 218 80, 246 100, 286 100" },
-  { id: "gem-con", from: "AI_GEMINI", to: "AI_CONSENSUS", d: "M 314 32 C 362 32, 392 57, 429 63" },
-  { id: "app-con", from: "AI_APPLE", to: "AI_CONSENSUS", d: "M 314 100 C 362 100, 392 75, 429 69" },
-  { id: "con-int", from: "AI_CONSENSUS", to: "FORECAST_INTEGRITY", d: "M 459 66 C 492 66, 518 66, 548.5 66" },
-  { id: "int-q", from: "FORECAST_INTEGRITY", to: "QUANT_ANALYSIS", d: "M 579.5 66 C 608 66, 632 66, 660.5 66" },
-  { id: "q-st", from: "QUANT_ANALYSIS", to: "STRATEGY_SELECTION", d: "M 691.5 66 C 720 66, 744 66, 770.5 66" },
-  { id: "st-r", from: "STRATEGY_SELECTION", to: "RISK_AUTHORIZATION", d: "M 801.5 66 C 830 66, 854 66, 880.5 66" },
-  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", d: "M 911.5 66 C 938 66, 960 66, 986.5 66" },
-  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", d: "M 1021.5 66 C 1048 66, 1070 66, 1096.5 66" },
+  { id: "md-fe", from: "MARKET_DATA", to: "FEATURE_ENGINE", x1: 146, x2: 184, d: `M 146 ${PIPE_Y} L 184 ${PIPE_Y}`, grad: "url(#nc-edge-teal-cyan)" },
+  { id: "fe-gem", from: "FEATURE_ENGINE", to: "AI_GEMINI", x1: 240, x2: 280, d: `M 240 ${PIPE_Y} L 280 ${PIPE_Y}`, grad: "url(#nc-edge-cyan-ice)" },
+  { id: "gem-fv", from: "AI_GEMINI", to: "FORECAST_VALIDATION", x1: 348, x2: 390, d: `M 348 ${PIPE_Y} L 390 ${PIPE_Y}`, grad: "url(#nc-edge-ice-teal)" },
+  { id: "fv-cal", from: "FORECAST_VALIDATION", to: "CALIBRATION", x1: 446, x2: 486, d: `M 446 ${PIPE_Y} L 486 ${PIPE_Y}`, grad: "url(#nc-edge-teal-amber)" },
+  { id: "cal-st", from: "CALIBRATION", to: "STRATEGY_SELECTION", x1: 542, x2: 582, d: `M 542 ${PIPE_Y} L 582 ${PIPE_Y}`, grad: "url(#nc-edge-amber-teal)" },
+  { id: "st-q", from: "STRATEGY_SELECTION", to: "QUANT_ANALYSIS", x1: 638, x2: 678, d: `M 638 ${PIPE_Y} L 678 ${PIPE_Y}`, grad: "url(#nc-edge-teal-cyan)" },
+  { id: "q-int", from: "QUANT_ANALYSIS", to: "FORECAST_INTEGRITY", x1: 734, x2: 774, d: `M 734 ${PIPE_Y} L 774 ${PIPE_Y}`, grad: "url(#nc-edge-cyan-teal)" },
+  { id: "int-r", from: "FORECAST_INTEGRITY", to: "RISK_AUTHORIZATION", x1: 830, x2: 870, d: `M 830 ${PIPE_Y} L 870 ${PIPE_Y}`, grad: "url(#nc-edge-teal-coral)" },
+  { id: "r-f", from: "RISK_AUTHORIZATION", to: "FINAL_DECISION", x1: 930, x2: 966, d: `M 930 ${PIPE_Y} L 966 ${PIPE_Y}`, grad: "url(#nc-edge-coral-amber)" },
+  { id: "f-ex", from: "FINAL_DECISION", to: "EXECUTION", x1: 1022, x2: 1058, d: `M 1022 ${PIPE_Y} L 1058 ${PIPE_Y}`, grad: "url(#nc-edge-amber-slate)" },
 ];
 
 const STAGE_STATUS_OPTIONS: Array<{ value: NeuralCoreStatus; label: string }> = [
@@ -205,7 +208,7 @@ function healthToneClass(state: string | undefined | null): string {
 
 function compactModeLabel(providers: NeuralCoreProviderAvailability | null): string | null {
   if (!providers) return null;
-  if (providers.operatingMode === "SINGLE_PROVIDER" || providers.consensusEnabled === false) return "Single AI";
+  if (providers.operatingMode === "SINGLE_PROVIDER" || providers.consensusEnabled === false) return "Gemini Only";
   if (providers.operatingMode === "ADAPTIVE_PROVIDER") return "Adaptive";
   return "Dual AI";
 }
@@ -311,91 +314,597 @@ function awaitingStageMessage(
     }
     return "Awaiting cycle";
   }
+  if (stage === "FORECAST_VALIDATION") {
+    return "Awaiting Gemini forecast schema check";
+  }
+  if (stage === "CALIBRATION") {
+    return "Awaiting Gemini-specific calibration check";
+  }
   return "Awaiting cycle";
 }
 
-function NodeIcon({ stage, color, status }: { stage: NeuralCoreStage; color: string; status: NeuralCoreStatus }) {
-  const props = { fill: "none", stroke: color, strokeWidth: 1.5, strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
+/** Builds a crisp machined SVG gear path with symmetrical trapezoidal teeth */
+function buildGearPath(cx: number, cy: number, outerR: number, innerR: number, teeth: number, rotDeg = 0): string {
+  const pts: string[] = [];
+  const step = (Math.PI * 2) / teeth;
+  const rot = (rotDeg * Math.PI) / 180;
+  for (let i = 0; i < teeth; i++) {
+    const a0 = rot + i * step;
+    const a1 = a0 + step * 0.16;
+    const a2 = a0 + step * 0.34;
+    const a3 = a0 + step * 0.56;
+    const a4 = a0 + step * 0.74;
+    pts.push(`${(cx + Math.cos(a0) * innerR).toFixed(1)},${(cy + Math.sin(a0) * innerR).toFixed(1)}`);
+    pts.push(`${(cx + Math.cos(a1) * outerR).toFixed(1)},${(cy + Math.sin(a1) * outerR).toFixed(1)}`);
+    pts.push(`${(cx + Math.cos(a2) * outerR).toFixed(1)},${(cy + Math.sin(a2) * outerR).toFixed(1)}`);
+    pts.push(`${(cx + Math.cos(a3) * innerR).toFixed(1)},${(cy + Math.sin(a3) * innerR).toFixed(1)}`);
+    pts.push(`${(cx + Math.cos(a4) * innerR).toFixed(1)},${(cy + Math.sin(a4) * innerR).toFixed(1)}`);
+  }
+  return `M ${pts.join(" L ")} Z`;
+}
+
+/** Sweeping sculpted curved metallic visor frame framing the calm dark holographic viewport */
+function CurvedVisorFrame({ isLight, isCrimson, coreBlocked, finalDir }: { isLight: boolean; isCrimson: boolean; coreBlocked: boolean; finalDir: string }) {
+  if (isLight) return null;
+  const rim = isCrimson ? "#67e8f9" : "#7ecbd4";
+  const rimDark = isCrimson ? "#164e63" : "#1f424a";
+  const dir = finalDir.toUpperCase();
+  const decGlow = dir === "BUY" || dir === "LONG" ? "#2dd4bf" : dir === "SELL" || dir === "SHORT" ? "#f97066" : "#ef6c5b";
+  return (
+    <g aria-hidden="true" pointerEvents="none">
+      {/* Calm localized radial stage halos inside deep matte slate interior */}
+      <ellipse cx="118" cy={PIPE_Y + 2} rx="68" ry="48" fill="url(#nc-glow-cyan-soft)" opacity="0.58" />
+      <ellipse cx="212" cy={PIPE_Y + 2} rx="60" ry="44" fill="url(#nc-glow-teal-soft)" opacity="0.34" />
+      <ellipse cx="314" cy={PIPE_Y} rx="98" ry="62" fill="url(#nc-core-halo)" opacity="0.86" />
+      <ellipse cx="314" cy={PIPE_Y} rx="135" ry="12" fill="url(#nc-core-flare)" opacity="0.45" />
+      <ellipse cx="418" cy={PIPE_Y + 2} rx="64" ry="46" fill="url(#nc-glow-cyan-soft)" opacity="0.42" />
+      <ellipse cx="514" cy={PIPE_Y + 2} rx="72" ry="48" fill="url(#nc-cal-halo)" opacity="0.54" />
+      <ellipse cx="610" cy={PIPE_Y + 2} rx="68" ry="48" fill="url(#nc-glow-teal-soft)" opacity="0.38" />
+      <ellipse cx="706" cy={PIPE_Y + 2} rx="68" ry="48" fill="url(#nc-glow-cyan-soft)" opacity="0.44" />
+      <ellipse cx="802" cy={PIPE_Y + 2} rx="74" ry="52" fill="url(#nc-glow-cyan-soft)" opacity="0.58" />
+      <ellipse cx="900" cy={PIPE_Y + 2} rx="78" ry="54" fill="url(#nc-risk-halo)" opacity={coreBlocked ? "0.72" : "0.52"} />
+      <ellipse cx="994" cy={PIPE_Y + 2} rx="64" ry="44" fill={decGlow} opacity="0.14" filter="url(#nc-blur-md)" />
+      <ellipse cx="1086" cy={PIPE_Y + 2} rx="66" ry="40" fill="url(#nc-glow-cyan-soft)" opacity="0.36" />
+
+      {/* Left sculpted curved visor arc & vertical bevel pillar */}
+      <path
+        d="M 10 6 C 30 22, 42 52, 42 86 C 42 120, 30 150, 10 166"
+        fill="none"
+        stroke={rimDark}
+        strokeWidth="12"
+        strokeLinecap="round"
+        opacity="0.72"
+      />
+      <path
+        d="M 22 4 C 46 24, 58 54, 58 86 C 58 118, 46 148, 22 168"
+        fill="none"
+        stroke="url(#nc-visor-edge)"
+        strokeWidth="1.6"
+        opacity="0.74"
+      />
+      <path
+        d="M 30 4 C 52 24, 65 54, 65 86 C 65 118, 52 148, 30 168"
+        fill="none"
+        stroke={rim}
+        strokeWidth="0.75"
+        opacity="0.28"
+      />
+      {/* Left accent metallic side bracket */}
+      <path
+        d="M 6 24 C 14 42, 18 64, 18 86 C 18 108, 14 130, 6 148"
+        fill="none"
+        stroke={rim}
+        strokeWidth="1.15"
+        opacity="0.38"
+      />
+
+      {/* Right sculpted curved visor arc & vertical bevel pillar */}
+      <path
+        d="M 1210 6 C 1190 22, 1178 52, 1178 86 C 1178 120, 1190 150, 1210 166"
+        fill="none"
+        stroke={rimDark}
+        strokeWidth="12"
+        strokeLinecap="round"
+        opacity="0.72"
+      />
+      <path
+        d="M 1198 4 C 1174 24, 1162 54, 1162 86 C 1162 118, 1174 148, 1198 168"
+        fill="none"
+        stroke="url(#nc-visor-edge)"
+        strokeWidth="1.6"
+        opacity="0.74"
+      />
+      <path
+        d="M 1190 4 C 1168 24, 1155 54, 1155 86 C 1155 118, 1168 148, 1190 168"
+        fill="none"
+        stroke={rim}
+        strokeWidth="0.75"
+        opacity="0.28"
+      />
+      {/* Right accent metallic side bracket */}
+      <path
+        d="M 1214 24 C 1206 42, 1202 64, 1202 86 C 1202 108, 1206 130, 1214 148"
+        fill="none"
+        stroke={rim}
+        strokeWidth="1.15"
+        opacity="0.38"
+      />
+
+      {/* Subtle sweeping recessed bottom lip curve */}
+      <path
+        d="M 22 168 H 1198"
+        fill="none"
+        stroke={rim}
+        strokeWidth="0.8"
+        opacity="0.22"
+      />
+    </g>
+  );
+}
+
+function StageArtwork({
+  stage,
+  color,
+  status,
+  coreColor,
+  animEnabled,
+  anyProcessing,
+  isLight,
+  evVal,
+  finalDir,
+}: {
+  stage: NeuralCoreStage;
+  color: string;
+  status: NeuralCoreStatus;
+  coreColor: string;
+  animEnabled: boolean;
+  anyProcessing: boolean;
+  isLight: boolean;
+  evVal?: number | null;
+  finalDir?: string;
+}) {
+  const isOff = status === "unavailable" || status === "not_executed";
+  const teal = isOff ? "var(--faint)" : isLight ? "#0d7a72" : "#2dd4bf";
+  const cyan = isOff ? "var(--faint)" : isLight ? "#0284c7" : "#38bdf8";
+  const ice = isOff ? "var(--faint)" : isLight ? "#0369a1" : "#bff6ff";
+  const amber = isOff ? "var(--faint)" : isLight ? "#b45309" : "#f59e0b";
+  const gold = isOff ? "var(--faint)" : isLight ? "#d97706" : "#fde047";
+  const coral = isOff ? "var(--faint)" : isLight ? "#dc2626" : "#f97066";
+  const stroke = isOff ? "var(--faint)" : color;
+
   switch (stage) {
     case "MARKET_DATA":
-      return <polyline points="-7,2 -3,2 -1,-5 2,5 4,0 7,0" {...props} />;
-    case "FEATURE_ENGINE":
       return (
-        <g {...props}>
-          <path d="M -6 -3 L 0 -6 L 6 -3 L 0 0 Z" />
-          <path d="M -6 1 L 0 4 L 6 1" />
-          <path d="M -6 4.5 L 0 7.5 L 6 4.5" opacity="0.65" />
+        <g transform="translate(0, 2)">
+          {/* Soft crystal prism aura */}
+          {!isLight && <ellipse cx="0" cy="-2" rx="22" ry="26" fill={cyan} opacity="0.16" filter="url(#nc-blur-md)" />}
+          {/* Faceted translucent cyan crystal diamond prism */}
+          <path
+            d="M 0 -29 L 15 -8 L 0 21 L -15 -8 Z"
+            fill={isLight ? "rgba(14,165,233,0.16)" : "url(#nc-crystal-fill)"}
+            stroke={ice}
+            strokeWidth="1.25"
+            strokeLinejoin="round"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          {/* Inner crystal facets */}
+          <path d="M 0 -29 L -6 -8 L 0 21 M 0 -29 L 6 -8 L 0 21" fill="none" stroke={ice} strokeWidth="0.7" opacity="0.58" />
+          <path d="M -15 -8 L -6 -8 L 6 -8 L 15 -8" fill="none" stroke={ice} strokeWidth="0.75" opacity="0.52" />
+          <path d="M 0 -29 L -6 -8 L 6 -8 Z" fill="rgba(255,255,255,0.18)" />
+          {/* Rising glowing candlesticks around crystal */}
+          <g strokeLinecap="round">
+            <line x1="-18" y1="8" x2="-18" y2="-2" stroke={teal} strokeWidth="0.9" opacity="0.82" />
+            <rect x="-19.5" y="1" width="3" height="5" rx="0.5" fill={teal} />
+            <line x1="-11" y1="6" x2="-11" y2="-7" stroke={coral} strokeWidth="0.9" opacity="0.85" />
+            <rect x="-12.5" y="-4" width="3" height="6" rx="0.5" fill={coral} />
+            <line x1="-2" y1="4" x2="-2" y2="-13" stroke={teal} strokeWidth="0.9" />
+            <rect x="-3.5" y="-9" width="3" height="8" rx="0.5" fill={teal} />
+            <line x1="7" y1="2" x2="7" y2="-16" stroke={coral} strokeWidth="0.9" opacity="0.9" />
+            <rect x="5.5" y="-12" width="3" height="7" rx="0.5" fill={coral} />
+            <line x1="15" y1="-2" x2="15" y2="-21" stroke={ice} strokeWidth="0.95" />
+            <rect x="13.5" y="-17" width="3" height="8" rx="0.5" fill={teal} />
+            <line x1="22" y1="-7" x2="22" y2="-24" stroke={ice} strokeWidth="0.95" />
+            <rect x="20.5" y="-21" width="3" height="8" rx="0.5" fill={ice} filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          </g>
+          {/* Sweeping rising trend arc + crisp arrowhead */}
+          <path
+            d="M -21 12 C -8 10, 4 0, 21 -21"
+            fill="none"
+            stroke={isLight ? "#0f766e" : "#99f6e4"}
+            strokeWidth="1.45"
+            strokeLinecap="round"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          <polyline points="16,-21 21,-21 21,-16" fill="none" stroke={isLight ? "#0f766e" : "#ecfeff"} strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
         </g>
       );
+
+    case "FEATURE_ENGINE":
+      return (
+        <g transform="translate(0, 1)">
+          {/* Outer faint technical calibration arc */}
+          <path d="M -23 -12 A 26 26 0 0 1 12 -24" fill="none" stroke={cyan} strokeWidth="0.9" opacity="0.45" strokeDasharray="3 3" />
+          <path d="M 24 8 A 26 26 0 0 1 -10 24" fill="none" stroke={teal} strokeWidth="0.9" opacity="0.42" strokeDasharray="3 3" />
+          <g className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : undefined) : undefined}>
+            {/* Large central-left machined gear */}
+            <path
+              d={buildGearPath(-8, 1, 16, 12.2, 10, 8)}
+              fill={isLight ? "#cbd5e1" : "url(#nc-gear-steel)"}
+              stroke={ice}
+              strokeWidth="1.15"
+              strokeLinejoin="round"
+              filter={isLight ? undefined : "url(#nc-glow-soft)"}
+            />
+            <circle cx="-8" cy="1" r="7.2" fill={isLight ? "#f1f5f9" : "#071b22"} stroke={cyan} strokeWidth="1.1" />
+            <circle cx="-8" cy="1" r="3.4" fill="none" stroke={ice} strokeWidth="1" opacity="0.78" />
+          </g>
+          {/* Upper-right interlocking gear */}
+          <g>
+            <path
+              d={buildGearPath(12, -10, 11.5, 8.6, 8, 22)}
+              fill={isLight ? "#94a3b8" : "url(#nc-gear-steel)"}
+              stroke={cyan}
+              strokeWidth="1.05"
+              strokeLinejoin="round"
+            />
+            <circle cx="12" cy="-10" r="4.8" fill={isLight ? "#f1f5f9" : "#071b22"} stroke={ice} strokeWidth="0.95" />
+            <circle cx="12" cy="-10" r="1.9" fill={ice} opacity="0.72" />
+          </g>
+          {/* Lower-right small interlocking gear */}
+          <g>
+            <path
+              d={buildGearPath(12, 11, 8.8, 6.4, 7, 14)}
+              fill={isLight ? "#cbd5e1" : "url(#nc-gear-steel)"}
+              stroke={teal}
+              strokeWidth="1"
+              strokeLinejoin="round"
+            />
+            <circle cx="12" cy="11" r="3.2" fill={isLight ? "#f1f5f9" : "#071b22"} stroke={teal} strokeWidth="0.9" />
+          </g>
+        </g>
+      );
+
     case "AI_PRIMARY":
     case "AI_GEMINI":
-      return <path d="M 0 -6.5 C 1 -2, 2 -1, 6.5 0 C 2 1, 1 2, 0 6.5 C -1 2, -2 1, -6.5 0 C -2 -1, -1 -2, 0 -6.5 Z" {...props} />;
+      return (
+        <g data-testid="neural-core-orb">
+          {/* Luminous plasma aura */}
+          <circle r="40" fill="url(#nc-core-halo)" className={animEnabled ? "nc-core-breathe" : undefined} />
+          {/* Tilted swirling cosmic galaxy orbital ellipses */}
+          <g className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}>
+            <ellipse rx="34" ry="11.5" fill="none" stroke={cyan} strokeWidth="2.8" strokeOpacity="0.22" transform="rotate(-24)" />
+            <ellipse rx="34" ry="11.5" fill="none" stroke={ice} strokeWidth="1.45" strokeOpacity="0.9" transform="rotate(-24)" />
+            <ellipse rx="32" ry="11" fill="none" stroke={teal} strokeWidth="2.4" strokeOpacity="0.2" transform="rotate(26)" />
+            <ellipse rx="32" ry="11" fill="none" stroke={cyan} strokeWidth="1.35" strokeOpacity="0.86" transform="rotate(26)" />
+            {/* Sparkling orbital stardust beads */}
+            <circle cx="-26" cy="-12" r="1.9" fill="#ffffff" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+            <circle cx="25" cy="13" r="1.8" fill={ice} filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+            <circle cx="18" cy="-13" r="1.4" fill="#e0f2fe" />
+            <circle cx="-18" cy="12" r="1.3" fill={teal} />
+            <circle cx="3" cy="-17" r="1.2" fill="#ffffff" opacity="0.85" />
+            <circle cx="-5" cy="17" r="1.1" fill={cyan} opacity="0.82" />
+          </g>
+          {/* Translucent glossy central plasma sphere */}
+          <circle r="19" fill="url(#nc-core-orb)" fillOpacity={isLight ? 0.56 : 0.8} stroke={ice} strokeWidth="1.2" strokeOpacity="0.72" />
+          {/* Crisp incandescent 4-point Gemini star core */}
+          <path
+            d="M 0 -10.5 C 1.5 -3, 3 -1.5, 10.5 0 C 3 1.5, 1.5 3, 0 10.5 C -1.5 3, -3 1.5, -10.5 0 C -3 -1.5, -1.5 -3, 0 -10.5 Z"
+            fill="#ffffff"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          <circle r="3.4" fill="#ffffff" />
+        </g>
+      );
+
     case "AI_SECONDARY":
     case "AI_APPLE":
       return (
-        <g {...props}>
-          <circle cx="0" cy="0" r="5" />
-          <circle cx="0" cy="0" r="1.6" fill={color} stroke="none" />
+        <g>
+          <circle r="16" fill="none" stroke={stroke} strokeWidth="1.4" strokeOpacity="0.65" />
+          <circle r="4" fill={stroke} />
         </g>
       );
-    case "AI_CONSENSUS":
+
+    case "FORECAST_VALIDATION":
       return (
-        <g {...props}>
-          <circle cx="-3" cy="0" r="3.4" opacity="0.85" />
-          <circle cx="3" cy="0" r="3.4" opacity="0.85" />
+        <g transform="translate(0, 4)">
+          {/* Soft triangular glow */}
+          {!isLight && <polygon points="0,-27 23,12 -23,12" fill={cyan} opacity="0.16" filter="url(#nc-blur-md)" />}
+          {/* Isometric glowing glass base plate */}
+          <path d="M 0 3 L 23 12 L 0 21 L -23 12 Z" fill={isLight ? "rgba(14,165,233,0.14)" : "rgba(45,212,191,0.16)"} stroke={cyan} strokeWidth="1" strokeOpacity="0.7" />
+          {/* Translucent 3D holographic glass pyramid */}
+          <path d="M 0 -27 L -20 12 L 0 18 Z" fill={isLight ? "rgba(56,189,248,0.22)" : "url(#nc-pyr-left)"} stroke={ice} strokeWidth="1.1" strokeLinejoin="round" />
+          <path d="M 0 -27 L 20 12 L 0 18 Z" fill={isLight ? "rgba(13,148,136,0.16)" : "url(#nc-pyr-right)"} stroke={cyan} strokeWidth="1.1" strokeLinejoin="round" />
+          {/* Faint internal edge ridge */}
+          <line x1="0" y1="-27" x2="0" y2="18" stroke={ice} strokeWidth="0.95" opacity="0.7" />
+          {/* Bright ascending amber-gold forecast line & arrow */}
+          <polyline
+            points="-18,8 -7,-2 1,2 10,-9 21,-20"
+            fill="none"
+            stroke={isLight ? "#d97706" : "#fde68a"}
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          <polyline points="15.5,-20 21,-20 21,-14.5" fill="none" stroke={isLight ? "#d97706" : "#fef08a"} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="-7" cy="-2" r="1.5" fill="#fde68a" />
+          <circle cx="10" cy="-9" r="1.6" fill="#fef08a" />
         </g>
       );
-    case "FORECAST_INTEGRITY":
+
+    case "CALIBRATION":
       return (
-        <g {...props}>
-          <path d="M 0 -6.5 L 5.5 -4 V 0.8 C 5.5 4.2 3.1 6.1 0 7.2 C -3.1 6.1 -5.5 4.2 -5.5 0.8 V -4 Z" />
-          {status === "blocked" || status === "failed" ? (
-            <path d="M -2.2 -1.6 L 2.2 2.6 M 2.2 -1.6 L -2.2 2.6" />
-          ) : (
-            <polyline points="-2.5,0.5 -0.7,2.4 2.8,-1.5" />
+        <g>
+          {/* Warm golden ambient halo */}
+          <circle r="32" fill="url(#nc-cal-halo)" opacity={isLight ? 0.25 : 0.78} />
+          {/* 3 delicate golden-amber atomic/astrolabe orbital ellipses */}
+          <g className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}>
+            <ellipse rx="25" ry="9.5" fill="none" stroke={gold} strokeWidth="1.35" strokeOpacity="0.9" transform="rotate(-28)" />
+            <ellipse rx="25" ry="9.5" fill="none" stroke={amber} strokeWidth="1.25" strokeOpacity="0.82" transform="rotate(30)" />
+            <ellipse rx="24" ry="8.5" fill="none" stroke="#fef08a" strokeWidth="1.05" strokeOpacity="0.68" transform="rotate(90)" />
+            {/* Glowing orbiting electron pearls */}
+            <circle cx="19" cy="-9" r="2.2" fill="#fffbeb" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+            <circle cx="-18" cy="9" r="1.9" fill={gold} />
+            <circle cx="0" cy="-24" r="1.8" fill="#fef3c7" />
+          </g>
+          {/* Outer delicate crosshair ticks */}
+          <g stroke={gold} strokeWidth="0.9" opacity="0.48">
+            <line x1="-29" y1="0" x2="-24" y2="0" />
+            <line x1="24" y1="0" x2="29" y2="0" />
+          </g>
+          {/* Brushed-gold metallic core sphere */}
+          <circle r="7.5" fill="url(#nc-gold-orb)" stroke="#fef08a" strokeWidth="0.8" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <circle cx="-2" cy="-2" r="2.2" fill="#fffdf2" opacity="0.9" />
+        </g>
+      );
+
+    case "STRATEGY_SELECTION":
+      return (
+        <g transform="translate(0, 6)">
+          {/* Soft cool-teal canopy glow */}
+          {!isLight && <ellipse cx="0" cy="-14" rx="26" ry="20" fill={teal} opacity="0.16" filter="url(#nc-blur-md)" />}
+          {/* Symmetrical glowing cyber-tree roots */}
+          <g fill="none" stroke={teal} strokeWidth="1.05" strokeLinecap="round" opacity="0.72">
+            <path d="M -2 12 C -5 15, -10 17, -14 19" />
+            <path d="M 0 12 C 0 16, -2 18, -3 20" />
+            <path d="M 0 12 C 0 16, 2 18, 3 20" />
+            <path d="M 2 12 C 5 15, 10 17, 14 19" />
+          </g>
+          {/* Intertwined luminous tree trunk */}
+          <path d="M 0 13 C -2 6, -1 -2, 0 -8" fill="none" stroke={ice} strokeWidth="2.1" strokeLinecap="round" />
+          <path d="M -2 12 C 1 5, 2 -1, 0 -8" fill="none" stroke={teal} strokeWidth="1.4" strokeLinecap="round" opacity="0.82" />
+          {/* Dense symmetrical curved branches */}
+          <g fill="none" strokeLinecap="round" strokeWidth="1.15">
+            {/* Left canopy */}
+            <path d="M 0 2 C -8 0, -16 -3, -22 -9" stroke={teal} />
+            <path d="M -11 -2 C -15 -7, -19 -11, -24 -17" stroke={cyan} />
+            <path d="M 0 -5 C -8 -8, -14 -14, -18 -23" stroke={ice} />
+            <path d="M -9 -11 C -11 -17, -12 -22, -11 -27" stroke={cyan} />
+            <path d="M 0 -8 C -4 -14, -6 -21, -5 -29" stroke={ice} />
+            <path d="M -13 -1 C -17 1, -22 1, -26 -2" stroke={teal} opacity="0.8" />
+            {/* Right canopy (warm amber accents) */}
+            <path d="M 0 2 C 8 0, 16 -3, 22 -9" stroke={amber} />
+            <path d="M 11 -2 C 15 -7, 19 -11, 24 -17" stroke={gold} />
+            <path d="M 0 -5 C 8 -8, 14 -14, 18 -23" stroke={ice} />
+            <path d="M 9 -11 C 11 -17, 12 -22, 11 -27" stroke={gold} />
+            <path d="M 0 -8 C 4 -14, 6 -21, 5 -29" stroke={ice} />
+            <path d="M 13 -1 C 17 1, 22 1, 26 -2" stroke={amber} opacity="0.8" />
+          </g>
+          {/* Glowing spherical leaf nodes (cyan/white left, warm amber-gold right) */}
+          <circle cx="-26" cy="-2" r="2.1" fill={teal} />
+          <circle cx="-22" cy="-9" r="2.3" fill={cyan} />
+          <circle cx="-24" cy="-17" r="2.2" fill={ice} />
+          <circle cx="-18" cy="-23" r="2.4" fill={ice} filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <circle cx="-11" cy="-27" r="2.2" fill={cyan} />
+          <circle cx="-5" cy="-29" r="2.3" fill="#ffffff" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <circle cx="5" cy="-29" r="2.3" fill="#ffffff" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <circle cx="11" cy="-27" r="2.2" fill={gold} />
+          <circle cx="18" cy="-23" r="2.4" fill="#fde68a" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <circle cx="24" cy="-17" r="2.2" fill={amber} />
+          <circle cx="22" cy="-9" r="2.3" fill={gold} />
+          <circle cx="26" cy="-2" r="2.1" fill={amber} />
+        </g>
+      );
+
+    case "QUANT_ANALYSIS": {
+      const evNeg = evVal != null && evVal < 0;
+      const bars = [
+        { x: -14.5, h: 11, front: teal, side: "#0f766e", top: "#99f6e4" },
+        { x: -8.2, h: 16, front: cyan, side: "#0369a1", top: "#bae6fd" },
+        { x: -1.9, h: 13, front: "#60a5fa", side: "#1d4ed8", top: "#dbeafe" },
+        { x: 4.4, h: 20, front: evNeg ? "#fb923c" : amber, side: "#c2410c", top: "#fed7aa" },
+        { x: 10.7, h: 24, front: evNeg ? coral : "#f59e0b", side: evNeg ? "#9f1239" : "#b45309", top: evNeg ? "#fecaca" : "#fef08a" },
+      ];
+      return (
+        <g transform="translate(0, 5)">
+          {/* Soft ambient cylinder bloom */}
+          {!isLight && <ellipse cx="0" cy="-6" rx="26" ry="20" fill={cyan} opacity="0.16" filter="url(#nc-blur-md)" />}
+          {/* Lower pedestal reflection ring */}
+          <ellipse cx="0" cy="14" rx="22" ry="7.8" fill={isLight ? "rgba(56,189,248,0.12)" : "rgba(6,36,48,0.58)"} stroke={cyan} strokeWidth="1" strokeOpacity="0.6" />
+          {/* Curved translucent cyan glass cylinder body */}
+          <path
+            d="M -21 -18 V 11 A 21 7.8 0 0 0 21 11 V -18"
+            fill={isLight ? "rgba(56,189,248,0.1)" : "url(#nc-glass-cyl)"}
+            stroke={cyan}
+            strokeWidth="1.05"
+            strokeOpacity="0.72"
+          />
+          {/* Subtle grid curves inside drum */}
+          <path d="M -20 -4 A 21 7.5 0 0 0 20 -4" fill="none" stroke={ice} strokeWidth="0.6" opacity="0.28" strokeDasharray="2 2" />
+          {/* Vertical 3D histogram bars (teal/blue left -> amber/coral right) */}
+          {bars.map((b, i) => {
+            const topY = 12 - b.h;
+            return (
+              <g key={i}>
+                <rect x={b.x} y={topY} width="4" height={b.h} fill={b.front} fillOpacity="0.94" />
+                <path d={`M ${b.x + 4} ${topY} L ${b.x + 5.4} ${topY - 1.2} V ${10.8} L ${b.x + 4} 12 Z`} fill={b.side} fillOpacity="0.88" />
+                <path d={`M ${b.x} ${topY} L ${b.x + 1.4} ${topY - 1.2} H ${b.x + 5.4} L ${b.x + 4} ${topY} Z`} fill={b.top} filter={!isLight && i >= 3 ? "url(#nc-glow-soft)" : undefined} />
+              </g>
+            );
+          })}
+          {/* Specular glass streak */}
+          {!isLight && (
+            <path d="M -15 -14 V 7" stroke="rgba(255,255,255,0.26)" strokeWidth="2.4" strokeLinecap="round" />
+          )}
+          {/* Cylinder top glowing rim */}
+          <ellipse cx="0" cy="-18" rx="21" ry="7.8" fill={isLight ? "rgba(56,189,248,0.08)" : "rgba(165,243,252,0.1)"} stroke={ice} strokeWidth="1.2" strokeOpacity="0.82" />
+        </g>
+      );
+    }
+
+    case "FORECAST_INTEGRITY": {
+      const bad = status === "blocked" || status === "failed";
+      const shCol = bad ? coral : cyan;
+      const shRim = bad ? "#fecaca" : ice;
+      return (
+        <g transform="translate(0, 1)">
+          {/* Soft electric halo */}
+          {!isLight && <circle r="28" fill={shCol} opacity="0.22" filter="url(#nc-blur-md)" />}
+          {/* Faceted geodesic wireframe polyhedron web enclosing the shield */}
+          <g fill="none" stroke={shCol} strokeWidth="0.85" strokeOpacity="0.62" strokeLinejoin="round">
+            <polygon points="0,-29 21,-17 26,3 12,23 -12,23 -26,3 -21,-17" />
+            <polygon points="0,-24 18,-10 14,15 -14,15 -18,-10" opacity="0.55" />
+            <path d="M 0 -29 L 0 -24 M 21 -17 L 18 -10 M 26 3 L 14 15 M 12 23 L 14 15 M -12 23 L -14 15 M -26 3 L -14 15 M -21 -17 L -18 -10" />
+            <path d="M -21 -17 L 0 -24 L 21 -17 M -26 3 L -18 -10 M 26 3 L 18 -10 M -12 23 L 0 18 L 12 23" opacity="0.48" />
+          </g>
+          {/* Central 3D sculpted brushed-steel & glowing cyan security shield */}
+          <path
+            d="M 0 -17 L 13.5 -11.5 V -1 C 13.5 7 7 12.5 0 15.5 C -7 12.5 -13.5 7 -13.5 -1 V -11.5 Z"
+            fill={bad ? "rgba(244,63,94,0.34)" : isLight ? "#dbeafe" : "url(#nc-shield-steel)"}
+            stroke={shRim}
+            strokeWidth="1.65"
+            strokeLinejoin="round"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          {/* Split two-tone 3D steel bevel ridge */}
+          <path
+            d="M 0 -14.5 L 10.5 -10 V -1.2 C 10.5 5 5.4 9.5 0 12.2 Z"
+            fill={bad ? "rgba(190,18,60,0.3)" : "rgba(6,38,52,0.42)"}
+            pointerEvents="none"
+          />
+          {!isLight && (
+            <path d="M -10.5 -9.5 L 0 -14 L 0 12 C -5.4 9.5 -10.5 5 -10.5 -1.2 Z" fill="rgba(224,247,255,0.22)" pointerEvents="none" />
+          )}
+          {bad && (
+            <path d="M -4.2 -6 L 4.2 2.4 M 4.2 -6 L -4.2 2.4" stroke="#fee2e2" strokeWidth="2.1" strokeLinecap="round" />
           )}
         </g>
       );
-    case "QUANT_ANALYSIS":
+    }
+
+    case "RISK_AUTHORIZATION": {
+      const blocked = status === "blocked" || status === "failed" || status === "rejected";
+      const ok = status === "authorized" || status === "completed";
+      const rc = isOff ? "var(--faint)" : ok ? teal : coral;
       return (
-        <g {...props}>
-          <line x1="-5.5" y1="5" x2="5.5" y2="5" />
-          <rect x="-4.5" y="0.5" width="2.2" height="4.5" rx="0.5" />
-          <rect x="-1.1" y="-3" width="2.2" height="8" rx="0.5" />
-          <rect x="2.3" y="-5.5" width="2.2" height="10.5" rx="0.5" />
+        <g transform="translate(0, 3)">
+          {/* Dramatic neon containment glow */}
+          <circle cx="0" cy="-2" r="34" fill={blocked ? "url(#nc-risk-halo)" : rc} opacity={isLight ? 0.14 : blocked ? 0.85 : 0.25} />
+          {/* Stacked neon glowing base laser rings */}
+          <ellipse cx="0" cy="14" rx="26" ry="8.8" fill={isLight ? "rgba(220,38,38,0.08)" : "rgba(46,10,14,0.62)"} stroke={rc} strokeWidth="1.5" strokeOpacity="0.92" />
+          <ellipse cx="0" cy="11" rx="22" ry="7.2" fill="none" stroke={rc} strokeWidth="1.15" strokeOpacity="0.72" />
+          {/* Curved translucent vertical glass containment cylinder */}
+          <path
+            d="M -22 -18 V 11 A 22 7.2 0 0 0 22 11 V -18"
+            fill={ok ? "rgba(45,212,191,0.16)" : "rgba(249,112,102,0.16)"}
+            stroke={rc}
+            strokeWidth="1.1"
+            strokeOpacity="0.78"
+          />
+          {/* Subtle top specular cylinder laser ring */}
+          <ellipse cx="0" cy="-18" rx="22" ry="7.2" fill={ok ? "rgba(45,212,191,0.08)" : "rgba(249,112,102,0.1)"} stroke={ok ? "#99f6e4" : "#fecaca"} strokeWidth="1.4" strokeOpacity="0.9" />
+          {/* Floating neon sparks inside containment cylinder */}
+          <circle cx="-13" cy="-5" r="1.2" fill={ok ? "#a7f3d0" : "#fecaca"} opacity="0.85" />
+          <circle cx="14" cy="2" r="1.1" fill={ok ? "#a7f3d0" : "#fecaca"} opacity="0.8" />
+          {/* Solid bright glowing padlock suspended inside */}
+          <rect x="-8.5" y="-5" width="17" height="13.5" rx="2.6" fill={ok ? "#a7f3d0" : "#ffebe8"} stroke={rc} strokeWidth="1" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          <path
+            d={ok ? "M -5.2 -5 V -11.5 A 5.2 5.2 0 0 1 5.2 -11.5" : "M -5.2 -5 V -11 A 5.2 5.2 0 0 1 5.2 -11 V -5"}
+            fill="none"
+            stroke={ok ? "#a7f3d0" : "#ffebe8"}
+            strokeWidth="2.8"
+            strokeLinecap="round"
+          />
+          <circle cx="0" cy="0.5" r="1.9" fill={ok ? "#064e3b" : "#7f1d1d"} />
+          <rect x="-0.9" y="1" width="1.8" height="4" rx="0.6" fill={ok ? "#064e3b" : "#7f1d1d"} />
         </g>
       );
-    case "STRATEGY_SELECTION":
+    }
+
+    case "FINAL_DECISION": {
+      const dir = (finalDir || "").toUpperCase();
+      const rc = isOff
+        ? "var(--faint)"
+        : dir === "BUY" || dir === "LONG"
+          ? teal
+          : dir === "SELL" || dir === "SHORT"
+            ? coral
+            : "#f06a5b";
       return (
-        <g {...props}>
-          <circle cx="0" cy="-4.5" r="2" />
-          <circle cx="-4.2" cy="3.8" r="2" />
-          <circle cx="4.2" cy="3.8" r="2" />
-          <path d="M 0 -2.5 L -3.2 2.2 M 0 -2.5 L 3.2 2.2" />
+        <g transform="translate(0, 1)">
+          {/* Soft radial target glow */}
+          {!isLight && <circle r="28" fill={rc} opacity="0.22" filter="url(#nc-blur-md)" />}
+          {/* Notched outer segmented targeting arcs */}
+          <g fill="none" stroke={rc} strokeWidth="2.1" strokeLinecap="round">
+            <path d="M -20 -6 A 21 21 0 0 1 -6 -20" />
+            <path d="M 6 -20 A 21 21 0 0 1 20 -6" />
+            <path d="M 20 6 A 21 21 0 0 1 6 20" />
+            <path d="M -6 20 A 21 21 0 0 1 -20 6" />
+          </g>
+          {/* Inner precision ring */}
+          <circle r="13.5" fill={isLight ? "rgba(241,245,249,0.7)" : "rgba(28,12,14,0.68)"} stroke={rc} strokeWidth="1.45" />
+          {/* 4 bold cardinal crosshair spikes */}
+          <g stroke={isLight ? rc : "#ffd8d2"} strokeWidth="2.1" strokeLinecap="round" filter={isLight ? undefined : "url(#nc-glow-soft)"}>
+            <line x1="-26" y1="0" x2="-15" y2="0" />
+            <line x1="15" y1="0" x2="26" y2="0" />
+            <line x1="0" y1="-26" x2="0" y2="-15" />
+            <line x1="0" y1="15" x2="0" y2="26" />
+          </g>
+          {/* Crisp center icon: X for FLAT/HOLD/SELL, chevron/check for BUY/LONG */}
+          {dir === "BUY" || dir === "LONG" ? (
+            <polyline points="-5.5,0 -1.5,4.2 6,-4.5" fill="none" stroke={isLight ? rc : "#ecfeff"} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          ) : (
+            <path d="M -5 -5 L 5 5 M 5 -5 L -5 5" stroke={isLight ? rc : "#ffebe8"} strokeWidth="2.4" strokeLinecap="round" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+          )}
         </g>
       );
-    case "RISK_AUTHORIZATION":
+    }
+
+    case "EXECUTION": {
+      const activeExec = status === "completed" || status === "authorized" || status === "processing";
+      const headCol = activeExec ? teal : ice;
       return (
-        <g {...props}>
-          <rect x="-4.8" y="-1" width="9.6" height="6.8" rx="1.6" />
-          <path d="M -2.6 -1 V -3.4 A 2.6 2.6 0 0 1 2.6 -3.4 V -1" />
+        <g transform="translate(0, 1)">
+          {/* Speed glow trail */}
+          {!isLight && <ellipse cx="4" cy="0" rx="28" ry="12" fill={headCol} opacity="0.22" filter="url(#nc-blur-md)" />}
+          {/* Sweeping luminous velocity speed ribbons trailing behind arrow */}
+          <g fill="none" strokeLinecap="round">
+            <path d="M -28 -6 C -14 -4, -4 -2, 8 -2" stroke="url(#nc-exec-trail)" strokeWidth="1.2" opacity="0.72" />
+            <path d="M -30 0 H 12" stroke="url(#nc-exec-trail)" strokeWidth="2.8" filter={isLight ? undefined : "url(#nc-glow-soft)"} />
+            <path d="M -28 6 C -14 4, -4 2, 8 2" stroke="url(#nc-exec-trail)" strokeWidth="1.2" opacity="0.72" />
+            <path d="M -22 -10 C -8 -6, 2 -3, 12 -3" stroke={cyan} strokeWidth="0.9" opacity="0.48" />
+            <path d="M -22 10 C -8 6, 2 3, 12 3" stroke={cyan} strokeWidth="0.9" opacity="0.48" />
+          </g>
+          {/* Faceted crystalline velocity arrowhead */}
+          <path
+            d="M 27 0 L 4 -12 L 10 0 L 4 12 Z"
+            fill={isLight ? "#0d9488" : "url(#nc-crystal-fill)"}
+            stroke={isLight ? "#0f766e" : "#ecfeff"}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+            filter={isLight ? undefined : "url(#nc-glow-soft)"}
+          />
+          <line x1="10" y1="0" x2="27" y2="0" stroke="#ffffff" strokeWidth="1.3" opacity="0.9" />
+          {/* Tiny velocity sparks */}
+          <circle cx="-12" cy="-5" r="1" fill="#fde68a" opacity="0.85" />
+          <circle cx="-6" cy="5.5" r="0.9" fill={ice} opacity="0.8" />
         </g>
       );
-    case "FINAL_DECISION":
-      if (status === "authorized") return <polyline points="-6,0.5 -1.8,4.8 6.5,-4.2" {...props} strokeWidth={2} />;
-      if (status === "rejected" || status === "blocked" || status === "failed") {
-        return <path d="M -4.8 -4.8 L 4.8 4.8 M 4.8 -4.8 L -4.8 4.8" {...props} strokeWidth={1.9} />;
-      }
-      return <polygon points="-2.5,-5.5 5.5,0 -2.5,5.5" fill={color} opacity="0.85" />;
-    case "EXECUTION":
-      return (
-        <g {...props}>
-          <path d="M -5.5 0 L 4.8 0" />
-          <polyline points="1,-4.2 5.4,0 1,4.2" />
-        </g>
-      );
+    }
+
     default:
-      return <circle r="3" fill={color} />;
+      return <circle r="5" fill={stroke} />;
   }
 }
 
@@ -592,6 +1101,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
         AI_GEMINI: aiPrimary,
         AI_APPLE: aiSecondary,
         AI_CONSENSUS: resolveStageStatus("AI_CONSENSUS", activeSummary, providers, askingThis),
+        FORECAST_VALIDATION: resolveStageStatus("FORECAST_VALIDATION", activeSummary, providers, askingThis),
+        CALIBRATION: resolveStageStatus("CALIBRATION", activeSummary, providers, askingThis),
         FORECAST_INTEGRITY: resolveStageStatus("FORECAST_INTEGRITY", activeSummary, providers, askingThis),
         QUANT_ANALYSIS: resolveStageStatus("QUANT_ANALYSIS", activeSummary, providers, askingThis),
         STRATEGY_SELECTION: resolveStageStatus("STRATEGY_SELECTION", activeSummary, providers, askingThis),
@@ -604,9 +1115,6 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
   );
 
   const anyProcessing = Object.values(nodeStatuses).some((st) => st === "processing");
-  const isSingleBypass =
-    nodeStatuses.AI_CONSENSUS === "not_executed" &&
-    (nodeStatuses.AI_GEMINI === "completed" || nodeStatuses.AI_APPLE === "completed");
 
   const inspectedStage = selectedStage;
   const inspectedEvent: NeuralCoreEvent | null = inspectedStage ? getStageEvent(activeSummary, inspectedStage) || null : null;
@@ -628,6 +1136,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     if (isPrimaryAiStage(stage)) {
       const p1 = providers?.primary;
       const rh = p1 ? p1.runtimeHealth : providers?.gemini?.runtimeHealth;
+      if (st === "failed") return "Failed";
       if (st === "unavailable") return compactHealthLabel(rh);
       if (st === "processing") return (liveElapsed || "Running");
       if (ev?.direction) return (ev.direction + " " + (ev.confidence != null ? Math.round(ev.confidence * 100) + "%" : "")).trim();
@@ -635,7 +1144,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       return compactHealthLabel(rh);
     }
     if (isSecondaryAiStage(stage)) {
-      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Unused";
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Disabled";
       const sec = providers?.secondary;
       const rh = sec ? sec.runtimeHealth : providers?.apple?.runtimeHealth;
       if (st === "unavailable") return compactHealthLabel(rh);
@@ -645,8 +1154,18 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       return compactHealthLabel(rh);
     }
     if (stage === "AI_CONSENSUS") {
-      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Bypass";
+      if (providers?.operatingMode === "SINGLE_PROVIDER" || providers?.consensusEnabled === false) return "Disabled";
       return st === "not_executed" ? "Bypass" : stageStatusDisplay(st);
+    }
+    if (stage === "FORECAST_VALIDATION") {
+      if (st === "failed") return "Invalid";
+      if (ev?.integrityState) return ev.integrityState;
+      return stageStatusDisplay(st);
+    }
+    if (stage === "CALIBRATION") {
+      if (ev?.metadata?.calibrated === true) return "Calibrated";
+      if (ev?.metadata?.calibrated === false) return "Uncalib.";
+      return stageStatusDisplay(st);
     }
     if (stage === "FORECAST_INTEGRITY") return ev?.integrityState || stageStatusDisplay(st);
     if (stage === "QUANT_ANALYSIS") return ev?.expectedValue != null ? (ev.expectedValue >= 0 ? "+" : "") + ev.expectedValue.toFixed(2) + "R" : stageStatusDisplay(st);
@@ -654,7 +1173,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
       const statusTxt = ev?.metadata?.selection_status ? String(ev.metadata.selection_status) : null;
       const elig = ev?.metadata?.eligible_count;
       const regN = ev?.metadata?.registered_count;
-      if (statusTxt === "SELECTED" && elig != null && regN != null) return `${elig}/${regN} elig`;
+      if (statusTxt === "SELECTED" && elig != null && regN != null) return `${elig}/${regN} elig.`;
       if (statusTxt === "NO_ELIGIBLE_STRATEGY") return "None";
       if (statusTxt === "NO_COMPETITIVE_EDGE") return "No edge";
       return stageStatusDisplay(st);
@@ -1020,20 +1539,22 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
               </>
             )
           ) : (
-            <span className="nc-head-status nc-hide-md">
-              <span className={engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}>{engineStatusLabel}</span>
-              {modeShort && (
-                <>
-                  <span className="nc-sep" aria-hidden="true">·</span>
-                  <span className="muted">{modeShort}</span>
-                </>
-              )}
-              {selectedDecisionId && activeSummary && (
-                <>
-                  <span className="nc-sep" aria-hidden="true">·</span>
-                  <span className="nc-txt-teal">Locked #{activeSummary.decisionId.slice(-6)}</span>
-                </>
-              )}
+            <span className="nc-head-mid-armor nc-hide-md">
+              <span className="nc-head-status">
+                <span className={engineStatusLabel === "Active" ? "nc-txt-teal" : "dn"}>{engineStatusLabel}</span>
+                {modeShort && (
+                  <>
+                    <span className="nc-sep" aria-hidden="true">·</span>
+                    <span className="muted">{modeShort}</span>
+                  </>
+                )}
+                {selectedDecisionId && activeSummary && (
+                  <>
+                    <span className="nc-sep" aria-hidden="true">·</span>
+                    <span className="nc-txt-teal">Locked #{activeSummary.decisionId.slice(-6)}</span>
+                  </>
+                )}
+              </span>
             </span>
           )}
         </div>
@@ -1049,7 +1570,9 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 aria-label={motionOn ? "Pause pipeline motion" : "Resume pipeline motion"}
                 data-tip={motionOn ? "Pause animations" : "Resume animations"}
               >
-                {motionOn ? <Pause size={11} aria-hidden="true" /> : <Play size={11} aria-hidden="true" />}
+                <span className="nc-bars-ic" aria-hidden="true">
+                  <i /><i /><i />
+                </span>
                 <span className="nc-hide-md">Motion</span>
               </button>
               <button
@@ -1059,7 +1582,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                 onClick={() => ask(false)}
                 data-tip="Run forecast pipeline"
               >
-                {askingThis ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Zap size={11} aria-hidden="true" />}
+                {askingThis ? <Loader2 size={11} className="spin" aria-hidden="true" /> : <Zap size={11} fill="currentColor" aria-hidden="true" />}
                 <span>{askingThis ? "Running" : "Run"}</span>
               </button>
               <button
@@ -1099,148 +1622,227 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
             {/* Left Bay: Grouped 11-Node Pipeline + Unified Telemetry Line */}
             <div className="nc-canvas-bay" role="region" aria-label="Signal processing pipeline">
               <div className="nc-canvas-inner">
-                <svg
-                  className={"nc-svg" + (animEnabled ? " nc-anim" : "")}
-                  viewBox={"0 0 " + SVG_W + " " + SVG_H}
-                  preserveAspectRatio="xMidYMid meet"
-                  role="img"
-                  aria-label="Neural pipeline visualization"
-                >
+                <div className="nc-stage-viewport">
+                  <svg
+                    className={"nc-svg" + (animEnabled ? " nc-anim" : "")}
+                    viewBox={"0 0 " + SVG_W + " " + SVG_H}
+                    preserveAspectRatio="xMidYMid meet"
+                    role="img"
+                    aria-label="Neural pipeline visualization"
+                  >
                   <defs>
+                    {/* Atmospheric node & neuron radial blooms */}
                     <radialGradient id="nc-core-halo" cx="50%" cy="50%" r="50%">
-                      <stop offset="0%" stopColor={coreColor} stopOpacity="0.4" />
-                      <stop offset="50%" stopColor={coreColor} stopOpacity="0.12" />
-                      <stop offset="100%" stopColor="var(--bg)" stopOpacity="0" />
+                      <stop offset="0%" stopColor={isLight ? "#0284c7" : "#ecfeff"} stopOpacity={isLight ? "0.42" : "0.85"} />
+                      <stop offset="32%" stopColor={isLight ? "#0ea5e9" : "#22d3ee"} stopOpacity={isLight ? "0.24" : "0.48"} />
+                      <stop offset="68%" stopColor={isLight ? "#0d9488" : "#0284c7"} stopOpacity="0.14" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-core-flare" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#a5f3fc" stopOpacity="0.75" />
+                      <stop offset="55%" stopColor="#22d3ee" stopOpacity="0.22" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
                     </radialGradient>
                     <radialGradient id="nc-core-orb" cx="38%" cy="34%" r="68%">
-                      <stop offset="0%" stopColor={isCrimson ? "#ebfbff" : "#f0fdfa"} stopOpacity="0.98" />
-                      <stop offset="44%" stopColor={coreColor} stopOpacity="0.86" />
-                      <stop offset="100%" stopColor={coreColor} stopOpacity="0.32" />
+                      <stop offset="0%" stopColor="#ffffff" stopOpacity="0.96" />
+                      <stop offset="40%" stopColor={isCrimson ? "#67e8f9" : "#5eead4"} stopOpacity="0.78" />
+                      <stop offset="100%" stopColor={coreColor} stopOpacity="0.2" />
                     </radialGradient>
-                    <filter id="nc-glow-soft" x="-45%" y="-45%" width="190%" height="190%">
-                      <feGaussianBlur stdDeviation="2.2" result="blur" />
+                    <radialGradient id="nc-soma-cyan" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#67e8f9" stopOpacity="0.52" />
+                      <stop offset="45%" stopColor="#0ea5e9" stopOpacity="0.18" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-soma-amber" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#fbbf24" stopOpacity="0.48" />
+                      <stop offset="48%" stopColor="#ea580c" stopOpacity="0.18" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-cal-halo" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#fde68a" stopOpacity="0.5" />
+                      <stop offset="48%" stopColor="#f59e0b" stopOpacity="0.18" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-risk-halo" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#fb7185" stopOpacity="0.54" />
+                      <stop offset="50%" stopColor="#f43f5e" stopOpacity="0.18" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+
+                    {/* 3D isometric machined metallic & holographic glass fills */}
+                    <linearGradient id="nc-iso-top" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#2c5864" stopOpacity="0.98" />
+                      <stop offset="48%" stopColor="#12313b" stopOpacity="0.97" />
+                      <stop offset="100%" stopColor="#071920" stopOpacity="0.98" />
+                    </linearGradient>
+                    <linearGradient id="nc-iso-left" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#204a56" stopOpacity="0.98" />
+                      <stop offset="100%" stopColor="#0b222a" stopOpacity="0.98" />
+                    </linearGradient>
+                    <linearGradient id="nc-iso-right" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#102b34" stopOpacity="0.98" />
+                      <stop offset="100%" stopColor="#041217" stopOpacity="0.98" />
+                    </linearGradient>
+                    <linearGradient id="nc-glass-cyl" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0%" stopColor="#2dd4bf" stopOpacity="0.28" />
+                      <stop offset="28%" stopColor="#0e7490" stopOpacity="0.06" />
+                      <stop offset="66%" stopColor="#38bdf8" stopOpacity="0.14" />
+                      <stop offset="100%" stopColor="#a5f3fc" stopOpacity="0.32" />
+                    </linearGradient>
+                    <linearGradient id="nc-art-spark-fill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={isLight ? "#0d9488" : "#2dd4bf"} stopOpacity="0.45" />
+                      <stop offset="100%" stopColor={isLight ? "#0d9488" : "#2dd4bf"} stopOpacity="0.04" />
+                    </linearGradient>
+
+                    {/* Chromatic bio-neural axon transition gradients */}
+                    <linearGradient id="nc-edge-teal-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                      <stop offset="100%" stopColor={isLight ? "#0284c7" : "#38bdf8"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-cyan-ice" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0284c7" : "#38bdf8"} />
+                      <stop offset="100%" stopColor={isLight ? "#0ea5e9" : "#a5f3fc"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-ice-teal" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0ea5e9" : "#a5f3fc"} />
+                      <stop offset="100%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-teal-amber" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                      <stop offset="100%" stopColor={isLight ? "#d97706" : "#fbbf24"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-amber-teal" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#d97706" : "#fbbf24"} />
+                      <stop offset="100%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-cyan-teal" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0284c7" : "#38bdf8"} />
+                      <stop offset="100%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-teal-coral" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#0d7a72" : "#2dd4bf"} />
+                      <stop offset="100%" stopColor={isLight ? "#dc2626" : "#f97066"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-coral-amber" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#dc2626" : "#f97066"} />
+                      <stop offset="100%" stopColor={isLight ? "#d97706" : "#fb923c"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-amber-slate" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#d97706" : "#fb923c"} />
+                      <stop offset="100%" stopColor={isLight ? "#64748b" : "#94a3b8"} />
+                    </linearGradient>
+                    <linearGradient id="nc-edge-slate-amber" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor={isLight ? "#64748b" : "#94a3b8"} />
+                      <stop offset="100%" stopColor={isLight ? "#d97706" : "#f59e0b"} />
+                    </linearGradient>
+
+                    {/* Crisp glow & atmospheric blur filters */}
+                    <filter id="nc-glow-soft" x="-50%" y="-50%" width="200%" height="200%">
+                      <feGaussianBlur stdDeviation="2.1" result="blur" />
                       <feMerge>
                         <feMergeNode in="blur" />
                         <feMergeNode in="SourceGraphic" />
                       </feMerge>
                     </filter>
-                    <filter id="nc-glow-core" x="-90%" y="-90%" width="280%" height="280%">
-                      <feGaussianBlur stdDeviation="3.8" result="blur" />
-                      <feMerge>
-                        <feMergeNode in="blur" />
-                        <feMergeNode in="SourceGraphic" />
-                      </feMerge>
+                    <filter id="nc-blur-md" x="-60%" y="-60%" width="220%" height="220%">
+                      <feGaussianBlur stdDeviation="4.2" />
                     </filter>
+                    {/* New sculpted visor, crystal, pyramid, gear & gold orb gradients */}
+                    <radialGradient id="nc-glow-cyan-soft" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#67e8f9" stopOpacity="0.42" />
+                      <stop offset="55%" stopColor="#0891b2" stopOpacity="0.14" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <radialGradient id="nc-glow-teal-soft" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stopColor="#2dd4bf" stopOpacity="0.38" />
+                      <stop offset="55%" stopColor="#0f766e" stopOpacity="0.12" />
+                      <stop offset="100%" stopColor="transparent" stopOpacity="0" />
+                    </radialGradient>
+                    <linearGradient id="nc-visor-edge" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#9edbe3" stopOpacity="0.88" />
+                      <stop offset="50%" stopColor="#4c8c96" stopOpacity="0.46" />
+                      <stop offset="100%" stopColor="#9edbe3" stopOpacity="0.84" />
+                    </linearGradient>
+                    <linearGradient id="nc-crystal-fill" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#e0f7ff" stopOpacity="0.62" />
+                      <stop offset="50%" stopColor="#38bdf8" stopOpacity="0.28" />
+                      <stop offset="100%" stopColor="#0d9488" stopOpacity="0.34" />
+                    </linearGradient>
+                    <linearGradient id="nc-gear-steel" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#527e8a" stopOpacity="0.96" />
+                      <stop offset="50%" stopColor="#254854" stopOpacity="0.96" />
+                      <stop offset="100%" stopColor="#10252c" stopOpacity="0.98" />
+                    </linearGradient>
+                    <linearGradient id="nc-pyr-left" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#bff6ff" stopOpacity="0.56" />
+                      <stop offset="100%" stopColor="#0e7490" stopOpacity="0.24" />
+                    </linearGradient>
+                    <linearGradient id="nc-pyr-right" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.28" />
+                      <stop offset="100%" stopColor="#063140" stopOpacity="0.46" />
+                    </linearGradient>
+                    <radialGradient id="nc-gold-orb" cx="35%" cy="32%" r="70%">
+                      <stop offset="0%" stopColor="#fffdf2" />
+                      <stop offset="48%" stopColor="#fbbf24" />
+                      <stop offset="100%" stopColor="#92400e" />
+                    </radialGradient>
+                    <linearGradient id="nc-shield-steel" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#e0f2fe" stopOpacity="0.92" />
+                      <stop offset="48%" stopColor="#38bdf8" stopOpacity="0.52" />
+                      <stop offset="100%" stopColor="#0c4a6e" stopOpacity="0.82" />
+                    </linearGradient>
+                    <linearGradient id="nc-exec-trail" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.1" />
+                      <stop offset="45%" stopColor="#fde68a" stopOpacity="0.85" />
+                      <stop offset="100%" stopColor="#a5f3fc" stopOpacity="0.98" />
+                    </linearGradient>
                   </defs>
 
-                  {/* Phase group headers & subtle structural dividers */}
-                  {PHASE_GROUPS.map((g) => (
-                    <text
-                      key={g.label}
-                      x={g.x}
-                      y={12}
-                      textAnchor="middle"
-                      fill="var(--muted)"
-                      opacity="0.62"
-                      fontSize="8.2"
-                      fontWeight="600"
-                      letterSpacing="0.14em"
-                      fontFamily="var(--sans)"
-                    >
-                      {g.label}
-                    </text>
-                  ))}
-                  {PHASE_DIVIDERS.map((dx) => (
-                    <line
-                      key={dx}
-                      x1={dx}
-                      y1={18}
-                      x2={dx}
-                      y2={128}
-                      stroke={isLight ? "rgba(13,84,88,0.12)" : isCrimson ? "rgba(34,211,238,0.16)" : "rgba(45,212,191,0.1)"}
-                      strokeWidth="0.9"
-                      strokeDasharray="2 5"
-                    />
-                  ))}
+                  {/* Sweeping Curved Metallic Visor Viewport Bezel */}
+                  <CurvedVisorFrame isLight={isLight} isCrimson={isCrimson} coreBlocked={coreBlocked} finalDir={finalDir} />
 
-                  {/* Central Neural Core Orb */}
-                  <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} data-testid="neural-core-orb" aria-hidden="true">
-                    <circle r="42" fill="url(#nc-core-halo)" className={animEnabled ? "nc-core-halo-pulse" : undefined} />
-                    <circle
-                      r="29"
-                      fill="none"
-                      stroke={coreColor}
-                      strokeOpacity="0.34"
-                      strokeWidth="0.9"
-                      strokeDasharray="2 6"
-                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-fast" : "nc-ring-spin") : undefined}
-                    />
-                    <circle
-                      r="21"
-                      fill="none"
-                      stroke={coreColor}
-                      strokeOpacity="0.28"
-                      strokeWidth="0.8"
-                      strokeDasharray="10 14"
-                      className={animEnabled ? (anyProcessing ? "nc-ring-spin-rev-fast" : "nc-ring-spin-rev") : undefined}
-                    />
-                    <g className={animEnabled ? (anyProcessing ? "nc-neuron-ring nc-neuron-fast" : "nc-neuron-ring") : undefined}>
-                      {Array.from({ length: 6 }).map((_, i) => {
-                        const a = (i / 6) * Math.PI * 2;
-                        return (
-                          <circle
-                            key={i}
-                            cx={Math.cos(a) * 30}
-                            cy={Math.sin(a) * 24}
-                            r={i % 2 === 0 ? 1.7 : 1.2}
-                            fill={coreColor}
-                            opacity={i % 2 === 0 ? 0.8 : 0.45}
-                          />
-                        );
-                      })}
-                    </g>
-                  </g>
-
-                  {/* Single-provider bypass path */}
-                  {isSingleBypass && (() => {
-                    const bypassPath =
-                      nodeStatuses.AI_GEMINI === "completed"
-                        ? "M 314 32 C 408 14, 496 20, 549 56"
-                        : "M 314 100 C 408 128, 496 122, 549 76";
-                    const bypassBlocked =
-                      nodeStatuses.FORECAST_INTEGRITY === "blocked" || nodeStatuses.FORECAST_INTEGRITY === "failed";
-                    const bypassPulse = nodeStatuses.FORECAST_INTEGRITY === "processing";
-                    const bypassStroke = bypassBlocked
-                      ? (isLight ? "rgba(201,42,42,0.78)" : isCrimson ? "rgba(251,113,133,0.85)" : "rgba(244,107,101,0.72)")
-                      : bypassPulse
-                        ? (isLight ? "rgba(3,105,161,0.92)" : isCrimson ? "rgba(103,232,249,0.94)" : "rgba(56,189,248,0.92)")
-                        : (isLight ? "rgba(13,122,114,0.76)" : isCrimson ? "rgba(34,211,238,0.84)" : "rgba(45,212,191,0.72)");
+                  {/* 4 Crisp Phase Bracket Headers */}
+                  {PHASE_GROUPS.map((g) => {
+                    const labelPad = g.label.length * 3.8 + 11;
+                    const leftEnd = Math.max(g.x1, g.cx - labelPad);
+                    const rightStart = Math.min(g.x2, g.cx + labelPad);
+                    const bracketStroke = isLight ? "rgba(13,84,88,0.28)" : "rgba(148,210,218,0.34)";
                     return (
-                      <g>
-                        <path
-                          d={bypassPath}
-                          fill="none"
-                          stroke={bypassStroke}
-                          strokeWidth={bypassPulse ? 2 : 1.55}
-                          strokeDasharray={animEnabled && !bypassBlocked ? "6 5" : undefined}
-                          className={animEnabled && !bypassBlocked ? (bypassPulse ? "nc-edge-flow-fast" : "nc-edge-flow") : undefined}
-                          data-edge="single-bypass"
-                          data-edge-state={bypassBlocked ? "blocked" : bypassPulse ? "pulse" : "active"}
-                        />
-                        {animEnabled && !bypassBlocked && (
-                          <circle
-                            r={bypassPulse ? 2.8 : 2.3}
-                            fill={bypassPulse ? (isLight ? "#0284c7" : isCrimson ? "#a5f3fc" : "#7dd3fc") : (isLight ? "#0d7a72" : isCrimson ? "#67e8f9" : "#5eead4")}
-                            filter={isLight ? undefined : "url(#nc-glow-soft)"}
-                          >
-                            <animateMotion dur={bypassPulse ? "1.15s" : "2.6s"} repeatCount="indefinite" path={bypassPath} />
-                          </circle>
+                      <g key={g.label} aria-hidden="true">
+                        {leftEnd > g.x1 + 4 && (
+                          <path
+                            d={`M ${g.x1} 23 V 16 H ${leftEnd}`}
+                            fill="none"
+                            stroke={bracketStroke}
+                            strokeWidth="0.95"
+                          />
                         )}
+                        {g.x2 > rightStart + 4 && (
+                          <path
+                            d={`M ${rightStart} 16 H ${g.x2} V 23`}
+                            fill="none"
+                            stroke={bracketStroke}
+                            strokeWidth="0.95"
+                          />
+                        )}
+                        <text
+                          x={g.cx}
+                          y={19.5}
+                          textAnchor="middle"
+                          fill="var(--muted)"
+                          opacity="0.92"
+                          fontSize="8.8"
+                          fontWeight="600"
+                          letterSpacing="0.18em"
+                          fontFamily="var(--sans)"
+                        >
+                          {g.label}
+                        </text>
                       </g>
                     );
-                  })()}
+                  })}
 
-                  {/* Synaptic conduits */}
+                  {/* Multi-Strand Braided Chromatic Bio-Neural Axon Fibers */}
                   {EDGES.map((edge, idx) => {
                     const state = deriveEdgeActive(activeSummary, edge.from, edge.to);
                     const fromSt = nodeStatuses[edge.from];
@@ -1254,29 +1856,34 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       toSt === "not_executed";
                     const isMarketFeed = edge.id === "md-fe";
                     const liveFeed = isMarketFeed && socketConnected && !isFeedStale;
-                    const stroke = blocked
-                      ? (isLight ? "rgba(201,42,42,0.78)" : isCrimson ? "rgba(251,113,133,0.85)" : "rgba(244,107,101,0.72)")
-                      : state === "active"
-                        ? (isLight ? "rgba(13,122,114,0.88)" : isCrimson ? "rgba(34,211,238,0.88)" : "rgba(45,212,191,0.82)")
-                        : state === "pulse"
-                          ? (isLight ? "rgba(3,105,161,0.92)" : isCrimson ? "rgba(103,232,249,0.94)" : "rgba(56,189,248,0.92)")
-                          : liveFeed
-                            ? (isLight ? "rgba(13,122,114,0.62)" : isCrimson ? "rgba(34,211,238,0.6)" : "rgba(45,212,191,0.52)")
-                            : inactive
-                              ? (isLight ? "rgba(103,129,137,0.3)" : isCrimson ? "rgba(92,155,173,0.3)" : "rgba(91,125,133,0.24)")
-                              : (isLight ? "rgba(13,84,88,0.26)" : isCrimson ? "rgba(34,211,238,0.28)" : "rgba(45,212,191,0.22)");
+                    const gradStroke = blocked
+                      ? (isLight ? "#dc2626" : "#fb7185")
+                      : inactive
+                        ? (isLight ? "rgba(100,116,139,0.4)" : "rgba(148,163,184,0.34)")
+                        : edge.grad;
+                    const beadColor = blocked
+                      ? (isLight ? "#dc2626" : "#fca5a5")
+                      : edge.id === "fv-cal" || edge.id === "cal-st"
+                        ? (isLight ? "#d97706" : "#fde68a")
+                        : edge.id === "int-r" || edge.id === "r-f"
+                          ? (isLight ? "#ea580c" : "#fdba74")
+                          : state === "pulse" || edge.id === "fe-gem" || edge.id === "gem-fv"
+                            ? (isLight ? "#0284c7" : "#ecfeff")
+                            : (isLight ? "#0d7a72" : "#99f6e4");
                     const animateFlow = animEnabled && !inactive && !blocked;
                     const showBead = animEnabled && !inactive && !blocked && (state === "pulse" || liveFeed || state === "active");
-                    const beadDur = state === "pulse" ? "1.15s" : liveFeed ? "2.3s" : "3s";
+                    const beadDur = state === "pulse" ? "0.95s" : liveFeed ? "1.6s" : "2.1s";
+                    const midX = (edge.x1 + edge.x2) / 2;
 
                     return (
                       <g key={edge.id}>
+                        {/* Clean straight hairline energy conduit */}
                         <path
                           d={edge.d}
                           fill="none"
-                          stroke={stroke}
-                          strokeWidth={state === "pulse" ? 2.1 : state === "active" ? 1.7 : liveFeed ? 1.5 : 1.1}
-                          strokeDasharray={inactive ? "3 4" : animateFlow ? "6 7" : undefined}
+                          stroke={gradStroke}
+                          strokeWidth={state === "pulse" ? 1.9 : state === "active" ? 1.5 : blocked ? 1.55 : 1.2}
+                          strokeDasharray={inactive ? "2 3" : animateFlow ? "4 5" : undefined}
                           className={
                             animateFlow
                               ? state === "pulse"
@@ -1289,76 +1896,104 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           data-edge={edge.id}
                           data-edge-state={state}
                         />
+
+                        {/* Single centered luminous pinpoint dot */}
+                        <circle
+                          cx={midX}
+                          cy={PIPE_Y}
+                          r={blocked || state === "active" || state === "pulse" ? 2.2 : 1.65}
+                          fill={beadColor}
+                          fillOpacity={inactive ? 0.3 : 0.94}
+                          filter={!isLight && !inactive ? "url(#nc-glow-soft)" : undefined}
+                        />
+
                         {showBead && (
                           <circle
-                            r={state === "pulse" ? 2.8 : 2}
-                            fill={state === "pulse" ? (isLight ? "#0284c7" : isCrimson ? "#a5f3fc" : "#7dd3fc") : (isLight ? "#0d7a72" : isCrimson ? "#67e8f9" : "#5eead4")}
+                            r={state === "pulse" ? 2.4 : 1.85}
+                            fill={beadColor}
                             filter={isLight ? undefined : "url(#nc-glow-soft)"}
                           >
-                            <animateMotion dur={beadDur} begin={(idx * 0.22).toFixed(2) + "s"} repeatCount="indefinite" path={edge.d} />
+                            <animateMotion dur={beadDur} begin={(idx * 0.18).toFixed(2) + "s"} repeatCount="indefinite" path={edge.d} />
                           </circle>
                         )}
                         {animEnabled && isMarketFeed && tickPulseKey > 0 && (
                           <circle
                             key={"tk-" + tickPulseKey}
-                            r="3"
-                            fill={isLight ? "#0f766e" : isCrimson ? "#cffafe" : "#99f6e4"}
+                            r="2.6"
+                            fill={isLight ? "#0f766e" : "#99f6e4"}
                             filter={isLight ? undefined : "url(#nc-glow-soft)"}
                           >
-                            <animateMotion dur="0.72s" fill="freeze" path={edge.d} />
-                            <animate attributeName="opacity" from="1" to="0" dur="0.72s" fill="freeze" />
+                            <animateMotion dur="0.55s" fill="freeze" path={edge.d} />
+                            <animate attributeName="opacity" from="1" to="0" dur="0.55s" fill="freeze" />
                           </circle>
                         )}
                       </g>
                     );
                   })}
 
-                  {/* Central Neural Core Orb Core */}
-                  <g transform={"translate(" + CORE_X + ", " + CORE_Y + ")"} aria-hidden="true">
-                    <circle
-                      r="14"
-                      fill="url(#nc-core-orb)"
-                      stroke={coreColor}
-                      strokeWidth={anyProcessing ? 1.8 : 1.25}
-                      filter={!isLight ? "url(#nc-glow-core)" : undefined}
-                      className={animEnabled && anyProcessing ? "nc-core-orb-pulse" : undefined}
-                    />
-                    <circle
-                      r="5.2"
-                      fill={isLight ? "#ffffff" : isCrimson ? "#ebfbff" : "#f0fdfa"}
-                      opacity={isLight ? 0.92 : 0.88}
-                      className={animEnabled ? "nc-core-inner-pulse" : undefined}
-                    />
-                    <polygon
-                      points="0,-9 9,0 0,9 -9,0"
-                      fill="none"
-                      stroke={isLight ? "#0d7a72" : isCrimson ? "#a5f3fc" : "#ecfeff"}
-                      strokeWidth="1.05"
-                      opacity={0.85}
-                      className={
-                        animEnabled
-                          ? anyProcessing
-                            ? "nc-core-diamond nc-core-diamond-fast"
-                            : "nc-core-diamond"
-                          : undefined
-                      }
-                    />
-                  </g>
-
-                  {/* 11 Interactive Stage Nodes */}
+                  {/* 11 Unboxed 3D Isometric Holographic Stage Sculptures */}
                   {NODES.map((n) => {
                     const st = nodeStatuses[n.stage];
                     const tone = statusTone(st);
                     const color = toneHex(tone);
                     const isSel = selectedStage === n.stage;
                     const isUnavailable = st === "unavailable" || st === "not_executed";
+                    const isHero = Boolean(n.hero) && !isUnavailable;
+                    const isBlocked = st === "blocked" || st === "failed" || st === "rejected";
                     const showPulseRing = animEnabled && st === "processing";
+                    const ev = getStageEvent(activeSummary, n.stage);
+                    const subTxt = nodeSub(n.stage).slice(0, 14);
+                    const stratElig = ev?.metadata?.eligible_count != null ? Number(ev.metadata.eligible_count) : null;
+                    const stratTotal = ev?.metadata?.registered_count != null ? Number(ev.metadata.registered_count) : null;
+
+                    let primaryVal = subTxt;
+                    if (n.stage === "MARKET_DATA" && livePrice != null) {
+                      primaryVal = px(livePrice);
+                    } else if (n.stage === "AI_GEMINI" && ev?.direction && ev?.confidence != null) {
+                      primaryVal = `${ev.direction} ${Math.round(ev.confidence * 100)}%`;
+                    } else if (n.stage === "QUANT_ANALYSIS" && ev?.expectedValue != null) {
+                      primaryVal = `${ev.expectedValue >= 0 ? "+" : ""}${fx(ev.expectedValue, 2)}R`;
+                    } else if (n.stage === "STRATEGY_SELECTION" && stratTotal != null && stratTotal > 0) {
+                      primaryVal = `${stratElig ?? 0}/${stratTotal} elig.`;
+                    }
+
+                    const isRiskGate = n.stage === "RISK_AUTHORIZATION";
+                    const isCalibration = n.stage === "CALIBRATION";
+
+                    const titleFill = isUnavailable
+                      ? "var(--muted)"
+                      : isLight
+                        ? "#0f2e34"
+                        : "#edf8f9";
+
+                    const valueFill = isUnavailable
+                      ? "var(--muted)"
+                      : isHero
+                        ? (isLight ? "#0284c7" : "#67e8f9")
+                        : isRiskGate
+                          ? (isLight ? "#dc2626" : "#fb7185")
+                          : isCalibration
+                            ? (isLight ? "#b45309" : "#fbbf24")
+                            : n.stage === "QUANT_ANALYSIS" && ev?.expectedValue != null && ev.expectedValue < 0
+                              ? (isLight ? "#dc2626" : "#f97066")
+                              : n.stage === "MARKET_DATA"
+                                ? (isLight ? "#042f2e" : "#cfe9eb")
+                                : n.stage === "FEATURE_ENGINE" || n.stage === "EXECUTION"
+                                  ? (isLight ? "#475569" : "#9db8bc")
+                                  : n.stage === "FINAL_DECISION"
+                                    ? (isLight ? "#0f172a" : "#e2f1f2")
+                                    : isBlocked
+                                      ? "var(--down)"
+                                      : tone === "muted"
+                                        ? "var(--muted)"
+                                        : color;
+
+                    const valFontSize = primaryVal.length > 12 ? "9.2" : primaryVal.length > 9 ? "9.9" : "10.6";
 
                     return (
                       <g
                         key={n.stage}
-                        className="nc-node"
-                        transform={"translate(" + n.x + ", " + n.y + ")"}
+                        className="nc-node nc-stage-card"
                         role="button"
                         tabIndex={0}
                         aria-label={n.label + ": " + stageStatusDisplay(st)}
@@ -1372,38 +2007,91 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                           }
                         }}
                       >
-                        {showPulseRing && (
-                          <circle r={n.r + 5.5} fill="none" stroke={color} strokeWidth="1.4" className="nc-node-pulse" />
+                        {/* Invisible hit target for clean unboxed interaction */}
+                        <rect
+                          className="nc-node-card-frame"
+                          x={n.x}
+                          y={n.y}
+                          width={n.w}
+                          height={n.h}
+                          rx={12}
+                          fill="transparent"
+                          stroke="transparent"
+                        />
+
+                        {/* Luminous Selection / Processing Ring */}
+                        {(isSel || showPulseRing) && (
+                          <ellipse
+                            cx={n.cx}
+                            cy={PIPE_Y + 2}
+                            rx={isHero ? 38 : 32}
+                            ry={isHero ? 30 : 24}
+                            fill="none"
+                            stroke={isSel ? "var(--accent-hi)" : color}
+                            strokeWidth="1.5"
+                            strokeDasharray={isSel ? "3 3" : undefined}
+                            className={showPulseRing ? "nc-node-pulse" : "nc-node-ring-sel"}
+                            pointerEvents="none"
+                          />
                         )}
-                        {animEnabled && n.stage === "MARKET_DATA" && !isFeedStale && tickPulseKey > 0 && (
-                          <circle key={"mr-" + tickPulseKey} r={n.r + 2} fill="none" stroke={isLight ? "#0d7a72" : isCrimson ? "#22d3ee" : "#5eead4"} strokeWidth="1.2" className="nc-tick-ripple" />
-                        )}
-                        <circle
-                          r={n.r + 5}
+                        <ellipse
+                          cx={n.cx}
+                          cy={PIPE_Y + 2}
+                          rx={isHero ? 36 : 31}
+                          ry={isHero ? 28 : 23}
                           fill="none"
                           stroke="var(--accent-hi)"
-                          strokeWidth="1.1"
-                          className={isSel ? "nc-node-ring-sel" : "nc-node-hover-ring"}
+                          strokeWidth="1.05"
+                          strokeDasharray="3 3"
+                          className="nc-node-hover-ring"
                         />
-                        <circle
-                          r={n.r}
-                          fill={isUnavailable ? "var(--nc-node-bg-off)" : "var(--nc-node-bg)"}
-                          stroke={color}
-                          strokeWidth={st === "authorized" || st === "processing" || isSel ? 2 : 1.35}
-                          strokeDasharray={isUnavailable ? "3 3" : undefined}
-                          filter={!isLight && (st === "authorized" || st === "processing" || st === "completed") ? "url(#nc-glow-soft)" : undefined}
-                        />
-                        <NodeIcon stage={n.stage} color={isUnavailable ? "var(--faint)" : color} status={st} />
-                        <text y={n.r + 11} textAnchor="middle" fill="var(--text)" fontSize="9.2" fontWeight="600" fontFamily="var(--sans)">
+
+                        {/* 3D Isometric / Holographic Stage Sculpture */}
+                        <g transform={`translate(${n.cx}, ${PIPE_Y})`}>
+                          <StageArtwork
+                            stage={n.stage}
+                            color={color}
+                            status={st}
+                            coreColor={coreColor}
+                            animEnabled={animEnabled}
+                            anyProcessing={anyProcessing}
+                            isLight={isLight}
+                            evVal={ev?.expectedValue}
+                            finalDir={finalDir}
+                          />
+                        </g>
+
+                        {/* Clean Floating Title */}
+                        <text
+                          x={n.cx}
+                          y={128}
+                          textAnchor="middle"
+                          fill={titleFill}
+                          fontSize="10.8"
+                          fontWeight="600"
+                          letterSpacing="0.01em"
+                          fontFamily="var(--sans)"
+                        >
                           {getDynamicNodeLabel(n, providers)}
                         </text>
-                        <text y={n.r + 21.5} textAnchor="middle" fill={tone === "muted" ? "var(--muted)" : color} fontSize="8.3" fontFamily="var(--mono)">
-                          {nodeSub(n.stage).slice(0, 14)}
+
+                        {/* Live Value / Status Line */}
+                        <text
+                          x={n.cx}
+                          y={144}
+                          textAnchor="middle"
+                          fill={valueFill}
+                          fontSize={valFontSize}
+                          fontWeight="600"
+                          fontFamily="var(--mono)"
+                        >
+                          {primaryVal}
                         </text>
                       </g>
                     );
                   })}
-                </svg>
+                  </svg>
+                </div>
 
                 {/* Mobile Compact Stage Grid */}
                 <div className="nc-mobile-steps" role="list" aria-label="Pipeline stages">
@@ -1449,7 +2137,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                     ) : (
                       <>
                         <span className="nc-live-stage mono">
-                          {liveLatestEvent ? formatStageShortLabel(liveLatestEvent.stage, providers) : "Idle"}
+                          {liveLatestEvent
+                            ? liveLatestEvent.stage === "FINAL_DECISION"
+                              ? "Signal"
+                              : formatStageShortLabel(liveLatestEvent.stage, providers)
+                            : "Idle"}
                         </span>
                         <span className={"nc-live-msg" + (liveLatestEvent ? "" : " is-empty")} title={liveLatestEvent?.message || ""}>
                           {liveLatestEvent ? liveLatestEvent.message : "Awaiting cycle"}
@@ -1476,6 +2168,7 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
                       >
                         {idx > 0 && <span className="nc-sep" aria-hidden="true">·</span>}
                         <span className="nc-prov-name">{compactProviderLabel(p.providerName, p.providerId)}</span>
+                        {p.modelId && <span className="muted">{p.modelId}</span>}
                         <span className={healthToneClass(p.runtimeHealth)}>{compactHealthLabel(p.runtimeHealth)}</span>
                         {p.latencyMs != null && <span className="muted">{Math.round(p.latencyMs)}ms</span>}
                         {p.lastError && <span className="dn nc-prov-err">{p.lastError}</span>}

@@ -6,6 +6,8 @@ export type NeuralCoreStage =
   | "AI_GEMINI"
   | "AI_APPLE"
   | "AI_CONSENSUS"
+  | "FORECAST_VALIDATION"
+  | "CALIBRATION"
   | "FORECAST_INTEGRITY"
   | "QUANT_ANALYSIS"
   | "STRATEGY_SELECTION"
@@ -344,6 +346,8 @@ export class NeuralCoreHub {
         ev.stage === "AI_PRIMARY" ||
         ev.stage === "AI_SECONDARY" ||
         ev.stage === "AI_CONSENSUS" ||
+        ev.stage === "FORECAST_VALIDATION" ||
+        ev.stage === "CALIBRATION" ||
         ev.stage === "FORECAST_INTEGRITY" ||
         ev.stage === "RISK_AUTHORIZATION" ||
         ev.stage === "EXECUTION" ||

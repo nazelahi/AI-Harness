@@ -437,29 +437,36 @@ function ChartHeader() {
   const regTone = regSnap?.trend === "trend_up" ? "up" : regSnap?.trend === "trend_down" ? "dn" : regSnap?.trend === "chop_turbulent" ? "err" : "amb";
   return (
     <div className="ph chart-head">
-      <span className="drag-handle" title="Drag header to swap panel">⠿</span>
-      {symbol && <CoinLogo symbol={symbol} size={26} />}
-      <span className="ph-title" style={{ display: "inline-flex", gap: 10, alignItems: "baseline" }}>
-        <span className="px">{px(last)}</span>
-        <span className={ud(pct)}>{sg(pct, 2, "%")}</span>
-        {regLabel && (
-          <span
-            className={`tag ${regTone}`}
-            data-tip={`Market regime: ${regSnap.regime}\nEfficiency: ${fx(regSnap.efficiency_ratio, 2)} · Vol %ile: ${Math.round((regSnap.vol_percentile || 0) * 100)}% · GARCH: ${fx(regSnap.garch_ratio, 2)}× · Confidence: ${Math.round((regSnap.confidence || 0) * 100)}%`}
-          >
-            {regLabel}
-          </span>
-        )}
-        {staleFeed && <span className="tag err" data-tip={`Latest market ticker is ${Math.round(tickerAge)}s old`}>stale</span>}
-      </span>
-      <span className="seg" role="group" aria-label="Chart timeframe">
-        {Object.entries(TFL).map(([k, l]) => <button key={k} type="button" className={k === tf ? "on" : ""} aria-pressed={k === tf} onClick={() => selectTf(k)}>{l}</button>)}
-      </span>
-      <ChartTypeSwitch />
-      <IndicatorsMenu />
-      <span className="ph-r">
-        <ExpandBtn />
-      </span>
+      <div className="chart-head-id">
+        <span className="drag-handle" title="Drag header to swap panel">⠿</span>
+        {symbol && <CoinLogo symbol={symbol} size={26} />}
+        <span className="ph-title chart-head-title">
+          <span className="px">{px(last)}</span>
+          <span className={ud(pct)}>{sg(pct, 2, "%")}</span>
+          {regLabel && (
+            <span
+              className={`tag ${regTone} chart-reg-tag`}
+              data-tip={`Market regime: ${regSnap.regime}\nEfficiency: ${fx(regSnap.efficiency_ratio, 2)} · Vol %ile: ${Math.round((regSnap.vol_percentile || 0) * 100)}% · GARCH: ${fx(regSnap.garch_ratio, 2)}× · Confidence: ${Math.round((regSnap.confidence || 0) * 100)}%`}
+            >
+              {regLabel}
+            </span>
+          )}
+          {staleFeed && <span className="tag err" data-tip={`Latest market ticker is ${Math.round(tickerAge)}s old`}>stale</span>}
+        </span>
+        <span className="chart-head-exp chart-head-exp-sm">
+          <ExpandBtn />
+        </span>
+      </div>
+      <div className="chart-head-ctrls">
+        <span className="seg chart-tf-seg" role="group" aria-label="Chart timeframe">
+          {Object.entries(TFL).map(([k, l]) => <button key={k} type="button" className={k === tf ? "on" : ""} aria-pressed={k === tf} onClick={() => selectTf(k)}>{l}</button>)}
+        </span>
+        <ChartTypeSwitch />
+        <IndicatorsMenu />
+        <span className="ph-r chart-head-exp chart-head-exp-lg">
+          <ExpandBtn />
+        </span>
+      </div>
     </div>
   );
 }
@@ -556,9 +563,7 @@ function KairosPanel() {
             <span className="muted">
               {ov?.kairos.configured
                 ? `${ov.kairos.label} is asked on every closed ${ov.settings.decision_tf_minutes}m bar. Ask now asks straight away.`
-                : ov?.kairos.provider === "apple"
-                  ? ov?.settings?.models?.apple?.reason || "Enable Apple Intelligence on macOS or configure Gemini / Ollama in Keys & Providers."
-                  : `Configure ${ov?.kairos.label || "an AI provider"} in Keys & Providers to start receiving signals.`}
+                : "Configure your Google Gemini API key in Keys & Providers to start receiving signals."}
             </span>
           </div>
         </div>

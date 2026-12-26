@@ -79,7 +79,7 @@ export function resolvePositionIntent(input: {
   targetSide?: "long" | "short";
 }): PositionIntent {
   const { action, marketMode, currentSide, currentQty } = input;
-  const hasPos = currentSide != null && currentQty > 0;
+  const hasPos = currentSide != null && Number.isFinite(currentQty) && currentQty > 0;
   const isHedge = marketMode === "futures_hedge";
   const isSpot = marketMode === "spot";
 
@@ -316,7 +316,7 @@ export async function executeSafeReverse(
   // 1. Verify existing position
   const cur = await deps.verifyCurrentPosition();
   steps.push("verify_position");
-  if (!cur.side || cur.qty <= 0) {
+  if (!cur.side || !Number.isFinite(cur.qty) || cur.qty <= 0) {
     return { ok: false, stepsCompleted: steps, abortedAt: "verify_position", reason: "no open position to reverse" };
   }
   if (cur.side === targetSide) {

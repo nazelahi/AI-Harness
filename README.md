@@ -217,7 +217,7 @@ Runtime state is stored outside source control in `CALIBRAIN_DATA_DIR` (defaults
 | `.master.key` | Vault key (`0600` permissions) — back this up alongside your data folder |
 | `auth.json` | Salted scrypt hash of operator PIN/passphrase |
 
-Saved UI settings replay from SQLite on restart, overriding `.env` values changed via **CONFIG** or **STRAT**.
+Saved UI settings are stored in SQLite (`settings_env`) and, when `.env` writes are enabled locally, also written to `.env`. On restart, explicit environment / `.env` values take precedence while SQLite restores any unset keys (and acts as the sole persistence store when `CALIBRAIN_DISABLE_ENV_FILE_WRITE=1` or running on Cloud Run).
 
 ---
 

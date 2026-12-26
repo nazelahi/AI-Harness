@@ -298,10 +298,18 @@ export function PriceChart() {
       (b.length < 2 || b[b.length - 2]?.time === prevBars[prevBars.length - 2]?.time) &&
       b[b.length - 1]?.time === prevBars[prevBars.length - 1]?.time;
 
+    const earlierChanged =
+      sameSeriesWindow &&
+      b.length > 1 &&
+      b.slice(0, -1).some((x, idx) => {
+        const p = prevBars[idx];
+        return !p || x.open !== p.open || x.high !== p.high || x.low !== p.low || x.close !== p.close || x.volume !== p.volume;
+      });
+
     bars.current = b;
     byTime.current = new Map(b.map((x) => [x.time, x]));
 
-    if (sameSeriesWindow) {
+    if (sameSeriesWindow && !earlierChanged) {
       const nextLast = b[b.length - 1];
       const prevLast = prevBars[prevBars.length - 1];
       const lastChanged =

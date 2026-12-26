@@ -512,6 +512,7 @@ test("Audit C: hasReadyAiProvider, resolveEffectiveAiProvider, startBackfill fal
     closeDb();
     initDb();
     const s = new Settings();
+    s.gemini_only_mode = false;
     s.getModelApiKey = () => "";
     s.model_provider = "gemini";
     s.primary_provider = "gemini";
@@ -610,7 +611,7 @@ test("Audit D: uncertain IOC fallback preserves provisional trade with cb_fb cli
       id: 101,
       run_id: 1,
       decision_id: 77,
-      signal_id: fbDec.decision_json.signal_id,
+      signal_id: (fbDec.decision_json as any).signal_id,
       symbol: "BTCUSDT",
       side: "long",
       position_side: "LONG",

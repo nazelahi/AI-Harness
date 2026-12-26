@@ -136,8 +136,18 @@ function machineDerivedBackend(dir: string): MasterKeyBackend {
       // Machine identity only — deliberately NOT the data dir, so a copied or
       // relocated .data directory keeps working on the same machine while the
       // key still never exists on disk.
-      const host = `${os.hostname()}|${os.userInfo().username}`;
-      const material = mid ? `calibrain|${mid}|vault` : `calibrain|${host}|vault`;
+      let material: string;
+      if (mid) {
+        material = `calibrain|${mid}|vault`;
+      } else {
+        let user = "unknown";
+        try {
+          user = os.userInfo().username || "unknown";
+        } catch {
+          user = process.env.USER || process.env.LOGNAME || "unknown";
+        }
+        material = `calibrain|${os.hostname()}|${user}|vault`;
+      }
       return crypto.scryptSync(material, "calibrain-vault-salt", 32);
     },
   };

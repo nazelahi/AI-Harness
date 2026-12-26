@@ -9,6 +9,7 @@ import {
   clientIpOf,
   csrfProtectionMiddleware,
   isLocalDirectRequest,
+  isOriginAllowedForRequest,
   securityHeadersMiddleware,
 } from "./auth.ts";
 import { BinanceError, BinancePrivateClient, BinanceValidationError } from "./binancePrivate.ts";
@@ -19,7 +20,7 @@ import { defaultVault, redactSecrets } from "./secrets.ts";
 import { TIMEFRAMES, barAsDict } from "./store.ts";
 import { computeCosts } from "./quant.ts";
 import { computeTradeFinancials } from "./accounting.ts";
-import { readNeuralCoreHistoryDb, readRiskIncidentsDb } from "./db.ts";
+import { getDbHealth, readNeuralCoreHistoryDb, readRiskIncidentsDb } from "./db.ts";
 import type { StrategyLifecycleState } from "./strategyRegistry.ts";
 import { buildSegmentedValidationReport } from "./validation.ts";
 import { appleIntelligenceGenerate, appleIntelligenceStatus } from "./appleIntelligence.ts";
@@ -75,7 +76,18 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   // ------------------------------------------------------------------ public health & auth routes
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, app: "ai-harness", pid: process.pid });
+    const dbHealth = getDbHealth();
+    const ready = dbHealth.available && !engine.reconciliationPending;
+    res.json({
+      ok: true,
+      ready,
+      app: "ai-harness",
+      pid: process.pid,
+      uptime_s: Math.max(0, Math.round(Date.now() / 1000 - engine.started_at)),
+      db_available: dbHealth.available,
+      halted: Boolean(engine.haltedReason),
+      reconciliation_pending: Boolean(engine.reconciliationPending),
+    });
   });
 
   app.get("/api/auth/status", (req, res) => {
@@ -121,23 +133,48 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.use("/api", requireAuth);
 
   app.get("/api/apple-intelligence/status", (_req, res) => {
-    res.json(appleIntelligenceStatus());
+    if (engine.s.gemini_only_mode) {
+      return res.json({
+        available: false,
+        enabled: false,
+        platform: process.platform,
+        provider_mode: "SINGLE_PROVIDER",
+        active_provider: "gemini",
+        reason: "Apple Intelligence is disabled in Gemini-only SINGLE_PROVIDER mode",
+      });
+    }
+    return res.json(appleIntelligenceStatus());
   });
 
   app.post("/api/apple-intelligence/generate", requireRateLimit(modelLimiter, "apple_generate"), async (req, res) => {
+    if (engine.s.gemini_only_mode) {
+      return res.status(403).json({
+        ok: false,
+        text: null,
+        error: "Apple Intelligence is disabled in Gemini-only SINGLE_PROVIDER mode",
+      });
+    }
     const prompt = String(req.body?.prompt || "").trim();
     if (!prompt) return res.status(400).json({ error: "prompt is required" });
     if (prompt.length > 32_000) return res.status(400).json({ error: "prompt exceeds 32,000 character limit" });
-    const timeoutMs = Math.max(5000, engine.s.kairos_timeout_s * 1000);
-    const result = await appleIntelligenceGenerate(prompt, timeoutMs);
-    if (!result.ok) {
+    try {
+      const timeoutMs = Math.max(5000, engine.s.kairos_timeout_s * 1000);
+      const result = await appleIntelligenceGenerate(prompt, timeoutMs);
+      if (!result.ok) {
+        return res.status(502).json({
+          ok: false,
+          text: null,
+          error: redactSecrets(String(result.error || "Apple Intelligence generation failed")),
+        });
+      }
+      return res.json(result);
+    } catch (err: any) {
       return res.status(502).json({
         ok: false,
         text: null,
-        error: redactSecrets(String(result.error || "Apple Intelligence generation failed")),
+        error: redactSecrets(String(err?.message || err)),
       });
     }
-    return res.json(result);
   });
 
   app.post("/api/auth/change", requireRateLimit(authLimiter, "auth_change"), async (req, res) => {
@@ -244,6 +281,9 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   // ------------------------------------------------------------------ market & monitor
   app.get("/api/market/:symbol", (req, res) => {
     const sym = String(req.params.symbol || "").toUpperCase();
+    if (!SYMBOL_RE.test(sym) || !Object.hasOwn(engine.store.state, sym)) {
+      return res.status(404).json({ error: "unknown symbol" });
+    }
     const st = engine.store.state[sym];
     if (!st) return res.status(404).json({ error: "unknown symbol" });
     let tf = String(req.query.tf || engine.s.decision_tf);
@@ -326,7 +366,13 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         funding: t.fundingRate != null ? Number(t.fundingRate) : null,
         next_funding_ms: t.nextFundingTime != null ? Number(t.nextFundingTime) : null,
         testnet_last: tn,
-        divergence_bp: tn && last ? Math.round(10000 * (Number(tn) / Number(last) - 1) * 10) / 10 : null,
+        divergence_bp: (() => {
+          const tnNum = Number(tn);
+          const lastNum = Number(last);
+          return tn != null && last != null && Number.isFinite(tnNum) && Number.isFinite(lastNum) && lastNum > 0
+            ? Math.round(10000 * (tnNum / lastNum - 1) * 10) / 10
+            : null;
+        })(),
         spark: st.closes("15").slice(-96),
         age_s: st.last_update ? Math.round((now - st.last_update) * 10) / 10 : null,
         ticker_age_s: fresh.ticker_age_s,
@@ -503,8 +549,15 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.get("/api/metrics", (req, res) => {
     const parsedRun = parseOptionalRunId(req.query.run);
     if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
-    const hours = req.query.hours ? Number(req.query.hours) : null;
-    const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
+    const rawHours = req.query.hours;
+    let sinceTs: number | null = null;
+    if (rawHours !== undefined && rawHours !== "") {
+      const hours = Number(rawHours);
+      if (!Number.isFinite(hours) || hours <= 0) {
+        return res.status(400).json({ error: "hours must be a positive number" });
+      }
+      sinceTs = Date.now() / 1000 - hours * 3600;
+    }
     res.json(
       engine.computeMetrics({
         symbol: req.query.symbol ? String(req.query.symbol).toUpperCase() : null,
@@ -547,8 +600,15 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   app.get("/api/report", (req, res) => {
     const parsedRun = parseOptionalRunId(req.query.run);
     if (!parsedRun.ok) return res.status(400).json({ error: "invalid run id" });
-    const hours = req.query.hours ? Number(req.query.hours) : null;
-    const sinceTs = hours && Number.isFinite(hours) && hours > 0 ? Date.now() / 1000 - hours * 3600 : null;
+    const rawHours = req.query.hours;
+    let sinceTs: number | null = null;
+    if (rawHours !== undefined && rawHours !== "") {
+      const hours = Number(rawHours);
+      if (!Number.isFinite(hours) || hours <= 0) {
+        return res.status(400).json({ error: "hours must be a positive number" });
+      }
+      sinceTs = Date.now() / 1000 - hours * 3600;
+    }
     const md = engine.renderReport({
       symbol: req.query.symbol ? String(req.query.symbol).toUpperCase() : null,
       sinceTs,
@@ -682,23 +742,28 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         live_confirmation_required: true,
       });
     }
-    const result = await engine.killAll("dashboard kill switch");
-    auditSecurity(
-      req,
-      result.verified_flat ? "warn" : "critical",
-      `Emergency kill switch activated on ${engine.s.venue} (verified_flat=${result.verified_flat}, remaining=${result.remaining_positions.length})`
-    );
-    res.json({
-      ok: result.ok,
-      killed: result.killed,
-      verified_flat: result.verified_flat,
-      cancelled_orders: result.cancelled_orders,
-      closed_positions: result.closed_positions,
-      remaining_positions: result.remaining_positions,
-      failures: result.failures,
-      trading_enabled: result.trading_enabled,
-      halted_reason: result.halted_reason,
-    });
+    try {
+      const result = await engine.killAll("dashboard kill switch");
+      auditSecurity(
+        req,
+        result.verified_flat ? "warn" : "critical",
+        `Emergency kill switch activated on ${engine.s.venue} (verified_flat=${result.verified_flat}, remaining=${result.remaining_positions.length})`
+      );
+      return res.json({
+        ok: result.ok,
+        killed: result.killed,
+        verified_flat: result.verified_flat,
+        cancelled_orders: result.cancelled_orders,
+        closed_positions: result.closed_positions,
+        remaining_positions: result.remaining_positions,
+        failures: result.failures,
+        trading_enabled: result.trading_enabled,
+        halted_reason: result.halted_reason,
+      });
+    } catch (err: any) {
+      auditSecurity(req, "critical", `Emergency kill switch threw unexpectedly on ${engine.s.venue}`);
+      return res.status(502).json({ ok: false, error: redactSecrets(String(err?.message || err)) });
+    }
   });
 
   app.post("/api/decide", requireRateLimit(modelLimiter, "decide"), async (req, res) => {
@@ -915,6 +980,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       const { confirm_live: _confirmLive, confirmation_phrase: _confirmationPhrase, ...configBody } = body;
       const ch = s.parseConfig(configBody);
       if (!Object.keys(ch).length) return res.json({ ...s.configView(), unchanged: true });
+      let nextClient: BinancePrivateClient | null = null;
       if ("venue" in ch) {
         const target = ch.venue as "binance" | "binance-testnet";
         if (engine.trades.some((t) => t.status === "open" || t.status === "opening" || t.order_state === "uncertain")) {
@@ -922,6 +988,9 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         }
         if (engine.emergencyFailures.some((f) => !f.resolved)) {
           return res.status(409).json({ error: `resolve pending emergency failures on ${s.venue} before switching venue` });
+        }
+        if (engine.inflight.size > 0) {
+          return res.status(409).json({ error: `a decision is currently in flight on ${s.venue}; wait for it to finish before switching venue` });
         }
         const [k, sec] = s.binance_keys[target];
         if (!k || !sec) {
@@ -933,10 +1002,17 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
             live_confirmation_required: true,
           });
         }
+        // Verify the target venue client before mutating live config, env, or risk state.
+        nextClient = new BinancePrivateClient(k, sec, VENUES[target], {
+          onDiagnostic: (source, msg, level = "error") => {
+            engine.recordDiagnostic("exchange", level === "error" ? "error" : level === "warn" ? "warn" : "info", `${source}: ${msg}`);
+          },
+        });
+        await nextClient.getWalletBalance();
       }
       const prevVenue = s.venue;
-      for (const [k, v] of Object.entries(ch)) (s as any)[k] = v;
       saveEnv(s.configEnv(ch));
+      for (const [k, v] of Object.entries(ch)) (s as any)[k] = v;
       engine.invalidateValidationCache?.();
       if ("kairos_max_requests_per_hour" in ch) engine.budget.perHour = ch.kairos_max_requests_per_hour;
       if ("kairos_news_max_per_hour" in ch) engine.newsBudget.perHour = ch.kairos_news_max_per_hour;
@@ -947,17 +1023,13 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
         for (const st of Object.values(engine.store.state)) {
           st.testnet_ticker = {};
         }
-        const [k, sec] = s.binance_keys[s.venue];
         engine.stopPrivateStream();
-        engine.privateClient =
-          k && sec
-            ? new BinancePrivateClient(k, sec, s.venue_spec, {
-                onDiagnostic: (source, msg, level = "error") => {
-                  engine.recordDiagnostic("exchange", level === "error" ? "error" : level === "warn" ? "warn" : "info", `${source}: ${msg}`);
-                },
-              })
-            : null;
-        await engine.syncAccount();
+        engine.privateClient = nextClient;
+        try {
+          await engine.syncAccount();
+        } catch (syncErr: any) {
+          engine.recordDiagnostic("reconciliation", "warn", `syncAccount after venue switch failed: ${redactSecrets(String(syncErr?.message || syncErr))}`);
+        }
         if (engine.privateClient) engine.startPrivateStream();
         void Promise.all(s.symbols.map((sym) => engine.feed.pollDerivs(sym).catch((err: any) => { engine.recordDiagnostic("market_data", "warn", "pollDerivs failed for " + sym + ": " + String(err?.message || err)); })));
         engine.createRun(`Run ${engine.runs.length + 1} · ${s.venue_spec.label}`, `Switched venue to ${s.venue_spec.label}`);
@@ -1080,11 +1152,19 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/keys/gemini/test", requireRateLimit(modelLimiter, "gemini_test"), async (_req, res) => {
-    res.json(await engine.testModel("gemini"));
+    try {
+      return res.json(await engine.testModel("gemini"));
+    } catch (err: any) {
+      return res.status(502).json({ ok: false, error: redactSecrets(String(err?.message || err)) });
+    }
   });
 
   app.post("/api/keys/apple/test", requireRateLimit(modelLimiter, "apple_test"), async (_req, res) => {
-    res.json(await engine.testModel("apple"));
+    try {
+      return res.json(await engine.testModel("apple"));
+    } catch (err: any) {
+      return res.status(502).json({ ok: false, error: redactSecrets(String(err?.message || err)) });
+    }
   });
 
   app.post("/api/model", requireRateLimit(controlLimiter, "model"), async (req, res) => {
@@ -1099,19 +1179,23 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.get("/api/universe", async (_req, res) => {
-    const s = engine.s;
-    const cands = await universeCandidates(engine.store.context.universe_all, s.symbols, s.max_notional_usdt, s.venue_spec.public_rest);
-    const perSym = s.requiredRph(undefined, engine.probe_rate) / Math.max(1, s.symbols.length);
-    res.json({
-      selected: s.symbols,
-      candidates: cands,
-      max_symbols: MAX_SYMBOLS,
-      budget_per_hour: s.kairos_max_requests_per_hour,
-      rph_per_symbol: Math.round(perSym * 100) / 100,
-      decision_tf: s.decision_tf,
-      thin_depth_usd: s.max_notional_usdt,
-      max_entry_slip_bp: s.max_entry_slip_bp,
-    });
+    try {
+      const s = engine.s;
+      const cands = await universeCandidates(engine.store.context.universe_all, s.symbols, s.max_notional_usdt, s.venue_spec.public_rest);
+      const perSym = s.requiredRph(undefined, engine.probe_rate) / Math.max(1, s.symbols.length);
+      return res.json({
+        selected: s.symbols,
+        candidates: cands,
+        max_symbols: MAX_SYMBOLS,
+        budget_per_hour: s.kairos_max_requests_per_hour,
+        rph_per_symbol: Math.round(perSym * 100) / 100,
+        decision_tf: s.decision_tf,
+        thin_depth_usd: s.max_notional_usdt,
+        max_entry_slip_bp: s.max_entry_slip_bp,
+      });
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
   });
 
   app.post("/api/symbols", requireRateLimit(controlLimiter, "symbols"), async (req, res) => {
@@ -1127,7 +1211,12 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const badFormat = syms.find((sym) => !SYMBOL_RE.test(sym));
     if (badFormat) return res.status(400).json({ error: `invalid symbol format: ${badFormat}` });
 
-    const errs = await validateSymbols(syms, s.venue_spec.public_rest);
+    let errs: string[];
+    try {
+      errs = await validateSymbols(syms, s.venue_spec.public_rest);
+    } catch (err: any) {
+      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
+    }
     if (errs.length) return res.status(400).json({ error: errs.join("; ") });
     const dropped = s.symbols.filter((x) => !syms.includes(x));
     const openSym = dropped.find((sym) =>
@@ -1241,6 +1330,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     });
   });
 
+  app.get("/api/strategies/performance", (_req, res) => {
+    return res.json(engine.getStrategiesPerformanceReport());
+  });
+
   app.get("/api/strategies/:id", (req, res) => {
     const strategyId = String(req.params.id || "").trim();
     const rec = engine.adaptiveStrategy.listStrategies().find((r) => r.strategy_id === strategyId);
@@ -1280,10 +1373,6 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/strategy-performance", (_req, res) => {
     return res.json(engine.getStrategyPerformanceSnapshots());
-  });
-
-  app.get("/api/strategies/performance", (_req, res) => {
-    return res.json(engine.getStrategiesPerformanceReport());
   });
 
   // ------------------------------------------------------------------ Phase 4 Signal Contract, Calibration & Attribution APIs
@@ -1348,6 +1437,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const rawSym = typeof req.query.symbol === "string" && req.query.symbol.trim()
       ? req.query.symbol.trim().toUpperCase()
       : undefined;
+    if (rawSym && !SYMBOL_RE.test(rawSym)) return res.status(400).json({ error: "valid symbol is required" });
     return res.json(engine.getConsensusSummary(rawSym, limit));
   });
 
@@ -1436,6 +1526,12 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (!providerId) {
       return res.status(400).json({ error: `Invalid providerId: ${String(req.params.providerId || "")}` });
     }
+    if (engine.s.gemini_only_mode && providerId !== "gemini") {
+      return res.status(403).json({
+        ok: false,
+        error: `Provider "${providerId}" is disabled in Gemini-only SINGLE_PROVIDER mode`,
+      });
+    }
     try {
       const out = await engine.testProviderConnection(providerId);
       auditSecurity(req, "info", `Tested connectivity for provider ${providerId} (ok=${out.ok}, state=${out.health.state})`);
@@ -1449,6 +1545,12 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     const providerId = normalizeProviderId(String(req.params.providerId || ""));
     if (!providerId) {
       return res.status(400).json({ error: `Invalid providerId: ${String(req.params.providerId || "")}` });
+    }
+    if (engine.s.gemini_only_mode && providerId !== "gemini") {
+      return res.status(403).json({
+        ok: false,
+        error: `Provider "${providerId}" is disabled in Gemini-only SINGLE_PROVIDER mode`,
+      });
     }
     try {
       const out = await engine.testProviderInference(providerId);
@@ -1505,13 +1607,25 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
     if (!allowedTargets.includes(rawTarget as StrategyLifecycleState)) {
       return res.status(400).json({ error: `target must be one of ${allowedTargets.join(", ")}` });
     }
+    let oosExpectancyR: number | undefined;
+    if (req.body?.expectancy_r != null && req.body?.expectancy_r !== "") {
+      const parsed = Number(req.body.expectancy_r);
+      if (!Number.isFinite(parsed)) return res.status(400).json({ error: "expectancy_r must be a finite number" });
+      oosExpectancyR = parsed;
+    }
+    let oosSamples: number | undefined;
+    if (req.body?.sample_size != null && req.body?.sample_size !== "") {
+      const parsed = Number(req.body.sample_size);
+      if (!Number.isFinite(parsed) || parsed < 0) return res.status(400).json({ error: "sample_size must be a non-negative finite number" });
+      oosSamples = Math.trunc(parsed);
+    }
     const result = engine.adaptiveStrategy.promoteStrategy(strategyId, rawTarget as StrategyLifecycleState, {
       paperValidated: req.body?.paper_validated === true || req.body?.paperValidated === true,
       testnetValidated: req.body?.testnet_validated === true || req.body?.testnetValidated === true,
       operatorApproved: req.body?.operator_approved === true || req.body?.operatorApproved === true,
       notes: req.body?.notes ? String(req.body.notes).slice(0, 300) : "Dashboard lifecycle update",
-      oosExpectancyR: req.body?.expectancy_r != null ? Number(req.body.expectancy_r) : undefined,
-      oosSamples: req.body?.sample_size != null ? Number(req.body.sample_size) : undefined,
+      oosExpectancyR,
+      oosSamples,
     });
     if (!result.ok) {
       return res.status(400).json({ error: result.reason });
@@ -1701,6 +1815,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
   const wss = new WebSocketServer({
     server,
     path: "/ws",
+    maxPayload: 64 * 1024,
     handleProtocols: (protocols) => {
       if (protocols.has("calibrain")) return "calibrain";
       return protocols.values().next().value || false;
@@ -1771,6 +1886,26 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
   });
 
   wss.on("connection", (ws: WebSocket, req) => {
+    let cleanupSocket: (() => void) | null = null;
+    ws.on("error", (err) => {
+      engine.recordDiagnostic("security", "warn", `WebSocket client error: ${String(err?.message || err).slice(0, 180)}`);
+      cleanupSocket?.();
+      try {
+        ws.terminate();
+      } catch {
+        // ignore terminate errors
+      }
+    });
+
+    const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+    if (originHeader) {
+      const originCheck = isOriginAllowedForRequest(originHeader, req);
+      if (!originCheck.ok) {
+        engine.recordDiagnostic("security", "warn", `Rejected cross-origin /ws connection (${originCheck.reason})`);
+        ws.close(4403, "Forbidden origin");
+        return;
+      }
+    }
     if (!auth.isAuthenticatedRequest(req)) {
       engine.recordDiagnostic("security", "warn", `Rejected unauthenticated /ws connection`);
       ws.close(4401, "Unauthorized");
@@ -1849,10 +1984,17 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
       }
     }, PUSH_MS);
 
-    ws.on("close", () => {
+    let cleanedUp = false;
+    cleanupSocket = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearInterval(timer);
       engine.feed.clearClientWatch(clientId);
       engine.subscribers.delete(sub);
+    };
+
+    ws.on("close", () => {
+      cleanupSocket?.();
     });
   });
 

@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-electron
+release
+.data
+.git
+.env
+.env.*
+!.env.example
+docs/screenshots
+docs/reports
+tests
+coverage
+*.log

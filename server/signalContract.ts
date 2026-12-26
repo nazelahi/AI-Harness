@@ -745,10 +745,14 @@ export function evaluateSignalQualityGates(params: {
       passed: params.consensusOk,
       hard: true,
       value: params.consensusStatus,
-      threshold: "AGREEMENT|SINGLE_PROVIDER",
+      threshold: "SINGLE_PROVIDER|AGREEMENT",
       reason: params.consensusOk
-        ? `consensus gate passed (${params.consensusStatus ?? "n/a"})`
-        : `provider disagreement or consensus failure (${params.consensusStatus ?? "n/a"})`,
+        ? params.consensusStatus === "SINGLE_PROVIDER"
+          ? "single-provider Gemini forecast validated (dual consensus disabled)"
+          : `provider forecast gate passed (${params.consensusStatus ?? "n/a"})`
+        : params.consensusStatus === "SINGLE_PROVIDER"
+          ? "single-provider Gemini forecast failed validation"
+          : `provider forecast failure (${params.consensusStatus ?? "n/a"})`,
     },
     {
       gate: "strategy_eligibility",
@@ -1024,6 +1028,10 @@ export function verifyExecutionAuthorization(
   if (!val.ok) {
     reasons.push(`invalid SignalContract: ${val.errors.join("; ")}`);
   }
+  if (typeof sig.expiresAt === "number" && Number.isFinite(sig.expiresAt) && Date.now() >= sig.expiresAt) {
+    targetLifecycle = "EXPIRED";
+    reasons.push("SignalContract expired");
+  }
 
   if (!Array.isArray(sig.qualityGates) || sig.qualityGates.length === 0) {
     reasons.push("missing SignalContract qualityGates");
@@ -1130,6 +1138,8 @@ export interface MulticlassCalibrationSample {
   actualClass: "UP" | "DOWN" | "NEUTRAL";
   provider?: string;
   model?: string;
+  symbol?: string;
+  marketType?: string;
   strategyId?: string;
   marketRegime?: string;
   horizonMin?: number;
@@ -1192,13 +1202,20 @@ export function computeMulticlassCalibration(
       ) {
         return false;
       }
-      if (cutoffMs != null && normMs(s.endTs) > cutoffMs) return false;
+      const tsMs = normMs(Number(s.ts));
+      const endMs = normMs(Number(s.endTs));
+      if (!Number.isFinite(tsMs) || !Number.isFinite(endMs)) return false;
+      if (cutoffMs != null && endMs > cutoffMs) return false;
       return true;
     })
-    .sort((a, b) => normMs(a.ts) - normMs(b.ts));
+    .sort((a, b) => normMs(Number(a.ts)) - normMs(Number(b.ts)));
 
   const n = valid.length;
-  const lastOutcomeTs = n ? normMs(valid[n - 1].endTs) : null;
+  let lastOutcomeTs: number | null = null;
+  for (const s of valid) {
+    const endMs = normMs(s.endTs);
+    if (lastOutcomeTs == null || endMs > lastOutcomeTs) lastOutcomeTs = endMs;
+  }
   const stale = lastOutcomeTs != null ? nowMs - lastOutcomeTs > maxAgeMs : false;
 
   if (n === 0) {
@@ -1248,9 +1265,9 @@ export function computeMulticlassCalibration(
 
     // Argmax predicted class (symmetric tie handling -> NEUTRAL)
     let pred: "UP" | "DOWN" | "NEUTRAL" = "NEUTRAL";
-    if (pU > pD && pU > pN) pred = "UP";
+    if (Math.abs(pU - pD) < 1e-6 && Math.max(pU, pD) >= pN) pred = "NEUTRAL";
+    else if (pU > pD && pU > pN) pred = "UP";
     else if (pD > pU && pD > pN) pred = "DOWN";
-    else if (Math.abs(pU - pD) < 1e-6) pred = "NEUTRAL";
 
     if (pred !== "NEUTRAL") nonNeutralPreds++;
     const hit: 0 | 1 = pred === s.actualClass ? 1 : 0;
@@ -1348,9 +1365,9 @@ export function evaluateThreeClassForecastOutcome(params: {
   const nN = pN / pSum;
 
   let predictedClass: "UP" | "DOWN" | "NEUTRAL" = "NEUTRAL";
-  if (nU > nD && nU > nN) predictedClass = "UP";
+  if (Math.abs(nU - nD) < 1e-6 && Math.max(nU, nD) >= nN) predictedClass = "NEUTRAL";
+  else if (nU > nD && nU > nN) predictedClass = "UP";
   else if (nD > nU && nD > nN) predictedClass = "DOWN";
-  else if (Math.abs(nU - nD) < 1e-6) predictedClass = "NEUTRAL";
 
   let realizedRetPct: number | null =
     typeof params.horizonLabelReturnPct === "number" && Number.isFinite(params.horizonLabelReturnPct)
