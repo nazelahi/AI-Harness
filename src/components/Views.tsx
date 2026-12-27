@@ -85,7 +85,8 @@ export function EvalView() {
       try {
         const a = document.createElement("a");
         a.href = url;
-        a.download = `model-report-${f.model || "all"}-${new Date().toISOString().slice(0, 16)}.md`;
+        const safeModel = String(f.model || "all").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+        a.download = `model-report-${safeModel}-${new Date().toISOString().slice(0, 16)}.md`;
         a.click();
       } finally {
         setTimeout(() => URL.revokeObjectURL(url), 1000);

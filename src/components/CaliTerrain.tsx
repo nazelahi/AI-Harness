@@ -221,6 +221,12 @@ export function CaliTerrain() {
 
   // geometry: whenever the readings or bars change
   const firstBuild = useRef(true);
+  const flipPrice = data?.summary?.flip?.price ?? null;
+  const flipDir = data?.summary?.flip?.dir ?? null;
+  const markersKey = useMemo(
+    () => (data?.markers || []).map((mk) => `${mk.t}:${mk.price}:${mk.kind}`).join(","),
+    [data?.markers]
+  );
   useEffect(() => {
     const st = three.current;
     modelRef.current = model;
@@ -316,18 +322,17 @@ export function CaliTerrain() {
     spot.renderOrder = 7;
     st.group.add(spot);
     st.spot = spot;
-    const flip = data?.summary?.flip;
-    if (flip?.price) {
+    if (flipPrice) {
       const ring = new THREE.Mesh(new THREE.RingGeometry(0.15, 0.2, 48),
-        new THREE.MeshBasicMaterial({ color: flip.dir === "up" ? 0x3ddc97 : 0x8b7bff, depthTest: false, transparent: true, side: THREE.DoubleSide }));
-      ring.position.set(xOf(m, li * SUB) + 0.15, m.lineH[li] + 0.04, zOf(m, flip.price));
+        new THREE.MeshBasicMaterial({ color: flipDir === "up" ? 0x3ddc97 : 0x8b7bff, depthTest: false, transparent: true, side: THREE.DoubleSide }));
+      ring.position.set(xOf(m, li * SUB) + 0.15, m.lineH[li] + 0.04, zOf(m, flipPrice));
       ring.renderOrder = 7;
       st.group.add(ring);
       st.ring = ring;
     }
     if (firstBuild.current) { st.t0 = performance.now(); firstBuild.current = false; }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model]);
+  }, [model, flipPrice, flipDir, markersKey]);
 
   useEffect(() => { if (three.current?.pts) three.current.pts.uniforms.uOpacity.value = opacity; }, [opacity]);
 

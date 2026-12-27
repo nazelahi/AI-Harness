@@ -81,7 +81,6 @@ export function CoinLogo({ symbol, size = 18 }: { symbol: string; size?: number 
   if (failed || !base)
     return <span className="coin coin-mono" style={{ width: size, height: size, fontSize: size * 0.42 }} aria-hidden="true">{base.slice(0, 2) || "?"}</span>;
   return (
-    // eslint-disable-next-line @next/next/no-img-element
     <img className="coin" src={`/${file}`} width={size} height={size} alt="" aria-hidden="true" loading="lazy"
       onError={() => { MISSING.add(base); setFailedBase(base); }} />
   );

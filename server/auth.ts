@@ -23,6 +23,7 @@ export interface AuthStatus {
   mode: "env_token" | "claimed" | "unclaimed";
   claimed: boolean;
   passcode_kind: PasscodeKind | "token" | null;
+  require_passphrase: boolean;
 }
 
 export interface SessionPayload {
@@ -459,6 +460,7 @@ export class AuthManager {
       mode,
       claimed: mode !== "unclaimed",
       passcode_kind: this.getPasscodeKind(),
+      require_passphrase: (process.env.CALIBRAIN_REQUIRE_PASSPHRASE || "").trim() === "1",
     };
   }
 

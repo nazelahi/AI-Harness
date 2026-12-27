@@ -61,6 +61,8 @@ export async function api<T = any>(path: string, opts?: RequestInit): Promise<T>
           local: false,
           mode: body.mode || s.auth.mode,
           passcodeKind: body.passcode_kind ?? s.auth.passcodeKind,
+          requirePassphrase:
+            typeof body.require_passphrase === "boolean" ? body.require_passphrase : s.auth.requirePassphrase,
         },
       }));
     }
@@ -78,7 +80,7 @@ export const post = <T = any>(path: string, body?: unknown) =>
   api<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 
 export async function refreshAuthStatus() {
-  const st = await api<{ local: boolean; authenticated: boolean; requires_auth: boolean; mode: AuthMode; passcode_kind?: AuthKind }>("/api/auth/status");
+  const st = await api<{ local: boolean; authenticated: boolean; requires_auth: boolean; mode: AuthMode; passcode_kind?: AuthKind; require_passphrase?: boolean }>("/api/auth/status");
   setState({
     auth: {
       checked: true,
@@ -87,6 +89,7 @@ export async function refreshAuthStatus() {
       mode: st.mode || "unclaimed",
       passcodeKind: st.passcode_kind ?? null,
       local: !!st.local,
+      requirePassphrase: !!st.require_passphrase,
     },
   });
   return st;

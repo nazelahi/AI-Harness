@@ -1412,7 +1412,11 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
 
   const exportEventsCsv = () => {
     const quote = '"';
-    const cell = (v: unknown) => quote + String(v ?? "").split(quote).join(quote + quote) + quote;
+    const cell = (v: unknown) => {
+      const s = String(v ?? "");
+      const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+      return quote + safe.split(quote).join(quote + quote) + quote;
+    };
     const headers = "eventId,decisionId,timestamp,symbol,stage,eventType,status,durationMs,provider,direction,confidence,expectedValue,integrityState,message\n";
     const rows = filteredHistoryEvents
       .map((e) =>
@@ -1438,7 +1442,8 @@ export const NeuralCorePanel = memo(function NeuralCorePanel({ hidden }: { hidde
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "neural-audit-" + (activeSym || "all") + "-" + Date.now() + ".csv";
+    const safeSym = (activeSym || "all").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32);
+    a.download = "neural-audit-" + safeSym + "-" + Date.now() + ".csv";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };

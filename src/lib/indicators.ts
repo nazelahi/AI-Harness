@@ -31,7 +31,10 @@ function load() {
   loaded = true;
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) on = (JSON.parse(raw) as IndicatorId[]).filter((x) => INDICATORS.some((i) => i.id === x));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) on = parsed.filter((x): x is IndicatorId => INDICATORS.some((i) => i.id === x));
+    }
   } catch { /* private window: defaults */ }
 }
 export function useIndicators(): IndicatorId[] {

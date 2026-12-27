@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -377,6 +378,7 @@ export function initDb(): SqliteDb | null {
     dbLastError = null;
     db = new DatabaseSync(filePath);
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
@@ -428,6 +430,10 @@ let syncedTradeCache = new Map<number, string>();
 let syncedEventCache = new Map<number, string>();
 let lastSyncedDb: any = null;
 
+function payloadDigest(payload: string): string {
+  return crypto.createHash("sha256").update(payload).digest("base64");
+}
+
 function resetSyncCaches(): void {
   syncedTradeCache = new Map();
   syncedEventCache = new Map();
@@ -458,8 +464,9 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
     for (const t of state.trades) {
       if (t && typeof t.id === "number") {
         const payload = JSON.stringify(t);
-        nextTradeCache.set(t.id, payload);
-        if (syncedTradeCache.get(t.id) === payload) continue;
+        const digest = payloadDigest(payload);
+        nextTradeCache.set(t.id, digest);
+        if (syncedTradeCache.get(t.id) === digest) continue;
         tradesInsertedOrChanged = true;
         const pnl =
           typeof t.pnl_usdt === "number"
@@ -507,8 +514,9 @@ export function syncSnapshotToDb(state: PersistedEngineState): void {
     for (const ev of state.events) {
       if (ev && typeof ev.id === "number") {
         const payload = JSON.stringify(ev);
-        nextEventCache.set(ev.id, payload);
-        if (syncedEventCache.get(ev.id) === payload) continue;
+        const digest = payloadDigest(payload);
+        nextEventCache.set(ev.id, digest);
+        if (syncedEventCache.get(ev.id) === digest) continue;
         eventsInsertedOrChanged = true;
         upsertEvent.run(
           ev.id,

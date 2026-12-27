@@ -9,9 +9,10 @@ const KEYPAD = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "DEL"] 
 export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
   const mode = useStore((s) => s.auth.mode);
   const passcodeKind = useStore((s) => s.auth.passcodeKind);
+  const requirePassphrase = useStore((s) => Boolean(s.auth.requirePassphrase));
   const isClaim = mode === "unclaimed";
 
-  const [usePin4, setUsePin4] = useState(() => mode !== "env_token" && passcodeKind !== "passphrase");
+  const [usePin4, setUsePin4] = useState(() => !requirePassphrase && mode !== "env_token" && passcodeKind !== "passphrase");
   const [pin, setPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
   const [claimStep, setClaimStep] = useState<"enter" | "confirm">("enter");
@@ -37,14 +38,12 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
   useEffect(() => clearClaimTimer, [clearClaimTimer]);
 
   useEffect(() => {
-    if (mode === "env_token") {
-      setUsePin4(false);
-    } else if (passcodeKind === "passphrase") {
+    if (requirePassphrase || mode === "env_token" || passcodeKind === "passphrase") {
       setUsePin4(false);
     } else if (passcodeKind === "pin4" || mode === "unclaimed") {
       setUsePin4(true);
     }
-  }, [mode, passcodeKind]);
+  }, [mode, passcodeKind, requirePassphrase]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -166,7 +165,12 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
       return;
     }
     if (isClaim) {
-      if (!/^\d{4}$/.test(clean) && clean.length < 8) {
+      if (requirePassphrase) {
+        if (clean.length < 8) {
+          setErr("Operator passphrase must be at least 8 characters.");
+          return;
+        }
+      } else if (!/^\d{4}$/.test(clean) && clean.length < 8) {
         setErr("Use a 4-digit PIN or at least 8 characters.");
         return;
       }
@@ -347,7 +351,9 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
           <form className="pb auth-body" onSubmit={submitPassphrase}>
             <p className="auth-copy">
               {isClaim
-                ? "Remote access requires an operator passcode before trading controls, diagnostics, or keys can be viewed. Choose a strong passcode (at least 8 characters) or switch to a 4-digit PIN."
+                ? requirePassphrase
+                  ? "Remote access requires a strong operator passphrase (at least 8 characters) before trading controls, diagnostics, or keys can be viewed."
+                  : "Remote access requires an operator passcode before trading controls, diagnostics, or keys can be viewed. Choose a strong passcode (at least 8 characters) or switch to a 4-digit PIN."
                 : mode === "env_token"
                   ? "Enter the configured operator access token to unlock this remote session."
                   : "Enter your operator passcode to unlock the trading terminal."}
@@ -388,11 +394,11 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: () => void }) {
                 {cooldown > 0 ? `Too many failed attempts — retry in ${cooldown}s` : err}
               </div>
             )}
-            <div className="keyactions" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <div className="keyactions justify-between items-center">
               <button className="btn primary" type="submit" disabled={busy || cooldown > 0}>
                 {busy ? "Verifying…" : cooldown > 0 ? `Locked (${cooldown}s)` : isClaim ? "Claim & unlock terminal" : "Unlock terminal"}
               </button>
-              {mode !== "env_token" && (
+              {mode !== "env_token" && !requirePassphrase && (
                 <button
                   type="button"
                   className="pin-link"

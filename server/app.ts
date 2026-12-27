@@ -42,6 +42,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   const controlLimiter = new RateLimiter(60_000, 40);
   const emergencyLimiter = new RateLimiter(60_000, 20);
   const modelLimiter = new RateLimiter(60_000, 20);
+  let configMutationInFlight = false;
+  let symbolsMutationInFlight = false;
 
   app.disable("x-powered-by");
   app.use(securityHeadersMiddleware);
@@ -66,6 +68,7 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       auth_required: true,
       mode: auth.getMode(),
       passcode_kind: auth.getPasscodeKind(),
+      require_passphrase: (process.env.CALIBRAIN_REQUIRE_PASSPHRASE || "").trim() === "1",
     });
   };
 
@@ -973,6 +976,10 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/config", requireRateLimit(controlLimiter, "config"), async (req, res) => {
+    if (configMutationInFlight) {
+      return res.status(409).json({ error: "another configuration update is already in progress" });
+    }
+    configMutationInFlight = true;
     const s = engine.s;
     try {
       const body = req.body || {};
@@ -1044,6 +1051,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
       return res.json(s.configView());
     } catch (err: any) {
       return res.status(400).json({ error: redactSecrets(String(err?.message || err)) });
+    } finally {
+      configMutationInFlight = false;
     }
   });
 
@@ -1199,95 +1208,108 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
   });
 
   app.post("/api/symbols", requireRateLimit(controlLimiter, "symbols"), async (req, res) => {
-    const s = engine.s;
-    if (!Array.isArray(req.body?.symbols)) {
-      return res.status(400).json({ error: "symbols array is required" });
+    if (symbolsMutationInFlight) {
+      return res.status(409).json({ error: "another symbol universe update is already in progress" });
     }
-    const syms: string[] = Array.from(
-      new Set(req.body.symbols.map((x: any) => String(x).trim().toUpperCase()).filter(Boolean))
-    );
-    if (!syms.length) return res.status(400).json({ error: "at least one symbol is required" });
-    if (syms.length > MAX_SYMBOLS) return res.status(400).json({ error: `at most ${MAX_SYMBOLS} symbols allowed` });
-    const badFormat = syms.find((sym) => !SYMBOL_RE.test(sym));
-    if (badFormat) return res.status(400).json({ error: `invalid symbol format: ${badFormat}` });
+    symbolsMutationInFlight = true;
+    try {
+      const s = engine.s;
+      if (!Array.isArray(req.body?.symbols)) {
+        return res.status(400).json({ error: "symbols array is required" });
+      }
+      const syms: string[] = Array.from(
+        new Set(req.body.symbols.map((x: any) => String(x).trim().toUpperCase()).filter(Boolean))
+      );
+      if (!syms.length) return res.status(400).json({ error: "at least one symbol is required" });
+      if (syms.length > MAX_SYMBOLS) return res.status(400).json({ error: `at most ${MAX_SYMBOLS} symbols allowed` });
+      const badFormat = syms.find((sym) => !SYMBOL_RE.test(sym));
+      if (badFormat) return res.status(400).json({ error: `invalid symbol format: ${badFormat}` });
 
-    let errs: string[];
-    try {
-      errs = await validateSymbols(syms, s.venue_spec.public_rest);
-    } catch (err: any) {
-      return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
-    }
-    if (errs.length) return res.status(400).json({ error: errs.join("; ") });
-    const dropped = s.symbols.filter((x) => !syms.includes(x));
-    const openSym = dropped.find((sym) =>
-      engine.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening" || t.order_state === "uncertain"))
-    );
-    if (openSym) {
-      return res.status(409).json({ error: `${openSym} has an open or uncertain bot trade; resolve it before removing it from the universe` });
-    }
-    const emergencySym = dropped.find((sym) => engine.emergencyFailures.some((f) => !f.resolved && f.symbol === sym));
-    if (emergencySym) {
-      return res.status(409).json({ error: `${emergencySym} has an unresolved emergency failure; resolve it before removing it from the universe` });
-    }
-    const inflightSym = dropped.find((sym) => engine.inflight.has(sym));
-    if (inflightSym) {
-      return res.status(409).json({ error: `${inflightSym} has a decision in flight; wait for it to finish before removing it from the universe` });
-    }
-    const perDec = s.symmetrize ? 2 : 1;
-    const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (perDec + 3 * engine.probe_rate));
-    const updates: Record<string, string> = { CTB_SYMBOLS: syms.join(",") };
-    let raiseBudgetTo: number | null = null;
-    if (need > s.kairos_max_requests_per_hour) {
-      if (!req.body?.raise_budget) {
-        return res.status(409).json({
-          error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour; cap is ${s.kairos_max_requests_per_hour}.`,
-          need,
-        });
+      let errs: string[];
+      try {
+        errs = await validateSymbols(syms, s.venue_spec.public_rest);
+      } catch (err: any) {
+        return res.status(502).json({ error: redactSecrets(String(err?.message || err)) });
       }
-      const ceiling = s.model_spec.maxRph;
-      if (ceiling != null && need > ceiling) {
-        return res.status(409).json({
-          error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour, but ${s.model_spec.label} allows about ${ceiling}/hour. Choose a longer timeframe, fewer symbols, or a paid API key and set CTB_KAIROS_MAX_RPH yourself.`,
-          need,
-          ceiling,
-        });
+      if (errs.length) return res.status(400).json({ error: errs.join("; ") });
+      const dropped = s.symbols.filter((x) => !syms.includes(x));
+      const openSym = dropped.find((sym) =>
+        engine.trades.some((t) => t.symbol === sym && (t.status === "open" || t.status === "opening" || t.order_state === "uncertain"))
+      );
+      if (openSym) {
+        return res.status(409).json({ error: `${openSym} has an open or uncertain bot trade; resolve it before removing it from the universe` });
       }
-      raiseBudgetTo = need;
-      updates.CTB_KAIROS_MAX_RPH = String(need);
-    }
-    try {
-      saveEnv(updates);
-    } catch (err: any) {
-      return res.status(500).json({ error: redactSecrets(String(err?.message || err)) });
-    }
-    if (raiseBudgetTo != null) {
-      s.kairos_max_requests_per_hour = raiseBudgetTo;
-      engine.budget.perHour = raiseBudgetTo;
-    }
-    const added = syms.filter((x) => !s.symbols.includes(x));
-    for (const sym of dropped) {
-      delete engine.store.state[sym];
-      delete engine.latest_state[sym];
-    }
-    s.symbols = syms;
-    engine.store.symbols = [...syms];
-    for (const sym of syms) engine.store.get(sym);
-    if (added.length > 0 || dropped.length > 0) {
-      // Keep the existing stream live while warming up newly added symbols so open positions keep real-time ticks.
-      if (added.length > 0) {
-        try {
-          await engine.feed.warmup();
-        } catch (err: any) {
-          engine.recordDiagnostic("market_data", "warn", `Warmup error after symbol update: ${String(err?.message || err)}`);
+      const emergencySym = dropped.find((sym) => engine.emergencyFailures.some((f) => !f.resolved && f.symbol === sym));
+      if (emergencySym) {
+        return res.status(409).json({ error: `${emergencySym} has an unresolved emergency failure; resolve it before removing it from the universe` });
+      }
+      const inflightSym = dropped.find((sym) => engine.inflight.has(sym));
+      if (inflightSym) {
+        return res.status(409).json({ error: `${inflightSym} has a decision in flight; wait for it to finish before removing it from the universe` });
+      }
+      const perDec = s.symmetrize ? 2 : 1;
+      const need = Math.round(syms.length * (60 / s.decision_tf_minutes) * (perDec + 3 * engine.probe_rate));
+      const updates: Record<string, string> = { CTB_SYMBOLS: syms.join(",") };
+      let raiseBudgetTo: number | null = null;
+      if (need > s.kairos_max_requests_per_hour) {
+        if (!req.body?.raise_budget) {
+          return res.status(409).json({
+            error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour; cap is ${s.kairos_max_requests_per_hour}.`,
+            need,
+          });
         }
+        const ceiling = s.model_spec.maxRph;
+        if (ceiling != null && need > ceiling) {
+          return res.status(409).json({
+            error: `${syms.length} symbols on ${s.decision_tf_minutes}m bars need ~${need} model requests/hour, but ${s.model_spec.label} allows about ${ceiling}/hour. Choose a longer timeframe, fewer symbols, or a paid API key and set CTB_KAIROS_MAX_RPH yourself.`,
+            need,
+            ceiling,
+          });
+        }
+        raiseBudgetTo = need;
+        updates.CTB_KAIROS_MAX_RPH = String(need);
       }
-      engine.feed.stop();
-      engine.feed.start();
+      try {
+        saveEnv(updates);
+      } catch (err: any) {
+        return res.status(500).json({ error: redactSecrets(String(err?.message || err)) });
+      }
+      if (raiseBudgetTo != null) {
+        s.kairos_max_requests_per_hour = raiseBudgetTo;
+        engine.budget.perHour = raiseBudgetTo;
+      }
+      const added = syms.filter((x) => !s.symbols.includes(x));
+      for (const sym of dropped) {
+        delete engine.store.state[sym];
+        delete engine.latest_state[sym];
+      }
+      s.symbols = syms;
+      engine.store.symbols = [...syms];
+      for (const sym of syms) engine.store.get(sym);
+      if (added.length > 0 || dropped.length > 0) {
+        // Keep the existing stream live while warming up newly added symbols so open positions keep real-time ticks.
+        if (added.length > 0) {
+          try {
+            await engine.feed.warmup();
+          } catch (err: any) {
+            engine.recordDiagnostic("market_data", "warn", `Warmup error after symbol update: ${String(err?.message || err)}`);
+          }
+        }
+        engine.feed.stop();
+        engine.feed.start();
+      }
+      auditSecurity(req, "info", `Universe updated to ${syms.join(", ")}`);
+      engine.emit("event", engine.recordEvent("warn", "symbols", `universe updated to ${syms.join(", ")}`));
+      engine.emit("settings", { symbols: syms });
+      return res.json({ ok: true, symbols: syms, need_rph: need, restarting: false });
+    } catch (err: any) {
+      if (!res.headersSent) {
+        return res.status(500).json({ error: redactSecrets(String(err?.message || err)) });
+      }
+      return undefined;
+    } finally {
+      symbolsMutationInFlight = false;
     }
-    auditSecurity(req, "info", `Universe updated to ${syms.join(", ")}`);
-    engine.emit("event", engine.recordEvent("warn", "symbols", `universe updated to ${syms.join(", ")}`));
-    engine.emit("settings", { symbols: syms });
-    return res.json({ ok: true, symbols: syms, need_rph: need, restarting: false });
   });
 
   app.get("/api/risk-incidents", (_req, res) => {
@@ -1758,8 +1780,8 @@ export function createApp(engine: Engine, opts: CreateAppOptions = {}) {
 
   app.get("/api/neural-core/snapshot", (req, res) => {
     const rawSym = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
-    const sym = rawSym && SYMBOL_RE.test(rawSym) ? rawSym : null;
-    res.json(engine.getNeuralCoreSnapshot(sym));
+    if (rawSym && !SYMBOL_RE.test(rawSym)) return res.status(400).json({ error: "invalid symbol" });
+    res.json(engine.getNeuralCoreSnapshot(rawSym || null));
   });
 
   app.get("/api/neural-core/history", (req, res) => {
@@ -1818,7 +1840,11 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
     maxPayload: 64 * 1024,
     handleProtocols: (protocols) => {
       if (protocols.has("calibrain")) return "calibrain";
-      return protocols.values().next().value || false;
+      // Never echo bearer-token subprotocols back in the HTTP 101 response header.
+      for (const p of protocols) {
+        if (!p.startsWith("cbauth.")) return p;
+      }
+      return false;
     },
   });
 
@@ -1832,23 +1858,30 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
     }
   };
 
-  // Shared tick snapshot computed once per PUSH_MS interval instead of re-serializing per client.
-  let cachedTickRows = new Map<string, { row: Record<string, any>; sig: string }>();
+  // Shared tick snapshot computed once per PUSH_MS interval; only serialize symbols whose values changed.
+  let cachedTickRows = new Map<string, { row: Record<string, any>; sig: string; key: string }>();
   const refreshSharedTicks = () => {
-    const next = new Map<string, { row: Record<string, any>; sig: string }>();
+    const next = new Map<string, { row: Record<string, any>; sig: string; key: string }>();
     for (const sym of engine.s.symbols) {
       const st = engine.store.get(sym);
       const t = st.ticker;
       const tn = st.testnet_ticker;
+      const pct24h = t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null;
+      const key = `${t.lastPrice ?? ""}|${t.markPrice ?? ""}|${t.bid1Price ?? ""}|${t.ask1Price ?? ""}|${tn?.lastPrice ?? ""}|${pct24h ?? ""}`;
+      const prev = cachedTickRows.get(sym);
+      if (prev && prev.key === key) {
+        next.set(sym, prev);
+        continue;
+      }
       const row = {
         last: t.lastPrice ?? null,
         mark: t.markPrice ?? null,
         bid: t.bid1Price ?? null,
         ask: t.ask1Price ?? null,
         testnet_last: tn?.lastPrice ?? null,
-        pct24h: t.price24hPcnt != null ? 100 * Number(t.price24hPcnt) : null,
+        pct24h,
       };
-      next.set(sym, { row, sig: JSON.stringify(row) });
+      next.set(sym, { row, sig: key, key });
     }
     cachedTickRows = next;
   };
@@ -1924,7 +1957,7 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
     if (cachedTickRows.size === 0) refreshSharedTicks();
 
     const sub = (payload: string) => {
-      safeSend(ws, payload, false);
+      safeSend(ws, payload, true);
     };
     engine.subscribers.add(sub);
 
@@ -1961,22 +1994,24 @@ export function attachWebSocket(server: http.Server, engine: Engine, auth: AuthM
         lastSent.delete("_bar");
       }
       const st = engine.store.get(watch.symbol);
-      const bookData = { symbol: watch.symbol, bids: st.bids.slice(0, 15), asks: st.asks.slice(0, 15) };
-      const bookSig = JSON.stringify(bookData);
+      const bidsTop = st.bids[0];
+      const asksTop = st.asks[0];
+      const bookKey = `${watch.symbol}|${st.book_ts ?? 0}|${st.bids.length}|${st.asks.length}|${bidsTop?.[0] ?? ""}:${bidsTop?.[1] ?? ""}|${asksTop?.[0] ?? ""}:${asksTop?.[1] ?? ""}`;
       const bars = st.bars[watch.tf] || [];
-      const lastBar = bars.length ? barAsDict(bars[bars.length - 1]) : null;
-      const barPayload = lastBar ? { symbol: watch.symbol, tf: watch.tf, ...lastBar } : null;
-      const barSig = barPayload ? JSON.stringify(barPayload) : "";
+      const rawBar = bars.length ? bars[bars.length - 1] : null;
+      const barKey = rawBar ? `${watch.symbol}|${watch.tf}|${rawBar.t}|${rawBar.o}|${rawBar.h}|${rawBar.l}|${rawBar.c}|${rawBar.v}` : "";
 
       const out: Record<string, any> = {};
       if (Object.keys(ticks).length) out.ticks = ticks;
-      if (lastSent.get("_book") !== bookSig) {
-        lastSent.set("_book", bookSig);
+      if (lastSent.get("_book") !== bookKey) {
+        const bookData = { symbol: watch.symbol, bids: st.bids.slice(0, 15), asks: st.asks.slice(0, 15) };
+        lastSent.set("_book", bookKey);
         out.book = bookData;
       }
-      if (barPayload && lastSent.get("_bar") !== barSig) {
-        lastSent.set("_bar", barSig);
-        out.bar = barPayload;
+      if (rawBar && lastSent.get("_bar") !== barKey) {
+        const lastBar = barAsDict(rawBar);
+        lastSent.set("_bar", barKey);
+        out.bar = { symbol: watch.symbol, tf: watch.tf, ...lastBar };
       }
       if (Object.keys(out).length) {
         out.ts = Date.now() / 1000;

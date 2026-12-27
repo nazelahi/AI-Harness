@@ -34,16 +34,11 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.hasError) return this.props.children;
     return (
-      <div className="min-h-screen flex items-center justify-center p-6">
-        <div
-          role="alert"
-          className="max-w-md w-full rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--panel)] p-6 shadow-[var(--shadow-pop)] backdrop-blur-xl"
-        >
-          <h1 className="m-0 text-base font-semibold text-[var(--text)]">Interface error</h1>
-          <p className="mt-2 mb-4 text-xs leading-relaxed text-[var(--muted)] break-words">
-            {this.state.message}
-          </p>
-          <div className="flex items-center gap-2">
+      <div className="err-boundary-stage">
+        <div role="alert" className="err-boundary-card">
+          <h1 className="err-boundary-title">Interface error</h1>
+          <p className="err-boundary-msg">{this.state.message}</p>
+          <div className="err-boundary-actions">
             <button type="button" className="btn primary" onClick={this.handleReset}>
               Try again
             </button>

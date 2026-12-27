@@ -477,6 +477,9 @@ export function redactSecrets(input: string, extraSecrets: string[] = []): strin
     .replace(/(signature=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/(api[_-]?key["':=\s]+)[^\s"',;&]+/gi, "$1[REDACTED]")
     .replace(/(api[_-]?secret["':=\s]+)[^\s"',;&]+/gi, "$1[REDACTED]")
+    .replace(/(x-calibrain-token["':=\s]+)[^\s"',;&]+/gi, "$1[REDACTED]")
+    .replace(/(passcode["':=\s]+)[^\s"',;&]+/gi, "$1[REDACTED]")
+    .replace(/([?&]token=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GEMINI_KEY]");
 

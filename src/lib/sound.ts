@@ -154,6 +154,15 @@ class SoundEngine {
         harmOsc.stop(startAt + decay * 0.4 + 0.05);
       }
     });
+
+    const maxDelay = delays.length ? Math.max(...delays) : 0;
+    setTimeout(() => {
+      try {
+        masterGain.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+    }, Math.ceil((maxDelay + decay + 0.15) * 1000));
   }
 
   /**
@@ -242,6 +251,14 @@ class SoundEngine {
 
     sparkOsc.start(ctx.currentTime + 0.11);
     sparkOsc.stop(ctx.currentTime + 0.55);
+
+    setTimeout(() => {
+      try {
+        masterGain.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+    }, 1200);
   }
 }
 

@@ -33,7 +33,6 @@ async function startBackend(): Promise<string> {
 
   const settings = new Settings();
   engine = new Engine(settings);
-  await engine.start();
 
   const isProd = app.isPackaged || process.env.NODE_ENV === "production";
   const distDir = path.join(app.getAppPath(), "dist");
@@ -50,11 +49,18 @@ async function startBackend(): Promise<string> {
   }
 
   server = http.createServer(expressApp);
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
+  server.requestTimeout = 120_000;
   attachWebSocket(server, engine, auth);
 
   await new Promise<void>((resolve, reject) => {
     server!.once("error", reject);
     server!.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  engine.start().catch((err) => {
+    console.error("Engine startup error:", err);
   });
 
   const addr = server.address();

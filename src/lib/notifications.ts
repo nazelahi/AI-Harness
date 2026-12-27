@@ -172,8 +172,13 @@ export function resumeAllToasts() {
   notifyChange();
 }
 
+const MAX_RECENT_IDS = 500;
 function recordRecent(key: string, ttlMs = 4000): boolean {
   if (recentIds.has(key)) return false;
+  if (recentIds.size >= MAX_RECENT_IDS) {
+    const oldest = recentIds.values().next().value;
+    if (oldest !== undefined) recentIds.delete(oldest);
+  }
   recentIds.add(key);
   setTimeout(() => recentIds.delete(key), ttlMs);
   return true;

@@ -363,65 +363,73 @@ export function saveEnv(updates: Record<string, string>): void {
       plainUpdates[k] = strVal.replace(/[\r\n]+/g, " ");
     }
   }
+  let plainDbOk = false;
+  let plainFileOk = false;
+  let lastErr: unknown = null;
+  if (Object.keys(plainUpdates).length) {
+    try {
+      const existingRaw = readKvFromDb("settings_env");
+      const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, string>) : {};
+      writeKvToDb("settings_env", JSON.stringify({ ...existing, ...plainUpdates }));
+      plainDbOk = true;
+    } catch (err: any) {
+      lastErr = err;
+      console.warn("settings_env db write failed:", String(err?.message || err));
+    }
+    const disableEnvFileWrite =
+      (process.env.CALIBRAIN_DISABLE_ENV_FILE_WRITE || "").trim() === "1" ||
+      Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.K_CONFIGURATION);
+    if (!(plainDbOk && disableEnvFileWrite)) {
+      const envPath = path.resolve(process.cwd(), ".env");
+      const tmpPath = `${envPath}.tmp.${process.pid}.${Date.now()}`;
+      const formatEnvValue = (val: string): string => {
+        if (!/[\s#"']/.test(val) && !val.includes("=")) return val;
+        if (!val.includes("'")) return `'${val}'`;
+        if (!val.includes('"')) return `"${val}"`;
+        if (!val.includes("`")) return `\`${val}\``;
+        return val;
+      };
+      try {
+        let lines: string[] = [];
+        if (fs.existsSync(envPath)) {
+          lines = fs.readFileSync(envPath, "utf-8").split(/\r?\n/);
+        }
+        const seen = new Set<string>();
+        const out = lines.map((line) => {
+          const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
+          if (m && m[1] in plainUpdates) {
+            seen.add(m[1]);
+            return `${m[1]}=${formatEnvValue(plainUpdates[m[1]])}`;
+          }
+          return line;
+        });
+        for (const [k, v] of Object.entries(plainUpdates)) {
+          if (!seen.has(k)) out.push(`${k}=${formatEnvValue(v)}`);
+        }
+        const content = out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n";
+        fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+        fs.renameSync(tmpPath, envPath);
+        plainFileOk = true;
+      } catch (err: any) {
+        lastErr = err;
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup error
+        }
+        console.warn("env file write failed:", String(err?.message || err));
+      }
+    }
+    if (!plainDbOk && !plainFileOk) {
+      throw new Error(`Failed to persist settings: ${String((lastErr as any)?.message || lastErr || "unknown error")}`);
+    }
+  }
   if (Object.keys(secretUpdates).length) {
-    // Persist secrets before mutating process.env or reporting success; failures must surface to callers.
+    // Persist secrets only after plain settings succeed so a failed write does not leave partial secret state.
     defaultVault.setMany(secretUpdates);
     for (const [k, v] of Object.entries(secretUpdates)) {
       process.env[k] = v;
     }
-  }
-  if (!Object.keys(plainUpdates).length) return;
-  let dbOk = false;
-  let fileOk = false;
-  let lastErr: unknown = null;
-  try {
-    const existingRaw = readKvFromDb("settings_env");
-    const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, string>) : {};
-    writeKvToDb("settings_env", JSON.stringify({ ...existing, ...plainUpdates }));
-    dbOk = true;
-  } catch (err: any) {
-    lastErr = err;
-    console.warn("settings_env db write failed:", String(err?.message || err));
-  }
-  const disableEnvFileWrite =
-    (process.env.CALIBRAIN_DISABLE_ENV_FILE_WRITE || "").trim() === "1" ||
-    Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.K_CONFIGURATION);
-  if (!(dbOk && disableEnvFileWrite)) {
-    const envPath = path.resolve(process.cwd(), ".env");
-    const tmpPath = `${envPath}.tmp.${process.pid}.${Date.now()}`;
-    try {
-      let lines: string[] = [];
-      if (fs.existsSync(envPath)) {
-        lines = fs.readFileSync(envPath, "utf-8").split(/\r?\n/);
-      }
-      const seen = new Set<string>();
-      const out = lines.map((line) => {
-        const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
-        if (m && m[1] in plainUpdates) {
-          seen.add(m[1]);
-          return `${m[1]}=${plainUpdates[m[1]]}`;
-        }
-        return line;
-      });
-      for (const [k, v] of Object.entries(plainUpdates)) {
-        if (!seen.has(k)) out.push(`${k}=${v}`);
-      }
-      const content = out.filter((l, i, arr) => i < arr.length - 1 || l !== "").join("\n") + "\n";
-      fs.writeFileSync(tmpPath, content, { mode: 0o600 });
-      fs.renameSync(tmpPath, envPath);
-      fileOk = true;
-    } catch (err: any) {
-      lastErr = err;
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-      console.warn("env file write failed:", String(err?.message || err));
-    }
-  }
-  if (!dbOk && !fileOk) {
-    throw new Error(`Failed to persist settings: ${String((lastErr as any)?.message || lastErr || "unknown error")}`);
   }
   for (const [k, v] of Object.entries(plainUpdates)) {
     process.env[k] = v;
@@ -1294,7 +1302,18 @@ export class Settings {
       if (!meta) throw new Error(`${k} is not an editable setting`);
       let v: any = raw;
       if (meta.kind === "bool") {
-        v = typeof raw === "boolean" ? raw : ["1", "true", "yes", "on"].includes(String(raw).trim().toLowerCase());
+        if (typeof raw === "boolean") {
+          v = raw;
+        } else if (typeof raw === "number" && (raw === 0 || raw === 1)) {
+          v = raw === 1;
+        } else if (typeof raw === "string") {
+          const low = raw.trim().toLowerCase();
+          if (["1", "true", "yes", "on"].includes(low)) v = true;
+          else if (["0", "false", "no", "off"].includes(low)) v = false;
+          else throw new Error(`${meta.label} must be true/false`);
+        } else {
+          throw new Error(`${meta.label} must be true/false`);
+        }
       } else if (meta.kind === "choice") {
         const hit = meta.choices?.find((c) => c.toLowerCase() === String(raw).trim().toLowerCase());
         if (!hit) throw new Error(`${meta.label} must be one of ${meta.choices?.join(", ")}`);

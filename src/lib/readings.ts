@@ -72,7 +72,7 @@ export async function loadReadings(force = false) {
   inflightSymbol = sym;
   set({ loading: true });
   try {
-    const d = await api<Readings>(`/api/readings?symbol=${sym}&limit=400`);
+    const d = await api<Readings>(`/api/readings?symbol=${encodeURIComponent(sym)}&limit=400`);
     if (getState().symbol === d.symbol) set({ data: d, error: null });
   } catch (e: any) {
     set({ error: String(e?.message || e) });

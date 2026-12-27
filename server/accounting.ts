@@ -250,6 +250,14 @@ export function syncTradeFinancialFields<T extends TradeAccountingLike>(
   trade: T,
   attributedFundingUsdt?: number | null
 ): T {
+  if (trade.status === "closed" && trade.reconciled === false && trade.pnl_usdt == null) {
+    if (attributedFundingUsdt != null && Number.isFinite(attributedFundingUsdt)) {
+      trade.funding_usdt = roundUsd(attributedFundingUsdt, 4);
+    }
+    trade.r_multiple = null;
+    trade.r_mult = null;
+    return trade;
+  }
   const f = computeTradeFinancials(trade, attributedFundingUsdt);
   trade.gross_pnl_usdt = f.gross_pnl_usdt;
   trade.commissions_usdt = f.commissions_usdt;
@@ -467,14 +475,15 @@ export function computeAccountingLedger(
     if (type === "REALIZED_PNL") {
       exGross += val;
       tradingLedgerCount++;
-    } else if (type === "COMMISSION") {
-      exComm += Math.abs(val);
+    } else if (type === "COMMISSION" || type === "COMMISSION_REBATE") {
+      // Binance income signs: fees are negative, rebates/reversals are positive.
+      exComm -= val;
       tradingLedgerCount++;
     } else if (type === "FUNDING_FEE") {
       exFunding += val;
       tradingLedgerCount++;
     }
-    if (row.manual && (type === "REALIZED_PNL" || type === "COMMISSION" || type === "FUNDING_FEE")) {
+    if (row.manual && (type === "REALIZED_PNL" || type === "COMMISSION" || type === "COMMISSION_REBATE" || type === "FUNDING_FEE")) {
       manualNet += val;
     }
   }

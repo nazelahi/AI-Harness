@@ -27,6 +27,29 @@ const DEFAULT_PANEL_AREAS: Record<string, string> = {
   stats: "stats",
 };
 
+const VALID_PANEL_KEYS = Object.keys(DEFAULT_PANEL_AREAS);
+const VALID_PANEL_VALUES = new Set(Object.values(DEFAULT_PANEL_AREAS));
+
+function sanitizePanelAreas(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return DEFAULT_PANEL_AREAS;
+  const src = raw as Record<string, unknown>;
+  const next: Record<string, string> = {};
+  const usedValues = new Set<string>();
+  for (const key of VALID_PANEL_KEYS) {
+    const val = src[key];
+    if (typeof val !== "string" || !VALID_PANEL_VALUES.has(val) || usedValues.has(val)) {
+      return DEFAULT_PANEL_AREAS;
+    }
+    next[key] = val;
+    usedValues.add(val);
+  }
+  return usedValues.size === VALID_PANEL_KEYS.length ? next : DEFAULT_PANEL_AREAS;
+}
+
+function isPanelAreasCustomized(areas: Record<string, string>): boolean {
+  return VALID_PANEL_KEYS.some((key) => areas[key] !== DEFAULT_PANEL_AREAS[key]);
+}
+
 export function MonitorView({ hidden }: { hidden: boolean }) {
   const decisions = useStore((s) => s.decisions);
   const ov = useStore((s) => s.ov);
@@ -53,8 +76,7 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
     try {
       const stored = localStorage.getItem("calibrain_panel_areas");
       if (stored) {
-        const parsed = JSON.parse(stored);
-        if (typeof parsed === "object" && parsed !== null) return { ...DEFAULT_PANEL_AREAS, ...parsed };
+        return sanitizePanelAreas(JSON.parse(stored));
       }
     } catch {
       // ignore
@@ -65,18 +87,19 @@ export function MonitorView({ hidden }: { hidden: boolean }) {
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
 
   const savePanelAreas = (next: Record<string, string>) => {
-    setPanelAreas(next);
-    const customized = JSON.stringify(next) !== JSON.stringify(DEFAULT_PANEL_AREAS);
+    const clean = sanitizePanelAreas(next);
+    setPanelAreas(clean);
+    const customized = isPanelAreasCustomized(clean);
     setState({ panelCustomized: customized });
     try {
-      localStorage.setItem("calibrain_panel_areas", JSON.stringify(next));
+      localStorage.setItem("calibrain_panel_areas", JSON.stringify(clean));
     } catch {
       // ignore
     }
   };
 
   useEffect(() => {
-    const customized = JSON.stringify(panelAreas) !== JSON.stringify(DEFAULT_PANEL_AREAS);
+    const customized = isPanelAreasCustomized(panelAreas);
     setState({ panelCustomized: customized });
   }, [panelAreas]);
 
@@ -1234,7 +1257,7 @@ function MarketMap({ visible }: { visible: boolean }) {
   useEffect(() => {
     if (n === "40" || !visible) return;
     let stop = false;
-    const load = () => api(`/api/market-map?n=${n}`)
+    const load = () => api(`/api/market-map?n=${encodeURIComponent(String(n))}`)
       .then((r: any) => {
         if (!stop && r && Array.isArray(r.universe)) {
           setBig({ n, rows: r.universe, total: r.total });
@@ -1988,7 +2011,7 @@ function Stats() {
 /* ---------------------------------------------------------------- blotter */
 export async function openDecision(id: number | string) {
   try {
-    setState({ modal: { kind: "decision", data: await api(`/api/decision/${id}`) } });
+    setState({ modal: { kind: "decision", data: await api(`/api/decision/${encodeURIComponent(String(id))}`) } });
   } catch (e: any) {
     showNotice("Decision unavailable", String(e?.message || e), "bad");
   }

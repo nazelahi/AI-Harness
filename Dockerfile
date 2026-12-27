@@ -1,4 +1,4 @@
-FROM node:22-slim AS builder
+FROM node:22.18-slim AS builder
 WORKDIR /app
 
 COPY package.json bun.lock* package-lock.json* ./
@@ -10,7 +10,7 @@ COPY public ./public
 COPY src ./src
 RUN npm run build
 
-FROM node:22-slim AS runner
+FROM node:22.18-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production \

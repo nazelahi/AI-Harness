@@ -126,9 +126,9 @@ function PromptModal({ d }: { d: { title: string; message: string; initialValue?
   return (
     <Dialog className="keys">
       <div className="ph"><PhIcon code="SET" /><span className="ph-title">{d.title}</span></div>
-      <form onSubmit={submit} style={{ margin: "10px 18px" }}>
-        <p style={{ whiteSpace: "pre-line", margin: "0 0 10px" }}>{d.message}</p>
-        <div className="prompt-row" style={{ margin: "0 0 8px" }}>
+      <form onSubmit={submit} className="modal-body-pad">
+        <p className="modal-pre-msg">{d.message}</p>
+        <div className="prompt-row modal-prompt-row">
           <input
             type="number"
             min={d.min}
@@ -153,8 +153,8 @@ function NoticeModal({ d }: { d: { title: string; message: string; tone?: "ok" |
   return (
     <Dialog className="keys">
       <div className="ph"><PhIcon code="INFO" /><span className="ph-title">{d.title}</span></div>
-      <div style={{ margin: "10px 18px" }}>
-        <p className={d.tone === "bad" ? "dn" : undefined} style={{ whiteSpace: "pre-line", margin: "0 0 10px" }}>{d.message}</p>
+      <div className="modal-body-pad">
+        <p className={d.tone === "bad" ? "dn modal-pre-msg" : "modal-pre-msg"}>{d.message}</p>
         <div className="keyactions">
           <button className="btn primary" type="button" onClick={() => setState({ modal: null })}>OK</button>
         </div>

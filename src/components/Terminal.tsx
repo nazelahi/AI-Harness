@@ -78,10 +78,19 @@ export default function Terminal() {
     let stop: (() => void)[] = [];
     const isCancelled = () => cancelled;
 
-    (async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryMs = 2_000;
+
+    const boot = async () => {
       try {
         await loadOverview();
-      } catch {
+      } catch (e: any) {
+        if (cancelled || e?.authRequired) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (!cancelled) void boot();
+        }, retryMs);
+        retryMs = Math.min(retryMs * 2, 15_000);
         return;
       }
       if (cancelled) return;
@@ -96,10 +105,13 @@ export default function Terminal() {
         every(15_000, loadNews, isCancelled, { wsMs: 45_000 }),
         every(60_000, loadDecisions, isCancelled, { skipWhenWs: true }), // decision/probe/labels all push via /ws
       ];
-    })();
+    };
+
+    void boot();
 
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       stop.forEach((f) => f());
       stop = [];
     };

@@ -15,6 +15,7 @@ export type AuthState = {
   mode: "env_token" | "claimed" | "unclaimed";
   passcodeKind: "pin4" | "passphrase" | "token" | null;
   local: boolean;
+  requirePassphrase?: boolean;
 };
 
 export type State = {
@@ -47,7 +48,7 @@ export type State = {
 };
 
 let state: State = {
-  auth: { checked: false, requiresAuth: false, authenticated: true, mode: "unclaimed", passcodeKind: null, local: true },
+  auth: { checked: false, requiresAuth: false, authenticated: true, mode: "unclaimed", passcodeKind: null, local: true, requirePassphrase: false },
   apiError: null,
   ov: null, mon: null, mkt: null, decisions: [], latest: {}, news: { forecasts: [], headlines: [] }, perf: {},
   symbol: null, tf: "5", view: "mon", ticks: {}, book: null,

@@ -83,6 +83,41 @@ export const CONTEXT_INTERVALS = {
   macroMs: 60_000,
 };
 
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_RSS_BYTES = 4 * 1024 * 1024;
+
+async function readTextCapped(r: Response, maxBytes: number): Promise<string> {
+  const lenHeader = Number(r.headers.get("content-length") || 0);
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    throw new Error(`Response exceeded ${maxBytes} bytes`);
+  }
+  if (!r.body) {
+    const txt = await r.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes) throw new Error(`Response exceeded ${maxBytes} bytes`);
+    return txt;
+  }
+  const reader = r.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Response exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 export class ContextFeed {
   store: MarketStore;
   private seen = new Set<string>();
@@ -102,7 +137,7 @@ export class ContextFeed {
     try {
       const r = await fetch("https://api.alternative.me/fng/?limit=8", { headers: UA, signal: AbortSignal.timeout(15_000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const data: any = await r.json();
+      const data: any = JSON.parse(await readTextCapped(r, MAX_JSON_BYTES));
       if (this.stopped) return;
       const rows = data?.data || [];
       if (rows.length) {
@@ -129,7 +164,7 @@ export class ContextFeed {
           const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?range=5d&interval=1h`;
           const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const data: any = await r.json();
+          const data: any = JSON.parse(await readTextCapped(r, MAX_JSON_BYTES));
           const closes: number[] = (data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close || []).filter(
             (c: any) => typeof c === "number" && Number.isFinite(c)
           );
@@ -164,7 +199,7 @@ export class ContextFeed {
         try {
           const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15_000) });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const xml = await r.text();
+          const xml = await readTextCapped(r, MAX_RSS_BYTES);
           if (this.stopped) return;
           okSources++;
           const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
